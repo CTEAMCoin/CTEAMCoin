@@ -992,7 +992,10 @@ CAmount CBudgetManager::GetTotalBudget(int nHeight)
         return consensus.nBudgetCycleAmount;
     }
 
-    CAmount nSubsidy = GetBlockValue(nHeight);
+    // The premine at height 1 is a one-time launch allocation, not a recurring
+    // block subsidy. Compute the budget from the standard block subsidy so the
+    // cycle budget cannot overflow int64 with large premines (CTEAM height 1).
+    CAmount nSubsidy = (nHeight == 1) ? consensus.nBlockSubsidy : GetBlockValue(nHeight);
     if (nHeight <= consensus.vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight) {
         nSubsidy /= 5;
     }

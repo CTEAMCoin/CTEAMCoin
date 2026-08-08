@@ -1708,8 +1708,11 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         }
     }
 
-    // After v6 enforcement: Check that the coinbase pays the exact amount
-    if (isPoSBlock && isV6UpgradeEnforced && !IsCoinbaseValueValid(block.vtx[0], nBudgetAmt, state, pindex->pprev)) {
+    // After v6 enforcement: Check that the coinbase pays the exact amount.
+    // Skip during IBD, like the payee check above: the masternode list and
+    // payment winners are not available while syncing, so the expected payee
+    // cannot be determined for historical blocks.
+    if (!fInitialBlockDownload && isPoSBlock && isV6UpgradeEnforced && !IsCoinbaseValueValid(block.vtx[0], nBudgetAmt, state, pindex->pprev)) {
         // pass the state returned by the function above
         return false;
     }

@@ -48,6 +48,7 @@ static constexpr int64_t GOVERNANCE_CYCLE_SECONDS = 14 * 24 * 60 * 60;
 static constexpr CAmount MONTHLY_GOVERNANCE_BUDGET = 55555 * COIN;
 static constexpr CAmount GOVERNANCE_CYCLE_BUDGET = MONTHLY_GOVERNANCE_BUDGET / 2;
 static constexpr int GOVERNANCE_MAX_CYCLE_PAYMENTS = 26; // ~1 year at 14-day cycles
+static constexpr CAmount CTEAM_PUBLIC_PREMINE = 264444444 * COIN + 18 * CENT;
 
 static int BudgetCycleBlocksFromTargetSpacing(int64_t targetSpacing)
 {
@@ -171,12 +172,12 @@ static Consensus::LLMQParams llmq400_85 = {
  * + Contains no strange transactions
  */
 static MapCheckpoints mapCheckpoints = {
-    {0, uint256S("0x00000139749a73940de839fba1b9f4bd88d0631905dd8895e1a253f9f77feeb6")},
+    {0, uint256S("0x00000af1784b2656d98a5052dfda8a2580835c7817bed4c0bb8294d36390fa62")},
 };
 
 static const CCheckpointData data = {
     &mapCheckpoints,
-    1785060000, // * UNIX timestamp of genesis checkpoint block (0)
+    1785103200, // * UNIX timestamp of genesis checkpoint block (0)
     0,          // * total number of transactions between genesis and last checkpoint
     1800        // * estimated number of transactions per day after checkpoint
 };
@@ -205,10 +206,10 @@ public:
     {
         strNetworkID = "main";
 
-        genesis = CreateCteamGenesisBlock("CTEAM Genesis 2026-07-26", 1785060000, 3838157, 0x1e0ffff0, 1, 0 * COIN);
+        genesis = CreateCteamGenesisBlock("CTEAM Genesis 2026-07-27", 1785103200, 57002, 0x1e0ffff0, 1, 0 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x00000139749a73940de839fba1b9f4bd88d0631905dd8895e1a253f9f77feeb6"));
-        assert(genesis.hashMerkleRoot == uint256S("0x8dc7b1a1a094ad0a9b724e4e93c118454c15fe8063d4a476e4f50a2ddc1ac05c"));
+        assert(consensus.hashGenesisBlock == uint256S("0x00000af1784b2656d98a5052dfda8a2580835c7817bed4c0bb8294d36390fa62"));
+        assert(genesis.hashMerkleRoot == uint256S("0x16f4d84a103eda63bca9d899579901214dd002c88b1b2bbdf74369bb8ba006cb"));
 
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.fPowNoRetargeting = false;
@@ -220,7 +221,7 @@ public:
         consensus.nFutureTimeDriftPoW = 7200;  // 2 hours - generous clock skew tolerance
         consensus.nFutureTimeDriftPoS = 900;   // 15 minutes (7.5 blocks for 2-min blocks) - for network latency
         consensus.nMaxMoneyOut = 777777777 * COIN;
-        consensus.nPremineReward = 102632000 * COIN;
+        consensus.nPremineReward = CTEAM_PUBLIC_PREMINE;
         consensus.nBlockSubsidy = 10 * COIN;
         consensus.nMNCollateralAmt = 4000 * COIN;
         // Masternode rewards are only paid after PoS starts (see GetMasternodePayment()).
@@ -293,7 +294,7 @@ public:
          * The characters are rarely used upper ASCII, not valid as UTF-8, and produce
          * a large 4-byte int at any alignment.
          */
-        pchMessageStart[0] = 0xc4;
+        pchMessageStart[0] = 0xc5;
         pchMessageStart[1] = 0x17;
         pchMessageStart[2] = 0x76;
         pchMessageStart[3] = 0xca;
@@ -383,7 +384,7 @@ public:
         consensus.nFutureTimeDriftPoW = 600;  // Increased for better tolerance across regions
         consensus.nFutureTimeDriftPoS = 900;  // Increased for better tolerance across regions
         consensus.nMaxMoneyOut = 777777777 * COIN;
-        consensus.nPremineReward = 102632000 * COIN;
+        consensus.nPremineReward = CTEAM_PUBLIC_PREMINE;
         consensus.nBlockSubsidy = 10 * COIN;
         consensus.nMNCollateralAmt = 4000 * COIN;
         // Masternode rewards are only paid after PoS starts (see GetMasternodePayment()).

@@ -977,17 +977,16 @@ bool IsCoinbaseValueValid(const CTransactionRef& tx, CAmount nBudgetAmt, CValida
     std::vector<CTxOut> vecMnOuts;
     const bool havePayee = masternodePayments.GetMasternodeTxOuts(pindexPrev, vecMnOuts);
     if (!havePayee || vecMnOuts.empty()) {
-        if (requiredMasternodePayment > 0) {
-            const std::string strError = strprintf("%s: missing masternode payee for required coinbase payment (%s vs expected=%s)",
-                                                   __func__, FormatMoney(nCBaseOutAmt), FormatMoney(requiredMasternodePayment));
-            return _state.DoS(100, error("%s", strError.c_str()), REJECT_INVALID, "bad-cb-amt");
-        }
-        const CAmount expectedCoinbase = 0;
-        if (nCBaseOutAmt != expectedCoinbase) {
-            const std::string strError = strprintf("%s: invalid coinbase payment without masternode payee (%s vs expected=%s)",
-                                                   __func__, FormatMoney(nCBaseOutAmt), FormatMoney(expectedCoinbase));
-            return _state.DoS(100, error("%s", strError.c_str()), REJECT_INVALID, "bad-cb-amt");
-        }
+        // The expected masternode payee is unknown (e.g. during initial sync,
+        // before the masternode list and payment winners are available, or if
+        // the scheduled MN is no longer known).
+        // Do not reject the block: the total mint is still bounded by
+        // IsBlockValueValid, and payee enforcement applies once tier-two data
+        // is synced. Rejecting on an unknown payee would permanently poison
+        // the block index (BLOCK_FAILED is sticky) and halt chain sync.
+        LogPrint(BCLog::MASTERNODE,
+                 "%s: unknown masternode payee at height %d, accepting coinbase amount %s\n",
+                 __func__, nHeight, FormatMoney(nCBaseOutAmt));
         return true;
     }
 

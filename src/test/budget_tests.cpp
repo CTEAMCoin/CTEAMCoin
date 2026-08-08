@@ -526,12 +526,11 @@ BOOST_FIXTURE_TEST_CASE(IsCoinbaseValueValid_test, TestingSetup)
         state = CValidationState();
     } else {
         // PoW phase: MN expected payment is 0, but no masternode payee exists.
-        // IsCoinbaseValueValid requires coinbase to be exactly 0 when there is no payee.
+        // With no known payee the coinbase amount cannot be enforced; the total
+        // mint is still bounded by the block value check (IsBlockValueValid).
         cbase.vout.clear();
         cbase.vout.emplace_back(1, cbaseScript);
-        BOOST_CHECK(!IsCoinbaseValueValid(MakeTransactionRef(cbase), 0, state, chainActive.Tip()));
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-amt");
-        state = CValidationState();
+        BOOST_CHECK(IsCoinbaseValueValid(MakeTransactionRef(cbase), 0, state, chainActive.Tip()));
     }
 
     const CAmount budgAmt = 200 * COIN;
@@ -591,8 +590,10 @@ BOOST_FIXTURE_TEST_CASE(coinbase_value_deferred_when_tiertwo_unsynced, TestingSe
     cbase.vout[0].nValue = mnAmt;
     g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_FINISHED);
     state = CValidationState();
-    BOOST_CHECK(!IsCoinbaseValueValid(MakeTransactionRef(cbase), 0, state, chainActive.Tip()));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-amt");
+    // Synced, exact amount, but the payee is unknown (no MN list): must not
+    // reject, otherwise the block index gets permanently poisoned (BLOCK_FAILED
+    // is sticky) and chain sync halts.
+    BOOST_CHECK(IsCoinbaseValueValid(MakeTransactionRef(cbase), 0, state, chainActive.Tip()));
 }
 
 BOOST_AUTO_TEST_CASE(fbv_signverify_bls)
