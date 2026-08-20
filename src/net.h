@@ -828,7 +828,6 @@ public:
     RecursiveMutex cs_inventory;
     std::multimap<int64_t, CInv> mapAskFor GUARDED_BY(cs_inventory);
     std::set<uint256> setAskFor GUARDED_BY(cs_inventory);
-    std::vector<uint256> vBlockRequested;
     std::chrono::microseconds nNextInvSend{0};
     // Used for BIP35 mempool sending, also protected by cs_inventory
     bool fSendMempool;

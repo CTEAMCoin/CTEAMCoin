@@ -873,6 +873,9 @@ CAmount GetBlockValue(int nHeight)
     return 60001 * COIN;
 }
 
+static constexpr int MAINNET_MASTERNODE_PAYMENT_START_HEIGHT = 10500;
+static constexpr int TESTNET_MASTERNODE_PAYMENT_START_HEIGHT = 5041;
+
 int64_t GetMasternodePayment(int nHeight)
 {
     const Consensus::Params& consensus = Params().GetConsensus();
@@ -881,6 +884,14 @@ int64_t GetMasternodePayment(int nHeight)
     // Regtest: allow masternode payments from height 1 for unit-test coverage of the
     // legacy winner system without requiring a full PoS staking setup.
     if (!Params().IsRegTestNet() && !consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_POS)) return 0;
+
+    // Give a new PoS chain enough confirmed blocks to create and broadcast its
+    // first legacy masternodes before their payouts are required.
+    if (!Params().IsRegTestNet()) {
+        const int paymentStartHeight = Params().IsTestnet() ?
+            TESTNET_MASTERNODE_PAYMENT_START_HEIGHT : MAINNET_MASTERNODE_PAYMENT_START_HEIGHT;
+        if (nHeight < paymentStartHeight) return 0;
+    }
 
     // Cap MN payment to the block subsidy (e.g. if subsidy is 0 after reaching max supply).
     const CAmount blockValue = GetBlockValue(nHeight);

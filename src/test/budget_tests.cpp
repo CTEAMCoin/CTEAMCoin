@@ -65,6 +65,24 @@ BOOST_AUTO_TEST_CASE(masternode_value)
     BOOST_CHECK_EQUAL(GetMasternodePayment(posActivationHeight), expectedAtPos);
 }
 
+BOOST_AUTO_TEST_CASE(mainnet_masternode_payment_bootstrap_window)
+{
+    SelectParams(CBaseChainParams::MAIN);
+
+    // The PoS transition needs time to confirm and broadcast the first legacy
+    // masternode collaterals before masternode rewards become mandatory.
+    BOOST_CHECK_EQUAL(GetMasternodePayment(10499), 0);
+    BOOST_CHECK_EQUAL(GetMasternodePayment(10500), 6 * COIN);
+}
+
+BOOST_AUTO_TEST_CASE(mainnet_premine_matches_block_one)
+{
+    SelectParams(CBaseChainParams::MAIN);
+
+    // The first mined block is already on mainnet and must remain valid after a clean sync.
+    BOOST_CHECK_EQUAL(GetBlockValue(1), 264444444 * COIN + 18 * CENT);
+}
+
 BOOST_AUTO_TEST_CASE(budget_value)
 {
     // Governance keeps 14-day cycles, so the 55,555 monthly treasury target is split across two cycles.

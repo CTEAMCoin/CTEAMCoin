@@ -2454,15 +2454,9 @@ bool static ProcessMessage(CNode* pfrom, std::string strCommand, CDataStream& vR
         // sometimes we will be sent their most recent block and its not the one we want, in that case tell where we are
         if (!mapBlockIndex.count(pblock->hashPrevBlock)) {
             CBlockLocator locator = WITH_LOCK(cs_main, return chainActive.GetLocator(););
-            if (find(pfrom->vBlockRequested.begin(), pfrom->vBlockRequested.end(), hashBlock) != pfrom->vBlockRequested.end()) {
-                // we already asked for this block, so lets work backwards and ask for the previous block
-                connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETBLOCKS, locator, pblock->hashPrevBlock));
-                pfrom->vBlockRequested.emplace_back(pblock->hashPrevBlock);
-            } else {
-                // ask to sync to this block
-                connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETBLOCKS, locator, hashBlock));
-                pfrom->vBlockRequested.emplace_back(hashBlock);
-            }
+            // Request the entire continuation. Stopping at the unknown block sends
+            // only its parent, leaving the announced child permanently in flight.
+            connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETBLOCKS, locator, UINT256_ZERO));
         } else {
             pfrom->AddInventoryKnown(inv);
             if (!mapBlockIndex.count(hashBlock)) {
