@@ -1,4 +1,4 @@
-CTEAM Core
+CTEAM Core v2.0
 ==============
 
 Node daemon and Qt wallet for the CTEAM network (PIVX/Bitcoin lineage).
@@ -16,18 +16,21 @@ Mainnet Parameters
 
 | Parameter | Value |
 |--------|--------|
-| Genesis timestamp | `2026-03-16 00:00:00 UTC` |
+| Genesis timestamp | `2026-10-01 00:00:00 UTC` |
+| Genesis hash | `00000183bb9e2d06ea650a50a08739de79fd73d02a4bd419ff0761a3ebe7d3a4` |
+| Mainnet message start | `c6 20 26 ca` |
 | Target block spacing | `2 minutes` |
-| Supply cap | `177,600,000 CTEAM` |
-| Premine | `102,632,000 CTEAM` at height `1` |
-| Remaining fixed subsidy | `74,968,000 CTEAM` (`7,496,800` blocks, about `28.53` years at 2 minute spacing) |
+| Supply cap | `777,777,777 CTEAM` |
+| Premine | `264,444,444.18 CTEAM` (34%) at height `1` |
 | PoS activation | Height `10,081` (about `14 days` after genesis) |
 | Block subsidy | `10 CTEAM` until the cap is reached |
 | Masternode collateral | `4,000 CTEAM` |
 | Post-PoS reward split | `4` to the staker, `6` to the masternode |
 | Governance cycle | `10,080` blocks (`14 days`) |
 
-Mainnet supply is capped in consensus. Transaction fees are paid to miners during the PoW bootstrap phase and burned once PoS is active. Post-v5.5 governance cycles can allocate up to `100,800 CTEAM` per full 14-day cycle.
+Mainnet supply is capped in consensus. Transaction fees are paid to miners during the PoW bootstrap phase and burned once PoS is active. Post-v5.5 governance cycles can allocate up to `27,777.5 CTEAM` per full 14-day cycle.
+
+Version 2.0.0 starts a new mainnet. The v1 blockchain and its balances do not carry over. Back up the old data directory and wallet before starting v2 with a fresh data directory. Testnet and regtest retain their existing genesis blocks.
 
 Quick Start
 -----------

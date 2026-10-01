@@ -781,8 +781,8 @@ build_depends() {
         make_opts="$make_opts NO_UPNP=1"
     fi
 
-    print_info "Running: make HOST=$HOST $make_opts"
-    make HOST="$HOST" $make_opts
+    print_info "Running: make HOST=$HOST CARGO_MANIFEST=$REPO_ROOT/Cargo.toml $make_opts"
+    make HOST="$HOST" "CARGO_MANIFEST=$REPO_ROOT/Cargo.toml" $make_opts
 
     print_success "Dependencies built successfully"
 }

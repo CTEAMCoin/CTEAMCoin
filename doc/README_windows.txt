@@ -1,19 +1,22 @@
-PIVX Core
-=====================
+CTEAM Core v2.0
+==============
 
 Intro
 -----
-PIVX is a free open source peer-to-peer electronic cash system that is
-completely decentralized, without the need for a central server or trusted
-parties.  Users hold the crypto keys to their own money and transact directly
-with each other, with the help of a P2P network to check for double-spending.
+CTEAM is an open source peer-to-peer cryptocurrency. Keep your wallet backups
+and private keys safe; they control access to your coins.
 
 
 Setup
 -----
-Unpack the files into a directory and run pivx-qt.exe.
+Run the 64-bit Windows installer, or unpack the portable wallet and run
+cteam-qt.exe. The installer includes the required Sapling parameters.
 
-PIVX Core is the original PIVX client and it builds the backbone of the network.
-However, it downloads and stores the entire history of PIVX transactions;
-depending on the speed of your computer and network connection, the synchronization
-process can take anywhere from a few hours to a day or more.
+Version 2 starts a new mainnet. The v1 blockchain and balances do not carry over.
+Back up your old wallet and data directory before using v2. To select a fresh
+data directory, run:
+
+    cteam-qt.exe -choosedatadir
+
+Do not delete your old wallet. Installing or uninstalling CTEAM does not remove
+wallet data, which is separate from the application installation directory.

@@ -202,9 +202,9 @@ build_depends() {
         # Build with appropriate parallelism
         # Use -j1 if parallel builds fail (some packages have issues)
         log_info "Building with $JOBS parallel jobs..."
-        if ! make HOST=$HOST -j$JOBS; then
+        if ! make HOST=$HOST CARGO_MANIFEST="$REPO_ROOT/Cargo.toml" -j$JOBS; then
             log_warn "Parallel build failed, retrying with -j4..."
-            make HOST=$HOST -j4
+            make HOST=$HOST CARGO_MANIFEST="$REPO_ROOT/Cargo.toml" -j4
         fi
         log_info "Dependencies built successfully!"
     fi

@@ -10,6 +10,7 @@
 #include "blocksignature.h"
 #include "miner.h"
 #include "net.h"
+#include "pow.h"
 #include "primitives/transaction.h"
 #include "script/sign.h"
 #include "spork.h"
@@ -270,11 +271,13 @@ BOOST_AUTO_TEST_CASE(mainnet_genesis_retime_lock_test)
 {
     SelectParams(CBaseChainParams::MAIN);
 
-    BOOST_CHECK_EQUAL(Params().GenesisBlock().nTime, 1785103200U);
+    BOOST_CHECK_EQUAL(Params().GenesisBlock().nTime, 1790812800U);
+    BOOST_CHECK_EQUAL(Params().GenesisBlock().nNonce, 290352U);
     BOOST_CHECK_EQUAL(Params().GetConsensus().hashGenesisBlock,
-                      uint256S("0x00000af1784b2656d98a5052dfda8a2580835c7817bed4c0bb8294d36390fa62"));
+                      uint256S("0x00000183bb9e2d06ea650a50a08739de79fd73d02a4bd419ff0761a3ebe7d3a4"));
     BOOST_CHECK_EQUAL(Params().GenesisBlock().hashMerkleRoot,
-                      uint256S("0x16f4d84a103eda63bca9d899579901214dd002c88b1b2bbdf74369bb8ba006cb"));
+                      uint256S("0x88f115cc50944074636087a6284d842da456b0a90987368fc2e786e4d0057842"));
+    BOOST_CHECK(CheckProofOfWork(Params().GenesisBlock().GetHash(), Params().GenesisBlock().nBits));
     BOOST_CHECK_EQUAL(Params().Checkpoints().mapCheckpoints->at(0), Params().GetConsensus().hashGenesisBlock);
     BOOST_CHECK_EQUAL(Params().GetConsensus().nTargetSpacing, 2 * 60);
     BOOST_CHECK_EQUAL(Params().GetConsensus().vUpgrades[Consensus::UPGRADE_POS].nActivationHeight, 10081);
@@ -285,9 +288,9 @@ BOOST_AUTO_TEST_CASE(mainnet_message_start_isolated_from_retired_chain_test)
     SelectParams(CBaseChainParams::MAIN);
 
     const auto& messageStart = Params().MessageStart();
-    BOOST_CHECK_EQUAL(messageStart[0], 0xc5);
-    BOOST_CHECK_EQUAL(messageStart[1], 0x17);
-    BOOST_CHECK_EQUAL(messageStart[2], 0x76);
+    BOOST_CHECK_EQUAL(messageStart[0], 0xc6);
+    BOOST_CHECK_EQUAL(messageStart[1], 0x20);
+    BOOST_CHECK_EQUAL(messageStart[2], 0x26);
     BOOST_CHECK_EQUAL(messageStart[3], 0xca);
 }
 

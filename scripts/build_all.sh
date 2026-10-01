@@ -97,22 +97,16 @@ make_zip() {
 }
 
 copy_windows_installer() {
-  local version installer_expected installer_found
+  local version installer_expected
   version="$(get_client_package_version "$REPO_ROOT/configure.ac")"
   installer_expected="cteam-${version}-win64-setup.exe"
 
-  if [ -f "$REPO_ROOT/$installer_expected" ]; then
-    installer_found="$REPO_ROOT/$installer_expected"
-  else
-    installer_found=$(ls -t "$REPO_ROOT"/cteam-*-win64-setup.exe 2>/dev/null | head -n 1 || true)
-  fi
-
-  if [ -z "$installer_found" ]; then
-    echo "missing windows installer (make deploy did not produce cteam-*-win64-setup.exe)" >&2
+  if [ ! -s "$REPO_ROOT/$installer_expected" ]; then
+    echo "missing windows installer: $installer_expected" >&2
     exit 1
   fi
 
-  cp "$installer_found" "$DIST_DIR/$installer_expected"
+  cp "$REPO_ROOT/$installer_expected" "$DIST_DIR/$installer_expected"
   log "wrote $DIST_DIR/$installer_expected"
 }
 

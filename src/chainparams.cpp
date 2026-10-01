@@ -172,12 +172,12 @@ static Consensus::LLMQParams llmq400_85 = {
  * + Contains no strange transactions
  */
 static MapCheckpoints mapCheckpoints = {
-    {0, uint256S("0x00000af1784b2656d98a5052dfda8a2580835c7817bed4c0bb8294d36390fa62")},
+    {0, uint256S("0x00000183bb9e2d06ea650a50a08739de79fd73d02a4bd419ff0761a3ebe7d3a4")},
 };
 
 static const CCheckpointData data = {
     &mapCheckpoints,
-    1785103200, // * UNIX timestamp of genesis checkpoint block (0)
+    1790812800, // * UNIX timestamp of genesis checkpoint block (0)
     0,          // * total number of transactions between genesis and last checkpoint
     1800        // * estimated number of transactions per day after checkpoint
 };
@@ -206,10 +206,10 @@ public:
     {
         strNetworkID = "main";
 
-        genesis = CreateCteamGenesisBlock("CTEAM Genesis 2026-07-27", 1785103200, 57002, 0x1e0ffff0, 1, 0 * COIN);
+        genesis = CreateCteamGenesisBlock("CTEAM v2.0 Genesis 2026-10-01", 1790812800, 290352, 0x1e0ffff0, 1, 0 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256S("0x00000af1784b2656d98a5052dfda8a2580835c7817bed4c0bb8294d36390fa62"));
-        assert(genesis.hashMerkleRoot == uint256S("0x16f4d84a103eda63bca9d899579901214dd002c88b1b2bbdf74369bb8ba006cb"));
+        assert(consensus.hashGenesisBlock == uint256S("0x00000183bb9e2d06ea650a50a08739de79fd73d02a4bd419ff0761a3ebe7d3a4"));
+        assert(genesis.hashMerkleRoot == uint256S("0x88f115cc50944074636087a6284d842da456b0a90987368fc2e786e4d0057842"));
 
         consensus.fPowAllowMinDifficultyBlocks = false;
         consensus.fPowNoRetargeting = false;
@@ -294,9 +294,9 @@ public:
          * The characters are rarely used upper ASCII, not valid as UTF-8, and produce
          * a large 4-byte int at any alignment.
          */
-        pchMessageStart[0] = 0xc5;
-        pchMessageStart[1] = 0x17;
-        pchMessageStart[2] = 0x76;
+        pchMessageStart[0] = 0xc6;
+        pchMessageStart[1] = 0x20;
+        pchMessageStart[2] = 0x26;
         pchMessageStart[3] = 0xca;
         nDefaultPort = 31616;
 

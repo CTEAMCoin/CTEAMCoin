@@ -589,7 +589,7 @@ BOOST_FIXTURE_TEST_CASE(IsCoinbaseValueValid_test, TestingSetup)
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-superblock-cb-amt");
 }
 
-BOOST_FIXTURE_TEST_CASE(coinbase_value_deferred_when_tiertwo_unsynced, TestingSetup)
+BOOST_FIXTURE_TEST_CASE(coinbase_value_deferred_when_tiertwo_unsynced, RegTestingSetup)
 {
     g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_INITIAL);
 
