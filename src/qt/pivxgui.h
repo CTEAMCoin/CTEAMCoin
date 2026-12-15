@@ -62,6 +62,7 @@ public:
         The client model represents the part of the core that communicates with the P2P network, and is wallet-agnostic.
     */
     void setClientModel(ClientModel* clientModel);
+    void showMinimizedOrTray();
 
 
     void resizeEvent(QResizeEvent *event) override;
@@ -186,6 +187,7 @@ private:
 #endif
 
     //
+    bool canMinimizeToTray() const;
     QSystemTrayIcon* trayIcon = nullptr;
     QMenu* trayIconMenu = nullptr;
     Notificator* notificator = nullptr;

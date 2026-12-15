@@ -9,6 +9,7 @@
 
 #include "bitcoinaddressvalidator.h"
 #include "bitcoinunits.h"
+#include "guiconstants.h"
 #include "qvalidatedlineedit.h"
 #include "walletmodel.h"
 
@@ -44,7 +45,9 @@
 #include <QDesktopServices>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QDir>
 #include <QFileDialog>
+#include <QSaveFile>
 #include <QFont>
 #include <QLineEdit>
 #include <QScreen>
@@ -407,13 +410,12 @@ void bringToFront(QWidget* w)
 
     if (w) {
         // activateWindow() (sometimes) helps with keyboard focus on Windows
-        if (w->isMinimized()) {
-            w->showNormal();
-        } else {
-            w->show();
-        }
-        w->activateWindow();
+        // Clear only the minimized flag so a maximized wallet stays maximized.
+        if (w->isMinimized())
+            w->setWindowState(w->windowState() & ~Qt::WindowMinimized);
+        w->show();
         w->raise();
+        w->activateWindow();
     }
 }
 
@@ -477,143 +479,152 @@ bool ToolTipToRichTextFilter::eventFilter(QObject* obj, QEvent* evt)
     return QObject::eventFilter(obj, evt);
 }
 
-#ifdef WIN32
-fs::path static StartupShortcutPath()
+#if defined(Q_OS_LINUX) || defined(Q_OS_WIN)
+static QString startupArguments()
 {
-    std::string chain = gArgs.GetChainName();
-    if (chain == CBaseChainParams::TESTNET)
-        return GetSpecialFolderPath(CSIDL_STARTUP) / "CTEAM (testnet).lnk";
-    else if (chain == CBaseChainParams::REGTEST)
-        return GetSpecialFolderPath(CSIDL_STARTUP) / "CTEAM (regtest).lnk";
+    const auto chain = gArgs.GetChainName();
+    return QStringLiteral("-min -testnet=%1 -regtest=%2")
+        .arg(chain == CBaseChainParams::TESTNET ? 1 : 0)
+        .arg(chain == CBaseChainParams::REGTEST ? 1 : 0);
+}
+#endif
 
-    return GetSpecialFolderPath(CSIDL_STARTUP) / "CTEAM.lnk";
+#ifdef WIN32
+static QString StartupShortcutPath()
+{
+    QString name = QStringLiteral(QAPP_ORG_NAME);
+    const auto chain = gArgs.GetChainName();
+    if (chain == CBaseChainParams::TESTNET)
+        name += " (testnet)";
+    else if (chain == CBaseChainParams::REGTEST)
+        name += " (regtest)";
+    return QDir(QString::fromStdWString(GetSpecialFolderPath(CSIDL_STARTUP).wstring())).filePath(name + ".lnk");
 }
 
 bool GetStartOnSystemStartup()
 {
-    // check for CTEAM*.lnk
-    return fs::exists(StartupShortcutPath());
+    return QFileInfo::exists(StartupShortcutPath());
 }
 
 bool SetStartOnSystemStartup(bool fAutoStart)
 {
-    // If the shortcut exists already, remove it for updating
-    fs::remove(StartupShortcutPath());
+    const QString shortcut = StartupShortcutPath();
+    if (!fAutoStart)
+        return !QFileInfo::exists(shortcut) || QFile::remove(shortcut);
 
-    if (fAutoStart) {
-        CoInitialize(nullptr);
-
-        // Get a pointer to the IShellLink interface.
-        IShellLinkW* psl = nullptr;
-        HRESULT hres = CoCreateInstance(CLSID_ShellLink, nullptr,
-            CLSCTX_INPROC_SERVER, IID_IShellLinkW,
-            reinterpret_cast<void**>(&psl));
-
-        if (SUCCEEDED(hres)) {
-            // Get the current executable path
-            WCHAR pszExePath[MAX_PATH];
-            GetModuleFileNameW(nullptr, pszExePath, ARRAYSIZE(pszExePath));
-
-            // Start client minimized
-            QString strArgs = "-min";
-            // Set -testnet option
-            strArgs += QString::fromStdString(strprintf(" -testnet=%d", gArgs.GetBoolArg("-testnet", false)));
-
-            // Set the path to the shortcut target
-            psl->SetPath(pszExePath);
-            PathRemoveFileSpecW(pszExePath);
-            psl->SetWorkingDirectory(pszExePath);
-            psl->SetShowCmd(SW_SHOWMINNOACTIVE);
-            psl->SetArguments(strArgs.toStdWString().c_str());
-
-            // Query IShellLink for the IPersistFile interface for
-            // saving the shortcut in persistent storage.
-            IPersistFile* ppf = nullptr;
-            hres = psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf));
-            if (SUCCEEDED(hres)) {
-                // Save the link by calling IPersistFile::Save.
-                hres = ppf->Save(StartupShortcutPath().wstring().c_str(), TRUE);
-                ppf->Release();
-                psl->Release();
-                CoUninitialize();
-                return true;
-            }
-            psl->Release();
-        }
-        CoUninitialize();
-        return false;
+    const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+    const auto directory = QDir::toNativeSeparators(QCoreApplication::applicationDirPath());
+    QString args = startupArguments();
+    if (gArgs.IsArgSet("-datadir")) {
+        const auto dataDir = QDir::toNativeSeparators(QString::fromStdWString(GetDataDir(false).wstring()));
+        args += QStringLiteral(" \"-datadir=%1\"").arg(dataDir);
     }
-    return true;
+
+    const HRESULT init = CoInitialize(nullptr);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE)
+        return false;
+    IShellLinkW* link = nullptr;
+    HRESULT result = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_IShellLinkW, reinterpret_cast<void**>(&link));
+    if (SUCCEEDED(result)) {
+        result = link->SetPath(executable.toStdWString().c_str());
+        if (SUCCEEDED(result)) result = link->SetWorkingDirectory(directory.toStdWString().c_str());
+        if (SUCCEEDED(result)) result = link->SetShowCmd(SW_SHOWMINNOACTIVE);
+        if (SUCCEEDED(result)) result = link->SetArguments(args.toStdWString().c_str());
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(result)) result = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
+        if (SUCCEEDED(result)) {
+            result = file->Save(QDir::toNativeSeparators(shortcut).toStdWString().c_str(), TRUE);
+            file->Release();
+        }
+        link->Release();
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return SUCCEEDED(result);
 }
 
 #elif defined(Q_OS_LINUX)
-
-// Follow the Desktop Application Autostart Spec:
-// http://standards.freedesktop.org/autostart-spec/autostart-spec-latest.html
-
-fs::path static GetAutostartDir()
+static QDir autostartDir()
 {
-    char* pszConfigHome = getenv("XDG_CONFIG_HOME");
-    if (pszConfigHome) return fs::path(pszConfigHome) / "autostart";
-    char* pszHome = getenv("HOME");
-    if (pszHome) return fs::path(pszHome) / ".config" / "autostart";
-    return fs::path();
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/autostart");
 }
 
-fs::path static GetAutostartFilePath()
+static QString autostartName()
 {
-    return GetAutostartDir() / "pivx.desktop";
+    const auto chain = gArgs.GetChainName();
+    QString name = QStringLiteral(QAPP_ORG_NAME);
+    if (chain == CBaseChainParams::TESTNET) name += " (testnet)";
+    if (chain == CBaseChainParams::REGTEST) name += " (regtest)";
+    return name;
+}
+
+static QString autostartPath()
+{
+    const auto chain = gArgs.GetChainName();
+    QString id = QStringLiteral(URI_SCHEME);
+    if (chain == CBaseChainParams::TESTNET) id += "-testnet";
+    if (chain == CBaseChainParams::REGTEST) id += "-regtest";
+    return autostartDir().filePath(id + ".desktop");
+}
+
+// Older clients shared pivx.desktop across wallets and networks. Only migrate
+// a launcher with our exact name and the command written by that client.
+static QString legacyAutostartPath()
+{
+    const QString path = autostartDir().filePath("pivx.desktop");
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
+    const auto lines = file.readAll().split('\n');
+    if (!lines.contains("Name=" + autostartName().toUtf8())) return {};
+    for (const auto& line : lines) {
+        if (line.startsWith("Exec=") && line.endsWith("/" URI_SCHEME "-qt " + startupArguments().toUtf8()))
+            return path;
+    }
+    return {};
 }
 
 bool GetStartOnSystemStartup()
 {
-    fsbridge::ifstream optionFile(GetAutostartFilePath());
-    if (!optionFile.good())
-        return false;
-    // Scan through file for "Hidden=true":
-    std::string line;
-    while (!optionFile.eof()) {
-        getline(optionFile, line);
-        if (line.find("Hidden") != std::string::npos &&
-            line.find("true") != std::string::npos)
-            return false;
-    }
-    optionFile.close();
+    QString path = autostartPath();
+    if (!QFileInfo::exists(path)) path = legacyAutostartPath();
+    if (path.isEmpty()) return false;
+    QSettings entry(path, QSettings::IniFormat);
+    entry.beginGroup("Desktop Entry");
+    return !entry.value("Hidden", false).toBool() && !entry.value("Exec").toString().isEmpty();
+}
 
-    return true;
+static QString desktopArgument(QString value)
+{
+    // Exec quoting is parsed after desktop-entry string escapes. Percent
+    // signs have a separate meaning as field codes, even in a quoted path.
+    value.replace('%', "%%");
+    value.replace('\\', "\\\\");
+    for (const auto ch : QStringLiteral("\"`$"))
+        value.replace(ch, QStringLiteral("\\") + ch);
+    value.replace('\\', "\\\\");
+    return '"' + value + '"';
 }
 
 bool SetStartOnSystemStartup(bool fAutoStart)
 {
+    const QString path = autostartPath();
+    const QString legacy = legacyAutostartPath();
     if (!fAutoStart) {
-        fs::remove(GetAutostartFilePath());
+        if (QFileInfo::exists(path) && !QFile::remove(path)) return false;
     } else {
-        char pszExePath[MAX_PATH+1];
-        ssize_t r = readlink("/proc/self/exe", pszExePath, sizeof(pszExePath) - 1);
-        if (r == -1)
+        const QString executable = QCoreApplication::applicationFilePath();
+        if (executable.isEmpty() || !autostartDir().mkpath(".")) return false;
+        QString command = desktopArgument(executable) + " " + startupArguments();
+        if (gArgs.IsArgSet("-datadir"))
+            command += " " + desktopArgument("-datadir=" + boostPathToQString(GetDataDir(false)));
+        if (command.contains('\n') || command.contains('\r')) return false;
+        const QByteArray contents = ("[Desktop Entry]\nType=Application\nName=" + autostartName() +
+                                     "\nExec=" + command + "\nTerminal=false\nHidden=false\n").toUtf8();
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(contents) != contents.size() || !file.commit())
             return false;
-        pszExePath[r] = '\0';
-
-        fs::create_directories(GetAutostartDir());
-
-        fsbridge::ofstream optionFile(GetAutostartFilePath(), std::ios_base::out | std::ios_base::trunc);
-        if (!optionFile.good())
-            return false;
-        // Write a pivx.desktop file to the autostart directory:
-        optionFile << "[Desktop Entry]\n";
-        optionFile << "Type=Application\n";
-        if (gArgs.GetBoolArg("-testnet", false))
-            optionFile << "Name=CTEAM (testnet)\n";
-        else if (gArgs.GetBoolArg("-regtest", false))
-            optionFile << "Name=CTEAM (regtest)\n";
-        else
-            optionFile << "Name=CTEAM\n";
-        optionFile << "Exec=" << pszExePath << strprintf(" -min -testnet=%d -regtest=%d\n", gArgs.GetBoolArg("-testnet", false), gArgs.GetBoolArg("-regtest", false));
-        optionFile << "Terminal=false\n";
-        optionFile << "Hidden=false\n";
-        optionFile.close();
     }
-    return true;
+    return legacy.isEmpty() || QFile::remove(legacy);
 }
 
 #else

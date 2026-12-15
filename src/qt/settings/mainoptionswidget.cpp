@@ -100,13 +100,15 @@ void SettingsMainOptionsWidget::onResetClicked()
 
 void SettingsMainOptionsWidget::setMapper(QDataWidgetMapper *mapper)
 {
-    mapper->addMapping(ui->pushSwitchStart, OptionsModel::StartAtStartup);
+#if defined(Q_OS_LINUX) || defined(Q_OS_WIN)
+    mapper->addMapping(ui->pushSwitchStart, OptionsModel::StartAtStartup, "checked");
+#endif
     mapper->addMapping(ui->threadsScriptVerif, OptionsModel::ThreadsScriptVerif);
     mapper->addMapping(ui->databaseCache, OptionsModel::DatabaseCache);
     /* Window */
 #ifndef Q_OS_MAC
-    mapper->addMapping(ui->checkBoxMinTaskbar, OptionsModel::MinimizeToTray);
-    mapper->addMapping(ui->checkBoxMinClose, OptionsModel::MinimizeOnClose);
+    mapper->addMapping(ui->checkBoxMinTaskbar, OptionsModel::MinimizeToTray, "checked");
+    mapper->addMapping(ui->checkBoxMinClose, OptionsModel::MinimizeOnClose, "checked");
 #endif
 }
 

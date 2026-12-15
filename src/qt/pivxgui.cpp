@@ -232,7 +232,9 @@ void PIVXGUI::createActions(const NetworkStyle* networkStyle)
     quitAction->setMenuRole(QAction::QuitRole);
 
     connect(toggleHideAction, &QAction::triggered, this, &PIVXGUI::toggleHidden);
-    connect(quitAction, &QAction::triggered, qApp, &QApplication::quit);
+    // QApplication::quit() sends a close event, which "Minimize on close"
+    // can veto. Exit the UI loop directly so main() runs requestShutdown().
+    connect(quitAction, &QAction::triggered, this, [] { QCoreApplication::exit(0); });
 }
 
 /**
@@ -380,8 +382,9 @@ void PIVXGUI::createTrayIconMenu()
 void PIVXGUI::trayIconActivated(QSystemTrayIcon::ActivationReason reason)
 {
     if (reason == QSystemTrayIcon::Trigger) {
-        // Click on system tray icon triggers show/hide of the main window
         toggleHidden();
+    } else if (reason == QSystemTrayIcon::DoubleClick) {
+        showNormalIfMinimized();
     }
 }
 #else
@@ -396,39 +399,50 @@ void PIVXGUI::macosDockIconActivated()
  }
 #endif
 
+bool PIVXGUI::canMinimizeToTray() const
+{
+    return clientModel && clientModel->getOptionsModel() &&
+           clientModel->getOptionsModel()->getMinimizeToTray() &&
+           trayIcon && trayIcon->isVisible() && QSystemTrayIcon::isSystemTrayAvailable();
+}
+
+void PIVXGUI::showMinimizedOrTray()
+{
+    // At login the desktop panel may not have started yet. Keep the taskbar
+    // entry until there is a tray icon the user can actually click.
+    if (canMinimizeToTray())
+        hide();
+    else
+        showMinimized();
+}
+
 void PIVXGUI::changeEvent(QEvent* e)
 {
     QMainWindow::changeEvent(e);
-#ifndef Q_OS_MAC // Ignored on Mac
-    if (e->type() == QEvent::WindowStateChange) {
-        if (clientModel && clientModel->getOptionsModel() && clientModel->getOptionsModel()->getMinimizeToTray()) {
-            QWindowStateChangeEvent* wsevt = static_cast<QWindowStateChangeEvent*>(e);
-            if (!(wsevt->oldState() & Qt::WindowMinimized) && isMinimized()) {
-                QTimer::singleShot(0, this, &PIVXGUI::hide);
-                e->ignore();
-            } else if ((wsevt->oldState() & Qt::WindowMinimized) && !isMinimized()) {
-                QTimer::singleShot(0, this, &PIVXGUI::show);
-                e->ignore();
-            }
-        }
+#ifndef Q_OS_MAC
+    if (e->type() == QEvent::WindowStateChange && isMinimized() &&
+        !(static_cast<QWindowStateChangeEvent*>(e)->oldState() & Qt::WindowMinimized)) {
+        // Let the window manager finish minimizing. A quick restore must win.
+        QTimer::singleShot(0, this, [this] {
+            if (isMinimized() && canMinimizeToTray())
+                hide();
+        });
     }
 #endif
 }
 
 void PIVXGUI::closeEvent(QCloseEvent* event)
 {
-#ifndef Q_OS_MAC // Ignored on Mac
-    if (clientModel && clientModel->getOptionsModel()) {
-        if (!clientModel->getOptionsModel()->getMinimizeOnClose()) {
-            QApplication::quit();
-        } else {
-            QMainWindow::showMinimized();
-            event->ignore();
-        }
+#ifndef Q_OS_MAC
+    if (clientModel && clientModel->getOptionsModel() &&
+        clientModel->getOptionsModel()->getMinimizeOnClose() && !ShutdownRequested()) {
+        event->ignore();
+        showMinimizedOrTray();
+        return;
     }
-#else
-    QMainWindow::closeEvent(event);
+    if (!m_isShuttingDown) QCoreApplication::exit(0);
 #endif
+    QMainWindow::closeEvent(event);
 }
 
 
@@ -526,7 +540,7 @@ bool PIVXGUI::openStandardDialog(QString title, QString body, QString okBtn, QSt
 
 void PIVXGUI::showNormalIfMinimized(bool fToggleHidden)
 {
-    if (!clientModel)
+    if (!clientModel || m_isShuttingDown || ShutdownRequested())
         return;
     if (!isHidden() && !isMinimized() && !GUIUtil::isObscured(this) && fToggleHidden) {
         hide();

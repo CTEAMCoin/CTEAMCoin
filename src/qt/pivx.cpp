@@ -760,7 +760,7 @@ void BitcoinApplication::initializeResult(int retval)
 
         // If -min option passed, start window minimized.
         if (gArgs.GetBoolArg("-min", false)) {
-            window->showMinimized();
+            window->showMinimizedOrTray();
         } else {
             window->show();
         }
