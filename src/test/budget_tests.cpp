@@ -461,6 +461,50 @@ static CMutableTransaction NewCoinBase(int nHeight, CAmount cbaseAmt, const CScr
     return tx;
 }
 
+BOOST_FIXTURE_TEST_CASE(mainnet_masternode_recovery_window, TestingSetup)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK_EQUAL(GetMasternodePayment(10561), 6 * COIN);
+    const int previousSyncPhase = g_tiertwo_sync_state.GetSyncPhase();
+    g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_INITIAL);
+
+    for (int height = 10562; height < 10622; ++height) {
+        BOOST_CHECK_EQUAL(GetMasternodePayment(height), 0);
+        BOOST_CHECK_EQUAL(GetBlockValue(height), 10 * COIN);
+        CBlockIndex previous;
+        previous.nHeight = height - 1;
+        BOOST_CHECK(CanBuildRequiredMasternodePayment(&previous));
+        CMutableTransaction coinbase = NewCoinBase(height, 0, CScript() << OP_TRUE);
+        CMutableTransaction coinstake;
+        masternodePayments.FillBlockPayee(coinbase, coinstake, &previous, true);
+        BOOST_REQUIRE_EQUAL(coinbase.vout.size(), 1U);
+        BOOST_CHECK(coinbase.vout[0].IsEmpty());
+        CValidationState state;
+        BOOST_CHECK(IsCoinbaseValueValid(MakeTransactionRef(coinbase), 0, state, &previous));
+    }
+
+    BOOST_CHECK_EQUAL(GetMasternodePayment(10622), 6 * COIN);
+    BOOST_CHECK_EQUAL(GetMasternodePayment(10623), 6 * COIN);
+    for (int height : {10561, 10622}) {
+        CBlockIndex previous;
+        previous.nHeight = height - 1;
+        CValidationState state;
+        BOOST_CHECK(!IsCoinbaseValueValid(MakeTransactionRef(NewCoinBase(height, 0, CScript() << OP_TRUE)),
+                                         0, state, &previous));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-amt");
+    }
+    g_tiertwo_sync_state.SetCurrentSyncPhase(previousSyncPhase);
+
+    for (const auto& network : {CBaseChainParams::TESTNET, CBaseChainParams::REGTEST}) {
+        SelectParams(network);
+        for (int height : {10561, 10562, 10621, 10622}) {
+            BOOST_CHECK_EQUAL(GetMasternodePayment(height),
+                             std::min(Params().GetConsensus().nNewMNBlockReward, GetBlockValue(height)));
+        }
+    }
+    SelectParams(CBaseChainParams::MAIN);
+}
+
 BOOST_FIXTURE_TEST_CASE(IsCoinbaseValueValid_test, TestingSetup)
 {
     // IsCoinbaseValueValid uses mnodeman.GetBestHeight() internally to determine MN payment.

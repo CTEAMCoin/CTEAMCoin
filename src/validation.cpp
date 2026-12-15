@@ -875,6 +875,8 @@ CAmount GetBlockValue(int nHeight)
 
 static constexpr int MAINNET_MASTERNODE_PAYMENT_START_HEIGHT = 10500;
 static constexpr int TESTNET_MASTERNODE_PAYMENT_START_HEIGHT = 5041;
+static constexpr int MAINNET_MASTERNODE_RECOVERY_START_HEIGHT = 10562;
+static constexpr int MAINNET_MASTERNODE_RECOVERY_END_HEIGHT = 10622;
 
 int64_t GetMasternodePayment(int nHeight)
 {
@@ -884,6 +886,11 @@ int64_t GetMasternodePayment(int nHeight)
     // Regtest: allow masternode payments from height 1 for unit-test coverage of the
     // legacy winner system without requiring a full PoS staking setup.
     if (!Params().IsRegTestNet() && !consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_POS)) return 0;
+
+    // Let the stalled mainnet confirm its first collateral without changing historical payouts.
+    if (Params().NetworkIDString() == CBaseChainParams::MAIN &&
+        nHeight >= MAINNET_MASTERNODE_RECOVERY_START_HEIGHT &&
+        nHeight < MAINNET_MASTERNODE_RECOVERY_END_HEIGHT) return 0;
 
     // Give a new PoS chain enough confirmed blocks to create and broadcast its
     // first legacy masternodes before their payouts are required.
