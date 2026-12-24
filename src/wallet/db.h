@@ -15,7 +15,9 @@
 #include "version.h"
 
 #include <atomic>
+#include <cstdio>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -38,6 +40,8 @@ private:
     // Don't change into fs::path, as that can result in
     // shutdown problems/crashes caused by a static initialized internal pointer.
     std::string strPath;
+    // Berkeley borrows this stream; keep it alive until its environment closes.
+    std::unique_ptr<FILE, decltype(&fclose)> m_error_file{nullptr, &fclose};
 
 public:
     std::unique_ptr<DbEnv> dbenv;
@@ -83,7 +87,7 @@ public:
     void CheckpointLSN(const std::string& strFile);
 
     void CloseDb(const std::string& strFile);
-    void ReloadDbEnv();
+    bool ReloadDbEnv();
 
     DbTxn* TxnBegin(int flags = DB_TXN_WRITE_NOSYNC)
     {
@@ -146,7 +150,7 @@ public:
 
     /** Back up the entire database to a file.
      */
-    bool Backup(const std::string& strDest);
+    bool Backup(const std::string& strDest, bool exclusive = false);
 
     /** Make sure all changes are flushed to disk.
      */
@@ -154,13 +158,14 @@ public:
 
     void IncrementUpdateCounter();
 
-    void ReloadDbEnv();
+    bool ReloadDbEnv();
 
     std::atomic<unsigned int> nUpdateCounter;
     unsigned int nLastSeen;
     unsigned int nLastFlushed;
     int64_t nLastWalletUpdate;
     fs::path GetPathToFile() { return env->Directory() / strFile; }
+    bool IsMock() const { return env && env->IsMock(); }
 
 private:
     /** BerkeleyDB specific */
@@ -317,7 +322,7 @@ public:
         if (!pdb)
             return nullptr;
         Dbc* pcursor = nullptr;
-        int ret = pdb->cursor(nullptr, &pcursor, 0);
+        int ret = pdb->cursor(activeTxn, &pcursor, 0);
         if (ret != 0)
             return nullptr;
         return pcursor;
@@ -358,9 +363,14 @@ public:
         return 0;
     }
 
+    // Erase every key whose serialized bytes begin with prefix, inside the
+    // active transaction. Used to scrub wallet note-cache rows.
+    bool ErasePrefix(const std::vector<unsigned char>& prefix);
+
 public:
     bool TxnBegin()
     {
+        if (!pdb && !env) return true; // Dummy batches have successful no-op writes.
         if (!pdb || activeTxn)
             return false;
         DbTxn* ptxn = env->TxnBegin();
@@ -372,6 +382,7 @@ public:
 
     bool TxnCommit()
     {
+        if (!pdb && !env) return true;
         if (!pdb || !activeTxn)
             return false;
         int ret = activeTxn->commit(0);
@@ -381,6 +392,7 @@ public:
 
     bool TxnAbort()
     {
+        if (!pdb && !env) return true;
         if (!pdb || !activeTxn)
             return false;
         int ret = activeTxn->abort();

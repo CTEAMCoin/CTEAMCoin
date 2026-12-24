@@ -11,6 +11,12 @@
 
 class CScheduler;
 class CWallet;
+namespace pqmnauth { class LocalOperator; }
+// Caller holds cs_main throughout access. Pending credentials confer no authority.
+const pqmnauth::LocalOperator* GetPQOperator();
+namespace pqanchor { class Store; }
+// Thread-safe durable finalized-anchor store; null until opened. Never reset by reindex.
+pqanchor::Store* GetPQAnchorStore();
 
 namespace boost
 {
@@ -25,7 +31,7 @@ void InitLogging();
 //!Parameter interaction: change current parameters depending on various rules
 void InitParameterInteraction();
 
-/** Initialize CTEAM core: Basic context setup.
+/** Initialize OrganicLife core: Basic context setup.
  *  @note This can be done before daemonization. Do not call Shutdown() if this function fails.
  *  @pre Parameters should be parsed and config file should be read.
  */

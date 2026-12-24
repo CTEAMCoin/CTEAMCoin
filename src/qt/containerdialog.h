@@ -1,4 +1,4 @@
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -36,6 +36,7 @@ QString loadStyleSheet();
 
 void setCssProperty(QWidget* wid, const QString& value, bool forceUpdate);
 void bindRoundedDialogMask(QDialog* dialog, QWidget* contentFrame, int radiusPx);
+void fitRoundedDialogBeforeShow(QDialog* dialog);
 bool isLightTheme();
 void setDialogOwnsOpenPosition(QDialog* dialog, bool enabled);
 void setDialogPopAnimationTarget(QDialog* dialog, QWidget* target);
@@ -48,6 +49,17 @@ public:
         QDialog(parent, flags)
     {
         setDialogOwnsOpenPosition(this, true);
+        setProperty("designRole", "wallet-dialog");
+    }
+
+    void setVisible(bool visible) override
+    {
+        // Position before Qt exposes the native window or paints its first frame.
+        if (visible && !isVisible() && centerOnShow && isWindow()) {
+            fitRoundedDialogBeforeShow(this);
+            centerOnParentOrScreen();
+        }
+        QDialog::setVisible(visible);
     }
 
 protected:
@@ -117,7 +129,9 @@ protected:
         if (!source) source = parentWidget();
 
         if (source && !source->styleSheet().isEmpty()) {
-            setStyleSheet(source->styleSheet());
+            // Qt already inherits the parent's sheet. Installing another copy
+            // reparses the entire wallet theme on every modal opening.
+            if (source != parentWidget()) setStyleSheet(source->styleSheet());
             return;
         }
 
@@ -144,7 +158,8 @@ protected:
             anchorRect = primary->availableGeometry();
         }
         if (anchorRect.isNull()) return;
-        move(anchorRect.center() - QPoint(width() / 2, height() / 2));
+        const QPoint origin = anchorRect.center() - rect().center();
+        if (pos() != origin) move(origin);
     }
 
     void initRoundedContainerFrame(QWidget* frame, int radiusPx = 16)
@@ -193,11 +208,11 @@ protected:
         auto* header = new QWidget(shell);
         header->setObjectName(headerObjectName);
         header->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        header->setMinimumHeight(52);
-        header->setMaximumHeight(58);
+        header->setMinimumHeight(64);
+        header->setMaximumHeight(72);
 
         auto* headerLayout = new QHBoxLayout(header);
-        headerLayout->setContentsMargins(18, 10, 14, 10);
+        headerLayout->setContentsMargins(24, 14, 20, 14);
         headerLayout->setSpacing(8);
 
         if (QWidget* titleParent = titleLabel->parentWidget()) {
@@ -212,18 +227,12 @@ protected:
         }
 
         titleLabel->setParent(header);
-        titleLabel->setAlignment(Qt::AlignCenter);
+        titleLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        titleLabel->setStyleSheet(QString());
+        titleLabel->setMargin(0);
         closeButton->setParent(header);
 
-        const QSize closeRefSize = closeButton->minimumSize().isValid()
-                ? closeButton->minimumSize()
-                : closeButton->sizeHint();
-        auto* leftAnchor = new QWidget(header);
-        leftAnchor->setFixedSize(std::max(20, closeRefSize.width()), std::max(20, closeRefSize.height()));
-        leftAnchor->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-
-        headerLayout->addWidget(leftAnchor, 0, Qt::AlignLeft | Qt::AlignVCenter);
-        headerLayout->addWidget(titleLabel, 1, Qt::AlignCenter);
+        headerLayout->addWidget(titleLabel, 1, Qt::AlignLeft | Qt::AlignVCenter);
         headerLayout->addWidget(closeButton, 0, Qt::AlignRight | Qt::AlignVCenter);
 
         bodyFrame->setParent(shell);

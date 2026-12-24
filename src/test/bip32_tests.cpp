@@ -1,6 +1,6 @@
 // Copyright (c) 2013 The Bitcoin Core developers
 // Copyright (c) 2019-2020 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -8,7 +8,7 @@
 
 #include "key.h"
 #include "key_io.h"
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include <string>
 #include <vector>
@@ -37,53 +37,53 @@ struct TestVector {
 
 TestVector test1 =
   TestVector("000102030405060708090a0b0c0d0e0f")
-    ("sP2tJC4YKGcB9dvbHEmKDTKhNX2ZWNdKm84qfbUYnj6QWEe4GR8toAN3Qq1uwEzxk8cpVSDiWdg4QRFtSmQzxdgNPc4UHfE7DSFmL4HmPebagqS",
-     "sP2tSVmE4B7XTe3xxDie15THQnjwXNJmWzXtsg9jGrj6NAuUE74Wt1sP3XKJG2R4qYvGQ6muXcfwocuHV1iWphqZboqFYvMFvQVQAfRFRhHr3LD",
+    ("sqmNqPMpujqeaDkkJf5KgDx4sPgqmBPyaCZ7LAFFDj6BVmV5oRfNwW5FKibcR8tt22MN7UFXFXudY8ZbEVKCVx1Evb7DU9TmorJE8niuDU13w4y",
+     "sqmNyh4WeeLztDt7ye2eTr5eufQDnB5RL52AYEvRhrisMhkVm7b12MaaxQtzjvJz7Sep28oiGWuWwLCzGjciN2AS8nszjQavWpXryPrPFUakGjE",
      0x80000000)
-    ("sP2tJEKxJyueEu3aRqu2RDCLFZ8fqCBg9CYrMCuSkpUXURqLdhS5DPu8XyNKiWZfVSXMVeWHNsDV94KyRAP8ufQkTVXCVJ2N8k9yqzRKhJq28e9",
-     "sP2tSY2e3tQzYuAx6prMCqKvHpr3rBs7u51uZHadEx7DLN6kbPMhJFQUAffi3HmQFGJE79fbtuzpBykACmkEUJ7kPsumco2QANCHsg46rrecj4v",
+    ("sqmNqRdEuT97fUsjTGD2syphkRnx5zxKxH381mg9BpUJTxgNAhxZMjcLSrx2CQTamLFu7gY67mT4GmdgCtHLSyjczUZwfnG2jACSeirTX5m8YXw",
+     "sqmNyjKveMeTyV178FAMfbxHnhWL6zdmi9WBDrMKfx6zKtwn8PtBSb7g5ZFQXBfKXA2mjBhQdpEPKh3rzVeS1cScvrxWoHG4knEkgQVEgckMxdY",
      1)
-    ("sP2tJGW5WmTXdbveGHwU9U6CrJ2KtaAn9EH9HXaHM6FLR4dYsEwCwCKSVYGZ8b2EuPEhTN8LAHfbFepT1U7xNzae99M8nVsDcPAFUix6zFVovST",
-     "sP2tSaCmFfxswc41wGtnw6DntZjhuZrDu6kCVcFTqDt2Gztxpvrq23pn8EZwTLxTrC5GZERHhjbFGghaLiGTbdujB3QD8Zz8E7y9YUNUPiBG2or",
+    ("sqmNqToN7Eh14BkoHiFUcEiaMAgc9NwRxJmQx6Lyn6F7QbUaQFTh5Y2eQRrFcUvABGyF5QA8uBuAPN89oC29vJuWg8Psxz6tCoCiHTPEp1WtvxL",
+     "sqmNymW3r9CMNBtAxhCoPrrAPSPzANcsiBEUAB2AGDsoGXjzMwPKAPXz389dwErP85opBGT6SdppQQ1H8SAf8xEbi2SxK4DnpY1cMCocDYxAn48",
      0x80000002)
-    ("sP2tJK7MZJHPLUn48TjZQ4VaDJ4U7j3JQms8d4oxbRYVavzzH68Kjx9sPypUgcD5MFg1otE4mfeCdbPRToGF668BCbVyNPqMhLDwCQsF5UAWr4C",
-     "sP2tScp3JCnjeUuRoSgtBgdAFZmr8iikAeLBq9V95ZBBSsGQEn3wpofD2g7s1PB5pRam4hSgJCYAh6XUZv1DBepvJ8qsVBYgP4D69k7h2Nce2rX",
+    ("sqmNqWQe9mWrm4cD9t3Zrq7wiAikNXoxDrMQHdaf2RYGaTr1p6eotHs5JsQBAW6zd9QZRvFsWZsmmJh8FXASdQT3jaYiYt52HkGQ19JNuJZMhrJ",
+     "sqmNyp7Ktg2D54japrzteTFXkSS8PXVPyipTViFqWZAxSQ7RmnaRy9NQwZhZVH516KKJgjUV36mjpoqBMduQiy9nq7tcffnLyUFYxUYpr7PjE6Q",
      2)
-    ("sP2tJMLkPjQLWxT3CwDH6Khf6oDnCYL33NBL4YhFrP4xuNZbeBkgoirEbZHQMwCTm3pkHCMEug89gLHY2DcFBPZNvByEHBPYXX7mD6n6E1itUyg",
-     "sP2tSf3S8dugpxaQsvAbswqF94wADY1UoEePGdNSLWhemJq1bsgJtaMaEFanghaYH5zC8VaNv7mjbuye36ufP5NGVXRutRdmw92oJiarXsnRRGC",
+    ("sqmNqYe2zCdowYHCEMXHZ6L2bft4TM6grSfbj7TxHP4jtuQdBCHAx4ZSWSs6qq6P2wZHuEP3eaMip3bEowWSihtFTB1yTfdD7wAE1qDE3sAR8Mc",
+     "sqmNyrLij79AFYQZuLUcLiTcdwbSULn8cK8ewC98mWhRkqg38tCo2v4n99AVAbUTYyijkXcBf21JjdHLpporvPh92WUf4usSXZ5G7T1zMdp1GUB",
      1000000000)
-    ("sP2tJP4WsR1ae5qEjGzjCsGPQWDmzmuLrrzMro5p6fT77Sx6MKA5L96trfSTzm7QcJuTktdnR23xDXz8ce1GHF4DmT8M9iodKzhQ24Q1UCRUEdW",
-     "sP2tSgmCcKWvx5xcQFx3zVPySmwA1mancjTR4skzao5nyPDWK15hQzcEVMjrKZMkC17GjtydhUkgSxWm3Gv2v9NzcV5TDvQ143nWb49DGygUHLX",
+    ("sqmNqaMoTtF44ffPkhJjfdtkuNt4FafzfwUdXMrWXfSt6yo7tKgZUUp6mZ2AUf1KtCe1Nvfb9vHXMFHqQMuTpZP6JSB6LD3HvQjrpnq9J1ddi1F",
+     "sqmNyt4VCnkQNfnmRgG4TG2LwebSGaMSRowgjSXh1o5Zxv4Xr1cBZLKSQFKYoTFfTtqpMw1SSNzFafpTpzpETThs9U8CQQdfeTpyPnaM6oeLpmM",
      0);
 
 TestVector test2 =
   TestVector("fffcf9f6f3f0edeae7e4e1dedbd8d5d2cfccc9c6c3c0bdbab7b4b1aeaba8a5a29f9c999693908d8a8784817e7b7875726f6c696663605d5a5754514e4b484542")
-    ("sP2tJC4YKGcB9dvbGrGeKcPypikKkZmkSkKfMBGH5fqEUckvZQA5yK8yqjBWHM5wTNynPzTWRJLDoVm9AZ9E5pbXXX4R9bRa3vkReRxsfWqEjeT",
-     "sP2tSVmE4B7XTe3xwqDy7EXZrzThmZTCCcniZFwTZoTvLZ2LX65i4AeKURUtc6C824UMe9XLGu8Q5iwUaYScs8EGDBA21LRW4kQ8jv3Unekv6TA",
+    ("sqmNqPMpujqeaDkkJGaenP2MKbQc1NYQFpow1k2yWfq1U9bx6Qga7erBkcmCmEyrjGiL22VKACZnwD4qxH3Rd8vQ4W7AL5fEeLntTAQ1VQaSDun",
+     "sqmNyh4WeeLztDt7yFXya19wMs7z2NDr1hGzDpi9zoThL5sN46cCCWMXPK4b5z63HxCuGBZ91oMyDSFBNGLpQSZ8kACmBpfAfASbYeUccNi4Q7Z",
      0)
-    ("sP2tJFLHazJ8dekfo7rwTPmrtX9r7XX19iowuM1eFUrgZ2ctFNc4YaV3zZkkrp3qFTzDcJwgHXKyCac7KiZuxyHws7ihReAExGtomv5Y6m31Aj2",
-     "sP2tSZ2yKtoUwet3U6pGF1uSvnsE8XCSubH17RgpjcVNQxtJD4XgdRzPdG49BbTvf8KC3omAAuY8WtMbw45SRQjK9QKR1WqZTEZssKx39uYjp5g",
+    ("sqmNqSdaBTXc4EappYAwvAQEPPp8NLHexoJDZunLgUrTYZTunP8YgvCFuTLTLhwkXMimELyV2RZYLHup7SU7WHcpQ6mSc8PuYgwGaeWfvbiD9Yk",
+     "sqmNykLFvN2xNEiCVX8GhnXpRfXWPKy6ifmGmzTXAcV9QVjKk54AmmhbY9dqfVMqw23jfqnxuomhebfJimydxj4BgPNAC15E3ecLg4PAykp9enX",
      0xFFFFFFFF)
-    ("sP2tJGVLqbKf1Yvmxz57sqmWMrqQWGjuhCydzW6BAsmTCmPGhfqXATuNCdYMUCHx1CbKPpsDwNBaVo2hzPSFjsn4bGBKxinJK19peJM8wYByo9r",
-     "sP2tSaC2aVq1KZ49dy2SfTu6Q8YnXGRMT5ShCamMf1Q94hegfMm9FKQhqKqjnwwuPP3fx363wvjmZtriNHpD9nLSihkySF4uDkJ8f7HZvPNtbd6",
+    ("sqmNqTndS4Z8S8kvzQP8LcPsrjVgm5WZWHTuf4rsbsmECJEJEgN1Joca7X83x6BsH6Ks1ru2gGR9dWLQn7LTHC6w8FE59D1xuRCHT2nGmNQ3qUr",
+     "sqmNymVKAy4Uk8tJfPLT8EXTu1D4n5C1G9vxs9Y461Pv4EViCNHdPf7ukDRSGqqpfGnDa57rgpyLhcARA1iQh6fKFgoicjJZpALbTqihk8mp3ox",
      1)
-    ("sP2tJKJKFcJbBCDy4bkFwVv5KomdqocQoPtuJwb31wRnWejiNVhgTyS56XvjJzV5o5Hbz1Kmn1Gp8vLY5BhGenD1rbeEYzz9XYb2a526BxHxyqx",
-     "sP2tSczzzWowVCMLjahaj83fN5V1roHrZGMxX2GDW54UNb18LBdJYpwQjEE7dk9XR6FNFzSkhDp9ySXvgzbNCfrpjBaGa1bi4rGX8uiJQ22QVqG",
+    ("sqmNqWbbr5Y4bn48624GQGYSpgRv6cP4cUPAyWMjSwRZWBajuWEAcK9H1RWRntP14y29c3MaWuWPGdeErubUC6XtPagyjVDp7xdVNoTE1rAipAx",
+     "sqmNypJHaz3QunBVm11bBtg2rx9J7c4WNLrEBb2uw54FN7r9sC9nhAece7op7e3Sgyyut2UZS83j79qdUiVZjzBhGAd1kVqNfGJywe9SDqLYB7T",
      0xFFFFFFFE)
-    ("sP2tJLUMAaEwnbBgMYyrfyjchKTpkY5mrNXQLeJvYf8CMQzxpr2cZeN5d4HpwecazSp3wSyQaWLXBXfPiprfLfKXZxLgpuJe5qgSSJ6fixSbZ42",
-     "sP2tSeB2uUkJ6bK42XwBTbsCjbBCmXmDcEzTYiz72nktDMGNnXxEeVsRFkbDGSsv3WdeoZjT13b9Mp7WW7gjicmKR2FSPx92D4J9UVipTm957CV",
+    ("sqmNqXmdm3URDB1qNyHs8kMzCC871LrRfT1g1D5cyf7yLwqzMrZ6hz5HXwsXRYWWGLYbZV1DKQa6KEy6WYkrsyeQ6wPS1PYJgFiuF2XoYhLx4MW",
+     "sqmNyqUKVwymXB9D3xFBvNVaETqV2LXsRKUjDHkoTnkfCt7QKYUinqadAeAukLmqKQNCRbmFjwpiVXRDHqawFw6Bx1JBaSNgoULcHE9xHZu3JT5",
      2)
-    ("sP2tJMqP81TTJmVv6pAkQ3sJg4qo9bct6hSUzovoxSUgzCrYu3NBjHHqodEq23gs82AkTWBdrRqw5EgPDFvAAm1RtDCGU58j2CyB7bHrPYELSj6",
-     "sP2tSfY4ruxocmdHmo85BfztiLZBAbJKrZuYCtbzSa7Nr97xrjHop8oBSKYDLrYvCXiiqsbBHoDxouxCYfaFSw8YTzzACoeXGURsAs4NYMkKtsc",
+    ("sqmNqZ8fiUgvjML58EUkrpVgAwW5QQPXumvkfNhWPSUTyjhaS3tfsd13iWpXVwanPuuJ5YDSbL5WCwz5zypMi5LJRCF1eZNPcd1dvKizDM8EyqP",
+     "sqmNyrqMTPCH3MTSoDS5eSdGDDDTRQ4yfePosTNgsa79qfxzPjpHxUWPMD7upkSqURTGTucz2hTXwdFuLPUSzFTQzz2uPHtBrtUKybVWN8con72",
      0);
 
 TestVector test3 =
   TestVector("4b381541583be4423346c643850da4b320e46a87ae3d2a4e6da11eba819cd4acba45d239319ac14f863b8d5ab5a0d0c64d2e8a1e7d1457df2e5a3c51c73235be")
-    ("sP2tJC4YKGcB9dvbFuioqztn2i1MdD6rCcUw4X2qUxrnkJqiXePMdTNwnzR2mLcvGyZRa5DNFJDECAazbrn8vXdxwriZGqKnnVCGS9UaC1ayEzd",
-     "sP2tSVmE4B7XTe3xvtg8dd2N4yijeCnHxUwzGbi1y6VUcF78VLJyiJtHRgiR65vHy5hgirC5qppVz9gBwC3w6ZNgzefGXcz9GBk72dhqSZkR45A",
+    ("sqmNqPMpujqeaDkkHL2pJmX9Xafdt1sW1gyCj5oXuxrZjqgk4euqmo69hszjFEWqYsHyC7FAzCSoKsthPagLTqxqUqmJTKZTNuEjEsui1oVDTTp",
+     "sqmNyh4WeeLztDt7xJz96PejZrP1u1YwmZSFwAUiQ6VFbmxA2LqTrebVLaJ7ZypDEySELtDtaj457rytiux8dshZXdi1i7DorbnZqN8yGQU4Wu8",
       0x80000000)
-    ("sP2tJERk4ESJq1HwTSpD59EH5xm2KZiEMTtqU1GnJCYdgcm5nfWpCx9osTCk54TS1LAAmSiD2Fxy37nVEKiUrma9X6zVwwGgLLh4vKqUrQMRdd1",
-     "sP2tSY8Ro8wf91RK8RmXrmMs8EUQLZPg7LMtg5wxnLBKYZ2VkMSSHof9W9W8PrGeK32cAzqVrmcNdtJeajh5fmxSkQrtxkuC1M1v9efVPxtasXk",
+    ("sqmNqRj2ehfnFb86Us8DXureaqRJaNUtAYP78a3UjCYQg9c7Kg3JMHs1nLnSYxMMHDtiPUk1mACYAq6C23cgQ5u2463F8RWLvkjXj4GcgEGWeNY",
+     "sqmNyjRiPcB8ZbFU9r5YKXzEd78gbNAKvQrALeifDLB6Y5sXHMxvS9NMR35pskAZavm9o2sJbfqwmbcMNTbHD6HKHPue9F8rbm4NxP6dDob2Xvs",
       0);
 
 static void RunTest(const TestVector &test) {
@@ -98,11 +98,11 @@ static void RunTest(const TestVector &test) {
         pubkey.Encode(data);
 
         // Test private key
-        BOOST_CHECK(KeyIO::EncodeExtKey(key) == derive.prv);
+        BOOST_CHECK_EQUAL(KeyIO::EncodeExtKey(key), derive.prv);
         BOOST_CHECK(KeyIO::DecodeExtKey(derive.prv) == key); //ensure a base58 decoded key also matches
 
         // Test public key
-        BOOST_CHECK(KeyIO::EncodeExtPubKey(pubkey) == derive.pub);
+        BOOST_CHECK_EQUAL(KeyIO::EncodeExtPubKey(pubkey), derive.pub);
         BOOST_CHECK(KeyIO::DecodeExtPubKey(derive.pub) == pubkey); //ensure a base58 decoded pubkey also matches
 
         // Derive new keys

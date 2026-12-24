@@ -23,7 +23,6 @@
 
 const QString AddressTableModel::Send = "S";
 const QString AddressTableModel::Receive = "R";
-const QString AddressTableModel::Zerocoin = "X";
 const QString AddressTableModel::Delegator = "D";
 const QString AddressTableModel::Delegable = "E";
 const QString AddressTableModel::ColdStaking = "C";
@@ -35,7 +34,6 @@ struct AddressTableEntry {
     enum Type {
         Sending,
         Receiving,
-        Zerocoin,
         Delegator,
         Delegable,
         ColdStaking,
@@ -146,6 +144,25 @@ public:
     void refreshAddressTable()
     {
         cachedAddressTable.clear();
+        sendNum = recvNum = dellNum = coldSendNum = shieldedSendNum = 0;
+        if (Params().SupportsPQ()) {
+            auto entries = wallet->GetPQLabels();
+            const auto addresses = wallet->GetPQAddresses();
+            std::set<std::string> owned(addresses.begin(), addresses.end());
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            for (const auto& receiver : wallet->GetPQShieldedReceivers())
+                owned.insert(pqshwallet::EncodeAddress(receiver));
+#endif
+            for (const auto& address : owned) entries.emplace(address, "");
+            for (const auto& entry : entries) {
+                const bool mine = owned.count(entry.first);
+                if (mine) ++recvNum;
+                else ++sendNum;
+                cachedAddressTable.append(AddressTableEntry(
+                    mine ? AddressTableEntry::Receiving : AddressTableEntry::Sending,
+                    QString::fromStdString(entry.second), QString::fromStdString(entry.first), 0));
+            }
+        }
         {
             LOCK(wallet->cs_wallet);
             for (auto it = wallet->NewAddressBookIterator(); it.IsValid(); it.Next()) {
@@ -263,39 +280,6 @@ public:
             updatePurposeCachedCounted(purpose.toStdString(), false);
             break;
             }
-        }
-    }
-
-    void updateEntry(const QString &pubCoin, const QString &isUsed, int status)
-    {
-        // Find address / label in model
-        QList<AddressTableEntry>::iterator lower = std::lower_bound(
-            cachedAddressTable.begin(), cachedAddressTable.end(), pubCoin, AddressTableEntryLessThan());
-        QList<AddressTableEntry>::iterator upper = std::upper_bound(
-            cachedAddressTable.begin(), cachedAddressTable.end(), pubCoin, AddressTableEntryLessThan());
-        int lowerIndex = (lower - cachedAddressTable.begin());
-        bool inModel = (lower != upper);
-        AddressTableEntry::Type newEntryType = AddressTableEntry::Zerocoin;
-
-        switch(status)
-        {
-            case CT_NEW:
-                if (inModel) {
-                    qWarning() << "AddressTablePriv_ZC::updateEntry : Warning: Got CT_NEW, but entry is already in model";
-                }
-                parent->beginInsertRows(QModelIndex(), lowerIndex, lowerIndex);
-                cachedAddressTable.insert(lowerIndex, AddressTableEntry(newEntryType, isUsed, pubCoin, 0));
-                parent->endInsertRows();
-                break;
-            case CT_UPDATED:
-                if (!inModel) {
-                    qWarning() << "AddressTablePriv_ZC::updateEntry : Warning: Got CT_UPDATED, but entry is not in model";
-                    break;
-                }
-                lower->type = newEntryType;
-                lower->label = isUsed;
-                parent->emitDataChanged(lowerIndex);
-                break;
         }
     }
 
@@ -500,13 +484,13 @@ void AddressTableModel::updateEntry(const QString& address,
 }
 
 
-void AddressTableModel::updateEntry(const QString &pubCoin, const QString &isUsed, int status)
+void AddressTableModel::refreshPQ()
 {
-    // Update stealth address book model from Bitcoin core
-    priv->updateEntry(pubCoin, isUsed, status);
+    if (!Params().SupportsPQ()) return;
+    beginResetModel();
+    priv->refreshAddressTable();
+    endResetModel();
 }
-
-
 
 QString AddressTableModel::addRow(const QString& type, const QString& label, const QString& address)
 {
@@ -515,6 +499,14 @@ QString AddressTableModel::addRow(const QString& type, const QString& label, con
 
     editStatus = OK;
 
+    if (type == Send && Params().SupportsPQ()) {
+        if (!wallet->SetPQLabel(strAddress, strLabel)) {
+            editStatus = INVALID_ADDRESS;
+            return {};
+        }
+        refreshPQ();
+        return address;
+    }
     if (type == Send) {
         if (!walletModel->validateAddress(address)) {
             editStatus = INVALID_ADDRESS;
@@ -566,6 +558,11 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex& parent
         // Also refuse to remove receiving addresses.
         return false;
     }
+    if (Params().SupportsPQ()) {
+        const bool ok = wallet->SetPQLabel(rec->address.toStdString(), "");
+        if (ok) refreshPQ();
+        return ok;
+    }
     const CChainParams::Base58Type addrType = (rec->type == AddressTableEntry::ColdStakingSend) ? CChainParams::STAKING_ADDRESS : CChainParams::PUBKEY_ADDRESS;
     {
         LOCK(wallet->cs_wallet);
@@ -577,6 +574,11 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex& parent
  */
 QString AddressTableModel::labelForAddress(const QString& address) const
 {
+    if (Params().SupportsPQ()) {
+        const auto entries = wallet->GetPQLabels();
+        const auto it = entries.find(address.toStdString());
+        return it == entries.end() ? QString() : QString::fromStdString(it->second);
+    }
     // TODO: Check why do we have empty addresses..
     if (!address.isEmpty()) {
         CWDestination dest = Standard::DecodeDestination(address.toStdString());

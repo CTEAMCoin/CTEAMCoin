@@ -5,17 +5,17 @@
 # See "man systemd.service" for details.
 
 # Note that almost all daemon options could be specified in
-# /etc/cteam/CTEAM.conf
+# /etc/cteampq/cteamcoin.conf
 
 [Unit]
 Description=CTEAM daemon
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/cteamd -daemon -conf=/etc/cteam/CTEAM.conf -pid=/run/cteamd/cteamd.pid
-# Creates /run/cteamd owned by cteam
+ExecStart=/usr/bin/cteamd -daemon -conf=/etc/cteampq/cteamcoin.conf -pid=/run/cteamd/cteamd.pid
+# Creates /run/cteamd owned by cteampq
 RuntimeDirectory=cteamd
-User=cteam
+User=cteampq
 Type=forking
 PIDFile=/run/cteamd/cteamd.pid
 Restart=on-failure

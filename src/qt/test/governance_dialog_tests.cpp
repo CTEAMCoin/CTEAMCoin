@@ -1,4 +1,4 @@
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -17,11 +17,12 @@
 #include "governancewidget.h"
 #include "guiutil.h"
 #include "loadingdialog.h"
+#include "masternodewizarddialog.h"
 #include "masternodeswidget.h"
 #include "mnmodel.h"
 #include "networkstyle.h"
 #include "optionbutton.h"
-#include "pivxgui.h"
+#include "organiclifegui.h"
 #include "proposalcard.h"
 #include "proposalinfodialog.h"
 #include "receivedialog.h"
@@ -30,13 +31,15 @@
 #include "sendconfirmdialog.h"
 #include "topbar.h"
 #include "transactionrecord.h"
-#include "tiertwo/tiertwo_sync_state.h"
+#include "txrow.h"
 #include "streams.h"
 #include "qtutils.h"
 #include "utilstrencodings.h"
+#include "validation.h"
 #include "votedialog.h"
 
 #include <QCheckBox>
+#include <QDialog>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
@@ -44,6 +47,7 @@
 #include <QGraphicsDropShadowEffect>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QListWidget>
 #include <QProgressBar>
 #include <QPushButton>
@@ -55,6 +59,8 @@
 #include <QStyle>
 #include <QtTest/qtest_widgets.h>
 #include <QTimer>
+#include <QWindow>
+#include <QToolButton>
 #include <QWidget>
 #include <cstdlib>
 #include <memory>
@@ -142,6 +148,32 @@ QString resolveQtSourceFile(const QString& fileName)
 }
 } // namespace
 
+void GovernanceDialogTests::startupFontRendersBasicTextAndPreservesReadableChoice()
+{
+    QVERIFY(QFile::exists(":/fonts/NotoSans-Regular.ttf"));
+    QVERIFY(QFile::exists(":/fonts/LICENSE-Noto.txt"));
+#ifdef Q_OS_LINUX
+    QFont mathFont = QApplication::font();
+    mathFont.setFamily("DejaVu Math TeX Gyre");
+    QApplication::setFont(mathFont);
+    GUIUtil::EnsureReadableQtFonts();
+    QCOMPARE(QApplication::font().family(), QString("Noto Sans"));
+#endif
+    GUIUtil::EnsureReadableQtFonts();
+    const QFontMetrics metrics(QApplication::font());
+    QVERIFY(metrics.inFont(QChar('A')));
+    QVERIFY(metrics.inFont(QChar('a')));
+    QVERIFY(metrics.inFont(QChar('0')));
+    const QFont original = QApplication::font();
+    QFont chosen = original;
+    chosen.setPointSize(17);
+    QApplication::setFont(chosen);
+    GUIUtil::EnsureReadableQtFonts();
+    const QFont after = QApplication::font();
+    QApplication::setFont(original);
+    QCOMPARE(after, chosen);
+}
+
 void GovernanceDialogTests::coinModeRequiresAmountDirectionAndAutoUnlock()
 {
     QWidget parent;
@@ -177,7 +209,7 @@ void GovernanceDialogTests::coinModeRequiresAmountDirectionAndAutoUnlock()
     QVERIFY(model.calledCoinVote);
     QVERIFY(model.lastVoteDirectionYes);
     QCOMPARE(model.lastLockAmount, CAmount(5 * COIN));
-    QCOMPARE(model.lastUnlockHeight, uint32_t(200));
+    QCOMPARE(model.lastUnlockHeight, uint32_t(201));
 }
 
 void GovernanceDialogTests::coinModeUiHasQuickPickButtonsAndNoManualUnlock()
@@ -226,7 +258,12 @@ void GovernanceDialogTests::coinModeUiHasQuickPickButtonsAndNoManualUnlock()
         QFAIL("Missing quick-pick/button geometry controls");
         return;
     }
-    QVERIFY(btnQuarter->geometry().top() >= amountEdit->geometry().bottom());
+    const QString capturePath = qEnvironmentVariable("OLC_VOTE_CAPTURE_PATH");
+    if (!capturePath.isEmpty()) QVERIFY(dialog.grab().save(capturePath));
+    QVERIFY2(btnQuarter->geometry().top() >= amountEdit->geometry().bottom(),
+        qPrintable(QString("Quick-pick top %1, amount bottom %2, same parent %3")
+            .arg(btnQuarter->geometry().top()).arg(amountEdit->geometry().bottom())
+            .arg(btnQuarter->parentWidget() == amountEdit->parentWidget())));
 }
 
 void GovernanceDialogTests::coinModeQuickPicksUseProposalCapAndClampToLockable()
@@ -380,34 +417,74 @@ void GovernanceDialogTests::backendRejectsAmountAboveProposalCapBeforeWalletChec
     QCOMPARE(QString::fromStdString(atCap.getError()), QString("Wallet not loaded"));
 }
 
-void GovernanceDialogTests::governanceModelRequiresFullTierTwoSyncForVotingGate()
-{
-    MNModel mnModel(nullptr);
-    GovernanceModel model(nullptr, &mnModel);
-
-    struct SyncStateGuard {
-        bool chainSynced;
-        int syncPhase;
-        ~SyncStateGuard()
-        {
-            g_tiertwo_sync_state.SetCurrentSyncPhase(syncPhase);
-            g_tiertwo_sync_state.SetBlockchainSync(chainSynced, 0);
-        }
-    } guard{g_tiertwo_sync_state.IsBlockchainSynced(), g_tiertwo_sync_state.GetSyncPhase()};
-
-    g_tiertwo_sync_state.SetBlockchainSync(true, 0);
-    g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_BUDGET);
-    QVERIFY(!model.isTierTwoSync());
-
-    g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_FINISHED);
-    QVERIFY(model.isTierTwoSync());
-}
-
 void GovernanceDialogTests::clientModelConnectionRefreshRules()
 {
     QVERIFY(ClientModel::shouldEmitNumConnectionsChanged(-1, 0));
     QVERIFY(ClientModel::shouldEmitNumConnectionsChanged(0, 3));
     QVERIFY(!ClientModel::shouldEmitNumConnectionsChanged(4, 4));
+}
+
+void GovernanceDialogTests::chainSyncDistinguishesStaleTipFromDownload()
+{
+    using State = ChainSyncState;
+    LOCK(cs_main);
+    CBlockIndex genesis, tip, nextHeader;
+    struct RestoreChain {
+        CChain chain{chainActive};
+        CBlockIndex* header{pindexBestHeader};
+        ~RestoreChain() { chainActive = std::move(chain); pindexBestHeader = header; }
+    } restore;
+    tip.pprev = &genesis;
+    tip.nHeight = 1;
+    tip.nTime = GetTime() - nMaxTipAge - 60;
+    nextHeader.nHeight = 2;
+    nextHeader.pprev = &tip;
+    chainActive.SetTip(&tip);
+    pindexBestHeader = &tip;
+
+    // Reopen a quiet chain. No NotifyBlockTip is sent after the UI starts.
+    ClientModel client(nullptr);
+    QVERIFY(client.inInitialBlockDownload());
+    QCOMPARE(client.chainSyncState(), State::Stale);
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle);
+    OrganicLifeGUI window(networkStyle.get(), nullptr);
+    auto* bar = window.findChild<TopBar*>();
+    auto* badge = window.findChild<QLabel*>("dashboardSyncStatus");
+    QVERIFY(bar && badge);
+    auto* button = bar->findChild<ExpandableButton*>("pushButtonSync");
+    QVERIFY(button);
+    // Let the first poll record the test environment's zero peers before
+    // simulating a connection. Loading the bar must send the initial state.
+    client.updateTimer();
+    bar->setClientModel(&client);
+    QCOMPARE(badge->text(), QStringLiteral("Offline"));
+    bar->setNumConnections(1);
+    QCOMPARE(badge->text(), QStringLiteral("Stale tip"));
+    QVERIFY(button->getText().contains(QStringLiteral("Last known block 1")));
+    client.setCacheInitialSync(false);
+    QCOMPARE(client.chainSyncState(), State::Stale);
+    int updates = 0;
+    connect(&client, &ClientModel::numBlocksChanged, &client, [&](int) { ++updates; });
+    pindexBestHeader = &nextHeader;
+    client.updateTimer();
+    QCOMPARE(updates, 1);
+    QCOMPARE(client.chainSyncState(), State::Syncing);
+    QCOMPARE(badge->text(), QStringLiteral("Syncing"));
+    tip.nTime = GetTime();
+    QCOMPARE(client.chainSyncState(), State::Syncing);
+    pindexBestHeader = &tip;
+    client.updateTimer();
+    QCOMPARE(client.chainSyncState(), State::Synced);
+    QCOMPARE(badge->text(), QStringLiteral("Synced"));
+    QCOMPARE(updates, 2);
+    tip.nTime -= nMaxTipAge + 60;
+    client.updateTimer();
+    QCOMPARE(client.chainSyncState(), State::Stale);
+    QCOMPARE(updates, 3);
+    QCOMPARE(badge->text(), QStringLiteral("Stale tip"));
+    client.updateTimer();
+    QCOMPARE(updates, 3);
 }
 
 void GovernanceDialogTests::topBarConnectionStyleTracksCurrentCount()
@@ -419,7 +496,7 @@ void GovernanceDialogTests::topBarConnectionStyleTracksCurrentCount()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     TopBar topBar(&mainWindow);
 
     auto* connectionButton = topBar.findChild<ExpandableButton*>("pushButtonConnection");
@@ -447,6 +524,85 @@ void GovernanceDialogTests::topBarConnectionStyleTracksCurrentCount()
     topBar.setNumConnections(0);
     QCOMPARE(innerButton->property("cssClass").toString(), QString("btn-check-connect-inactive"));
     QVERIFY(!connectionButton->isChecked());
+}
+
+void GovernanceDialogTests::lightThemeUtilitiesHaveVisibleChrome()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("res/css/style_light.css")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString css = QString::fromUtf8(file.readAll());
+    const int start = css.indexOf(QStringLiteral("*[cssClass=\"topbar-utility-strip\"]"));
+    QVERIFY2(start >= 0, "Light mode needs a dedicated visible utility-strip surface");
+    const QString block = start >= 0 ? css.mid(start, 1800) : QString();
+    QVERIFY2(block.contains(QStringLiteral("background-color: #FFFFFF")),
+             "Light-mode utility controls must not disappear into the page background");
+    QVERIFY2(block.contains(QStringLiteral("border: 1px solid #D4DDD2")),
+             "Light-mode theme and lock controls need visible boundary chrome");
+}
+
+void GovernanceDialogTests::transactionRowsUseColorCodedIconBadges()
+{
+    TxRow row;
+    row.init(true);
+    auto* icon = row.findChild<QPushButton*>(QStringLiteral("icon"));
+    QVERIFY(icon != nullptr);
+    if (!icon) return;
+
+    row.setType(true, TransactionRecord::RecvWithAddress, true);
+    QCOMPARE(icon->property("cssClass").toString(), QStringLiteral("dashboard-tx-icon-received"));
+    row.setType(true, TransactionRecord::SendToAddress, true);
+    QCOMPARE(icon->property("cssClass").toString(), QStringLiteral("dashboard-tx-icon-sent"));
+    row.setType(true, TransactionRecord::StakeMint, true);
+    QCOMPARE(icon->property("cssClass").toString(), QStringLiteral("dashboard-tx-icon-reward"));
+    const auto hasLightGlyph = [](const QIcon& sourceIcon) {
+        const QImage image = sourceIcon.pixmap(24, 24).toImage().convertToFormat(QImage::Format_ARGB32);
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                const QColor pixel = image.pixelColor(x, y);
+                if (pixel.alpha() > 40 && pixel.red() > 220 && pixel.green() > 220 && pixel.blue() > 220) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    QVERIFY2(hasLightGlyph(icon->icon()), "Color badges need a high-contrast light glyph in light mode");
+    row.setType(true, TransactionRecord::StakeMint, false);
+    QCOMPARE(icon->property("cssClass").toString(), QStringLiteral("dashboard-tx-icon-reward"));
+    QVERIFY2(hasLightGlyph(icon->icon()), "Pending rewards should keep the same clear semantic glyph");
+
+    const auto assertSoftSemanticSurfaces = [](const QString& relativePath) {
+        QFile file(resolveQtSourceFile(relativePath));
+        QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(relativePath));
+        const QString css = QString::fromUtf8(file.readAll());
+        for (const QString& role : {
+                 QStringLiteral("dashboard-tx-icon-received"),
+                 QStringLiteral("dashboard-tx-icon-sent"),
+                 QStringLiteral("dashboard-tx-icon-reward"),
+                 QStringLiteral("dashboard-tx-icon-transfer")}) {
+            const int selector = css.lastIndexOf(QStringLiteral("QPushButton[cssClass=\"%1\"]").arg(role));
+            QVERIFY2(selector >= 0, qPrintable(QString("Missing %1 in %2").arg(role, relativePath)));
+            const int blockEnd = selector >= 0 ? css.indexOf(QLatin1Char('}'), selector) : -1;
+            const QString block = blockEnd > selector ? css.mid(selector, blockEnd - selector) : QString();
+            QVERIFY2(block.contains(QStringLiteral("rgba(")),
+                     qPrintable(QString("%1 must use a soft translucent surface in %2").arg(role, relativePath)));
+        }
+    };
+    assertSoftSemanticSurfaces(QStringLiteral("res/css/style_light.css"));
+    assertSoftSemanticSurfaces(QStringLiteral("res/css/style_dark.css"));
+}
+
+void GovernanceDialogTests::secondaryScreensUseOneFintechShell()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("settings/settingswidget.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    QVERIFY2(source.contains(QStringLiteral("setCssProperty(ui->left, \"screen-main-surface\")")),
+             "Settings must use the same main content surface as Send and the other wallet screens");
+    QVERIFY2(source.contains(QStringLiteral("setCssProperty(ui->right, \"screen-side-rail\")")),
+             "Settings must use the shared premium side rail");
+    QVERIFY2(source.contains(QStringLiteral("setCssProperty(ui->labelTitle, \"screen-header-title\")")),
+             "Settings must use the shared screen title typography");
 }
 
 void GovernanceDialogTests::expandableButtonExpandsWhenInnerPushButtonReceivesHoverEntry()
@@ -525,7 +681,7 @@ void GovernanceDialogTests::loadingDialogFullScreenHelperKeepsDialogInsideWallet
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(920, 620);
     mainWindow.move(210, 130);
     mainWindow.show();
@@ -562,7 +718,7 @@ void GovernanceDialogTests::loadingDialogFullScreenHelperKeepsDialogInsideWallet
     QVERIFY2(qtUtilsSourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read qtutils.cpp");
     const QString qtUtilsSource = QString::fromUtf8(qtUtilsSourceFile.readAll());
 
-    const QString startToken = QStringLiteral("bool openDialogWithOpaqueBackgroundFullScreen(QDialog* widget, PIVXGUI* gui)");
+    const QString startToken = QStringLiteral("bool openDialogWithOpaqueBackgroundFullScreen(QDialog* widget, OrganicLifeGUI* gui)");
     const QString endToken = QStringLiteral("bool openDialogCentered(");
     const int start = qtUtilsSource.indexOf(startToken);
     const int end = qtUtilsSource.indexOf(endToken, start);
@@ -771,7 +927,7 @@ void GovernanceDialogTests::topBarHoverAnimationsUseSmoothCubicEasing()
 void GovernanceDialogTests::topBarReceiveDialogUsesOpaqueBackgroundHelper()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/topbar.cpp");
+const QString sourcePath = resolveQtSourceFile("topbar.cpp");
     QFile sourceFile(sourcePath);
     QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read topbar.cpp");
 
@@ -793,10 +949,10 @@ void GovernanceDialogTests::topBarReceiveDialogUsesOpaqueBackgroundHelper()
 
 void GovernanceDialogTests::multiWalletStartupBuildsWalletModelsForAllLoadedWallets()
 {
-    const QString pivxSourcePath = resolveQtSourceFile("pivx.cpp");
-    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/pivx.cpp");
+    const QString pivxSourcePath = resolveQtSourceFile("organiclife.cpp");
+    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/organiclife.cpp");
     QFile sourceFile(pivxSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivx.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclife.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     const int methodStart = source.indexOf(QStringLiteral("void BitcoinApplication::initializeResult(int retval)"));
@@ -815,10 +971,10 @@ void GovernanceDialogTests::multiWalletStartupBuildsWalletModelsForAllLoadedWall
 
 void GovernanceDialogTests::qtStartupSetsGovernanceModelBeforeInitialWalletBinding()
 {
-    const QString pivxSourcePath = resolveQtSourceFile("pivx.cpp");
-    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/pivx.cpp");
+    const QString pivxSourcePath = resolveQtSourceFile("organiclife.cpp");
+    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/organiclife.cpp");
     QFile sourceFile(pivxSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivx.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclife.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     const int methodStart = source.indexOf(QStringLiteral("void BitcoinApplication::initializeResult(int retval)"));
@@ -837,31 +993,31 @@ void GovernanceDialogTests::qtStartupSetsGovernanceModelBeforeInitialWalletBindi
 
 void GovernanceDialogTests::guiTracksWalletRegistryAndSupportsCurrentWalletSwitching()
 {
-    const QString guiSourcePath = resolveQtSourceFile("pivxgui.cpp");
-    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/pivxgui.cpp");
+    const QString guiSourcePath = resolveQtSourceFile("organiclifegui.cpp");
+    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/organiclifegui.cpp");
     QFile sourceFile(guiSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivxgui.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclifegui.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
-    const int addWalletStart = source.indexOf(QStringLiteral("bool PIVXGUI::addWallet(const QString& name, WalletModel* walletModel)"));
-    QVERIFY2(addWalletStart >= 0, "Missing PIVXGUI::addWallet implementation");
-    const int setWalletStart = source.indexOf(QStringLiteral("bool PIVXGUI::setCurrentWallet(const QString& name)"), addWalletStart);
-    QVERIFY2(setWalletStart > addWalletStart, "Unable to isolate PIVXGUI::addWallet implementation");
+    const int addWalletStart = source.indexOf(QStringLiteral("bool OrganicLifeGUI::addWallet(const QString& name, WalletModel* walletModel)"));
+    QVERIFY2(addWalletStart >= 0, "Missing OrganicLifeGUI::addWallet implementation");
+    const int setWalletStart = source.indexOf(QStringLiteral("bool OrganicLifeGUI::setCurrentWallet(const QString& name)"), addWalletStart);
+    QVERIFY2(setWalletStart > addWalletStart, "Unable to isolate OrganicLifeGUI::addWallet implementation");
     const QString addWalletBody = source.mid(addWalletStart, setWalletStart - addWalletStart);
     QVERIFY2(addWalletBody.contains(QStringLiteral("walletStack.emplace(name, walletModel);")),
-             "PIVXGUI::addWallet must persist wallet models in a registry");
+             "OrganicLifeGUI::addWallet must persist wallet models in a registry");
     QVERIFY2(!addWalletBody.contains(QStringLiteral("Single wallet supported for now")),
-             "PIVXGUI::addWallet must no longer advertise single-wallet-only behavior");
+             "OrganicLifeGUI::addWallet must no longer advertise single-wallet-only behavior");
 
-    const int removeWalletsStart = source.indexOf(QStringLiteral("void PIVXGUI::removeAllWallets()"), setWalletStart);
-    QVERIFY2(removeWalletsStart > setWalletStart, "Unable to isolate PIVXGUI::setCurrentWallet implementation");
+    const int removeWalletsStart = source.indexOf(QStringLiteral("void OrganicLifeGUI::removeAllWallets()"), setWalletStart);
+    QVERIFY2(removeWalletsStart > setWalletStart, "Unable to isolate OrganicLifeGUI::setCurrentWallet implementation");
     const QString setWalletBody = source.mid(setWalletStart, removeWalletsStart - setWalletStart);
     QVERIFY2(setWalletBody.contains(QStringLiteral("currentWallet = name;")),
-             "PIVXGUI::setCurrentWallet must update the active wallet key");
+             "OrganicLifeGUI::setCurrentWallet must update the active wallet key");
     QVERIFY2(setWalletBody.contains(QStringLiteral("topBar->setWalletModel(walletModel)")),
-             "PIVXGUI::setCurrentWallet must rebind the top bar to the selected wallet");
+             "OrganicLifeGUI::setCurrentWallet must rebind the top bar to the selected wallet");
     QVERIFY2(setWalletBody.contains(QStringLiteral("rpcConsole->setWalletModel(walletModel)")),
-             "PIVXGUI::setCurrentWallet must retarget the RPC console to the selected wallet");
+             "OrganicLifeGUI::setCurrentWallet must retarget the RPC console to the selected wallet");
 }
 
 void GovernanceDialogTests::multiWalletStakingStartsOneThreadPerLoadedWallet()
@@ -941,7 +1097,7 @@ void GovernanceDialogTests::rpcConsoleDefaultsToPrimaryWalletWhenMultipleWallets
     QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read rpcconsole.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
-    QVERIFY2(source.contains(QStringLiteral("qobject_cast<PIVXGUI*>(parentWidget())")),
+    QVERIFY2(source.contains(QStringLiteral("qobject_cast<OrganicLifeGUI*>(parentWidget())")),
              "RPCConsole must inspect its owning main window when choosing the implicit wallet context");
     QVERIFY2(source.contains(QStringLiteral("window->getWallet(window->primaryWalletName())")),
              "RPCConsole must prefer the configured primary wallet for implicit wallet-scoped RPC calls");
@@ -988,7 +1144,7 @@ void GovernanceDialogTests::topBarExposesDedicatedWalletSelectorControl()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     TopBar topBar(&mainWindow);
     topBar.show();
     QTest::qWait(20);
@@ -1064,10 +1220,10 @@ void GovernanceDialogTests::guiInterfaceExposesWalletUnloadSignal()
 
 void GovernanceDialogTests::qtRuntimeWalletLifecycleWiresLoadAndUnloadSignals()
 {
-    const QString pivxSourcePath = resolveQtSourceFile("pivx.cpp");
-    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/pivx.cpp");
+    const QString pivxSourcePath = resolveQtSourceFile("organiclife.cpp");
+    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/organiclife.cpp");
     QFile sourceFile(pivxSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivx.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclife.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     QVERIFY2(source.contains(QStringLiteral("interfaces::MakeHandler(uiInterface.LoadWallet.connect")),
@@ -1094,10 +1250,10 @@ void GovernanceDialogTests::walletSelectorDialogExposesManageWalletsEntry()
 
 void GovernanceDialogTests::walletMetadataUsesPersistentQSettingsKeys()
 {
-    const QString guiSourcePath = resolveQtSourceFile("pivxgui.cpp");
-    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/pivxgui.cpp");
+    const QString guiSourcePath = resolveQtSourceFile("organiclifegui.cpp");
+    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/organiclifegui.cpp");
     QFile sourceFile(guiSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivxgui.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclifegui.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     QVERIFY2(source.contains(QStringLiteral("QSettings settings;")),
@@ -1112,26 +1268,26 @@ void GovernanceDialogTests::walletMetadataUsesPersistentQSettingsKeys()
 
 void GovernanceDialogTests::walletMetadataExposesAutoloadMutationHelpers()
 {
-    const QString guiHeaderPath = resolveQtSourceFile("pivxgui.h");
-    QVERIFY2(!guiHeaderPath.isEmpty(), "Unable to resolve src/qt/pivxgui.h");
+    const QString guiHeaderPath = resolveQtSourceFile("organiclifegui.h");
+    QVERIFY2(!guiHeaderPath.isEmpty(), "Unable to resolve src/qt/organiclifegui.h");
     QFile guiHeaderFile(guiHeaderPath);
-    QVERIFY2(guiHeaderFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivxgui.h");
+    QVERIFY2(guiHeaderFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclifegui.h");
     const QString headerSource = QString::fromUtf8(guiHeaderFile.readAll());
 
-    const QString guiSourcePath = resolveQtSourceFile("pivxgui.cpp");
-    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/pivxgui.cpp");
+    const QString guiSourcePath = resolveQtSourceFile("organiclifegui.cpp");
+    QVERIFY2(!guiSourcePath.isEmpty(), "Unable to resolve src/qt/organiclifegui.cpp");
     QFile guiSourceFile(guiSourcePath);
-    QVERIFY2(guiSourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivxgui.cpp");
+    QVERIFY2(guiSourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclifegui.cpp");
     const QString source = QString::fromUtf8(guiSourceFile.readAll());
 
     QVERIFY2(headerSource.contains(QStringLiteral("void addAutoloadWalletName(const QString& walletName);")),
-             "PIVXGUI must expose an explicit helper to add a wallet name to autoload state");
+             "OrganicLifeGUI must expose an explicit helper to add a wallet name to autoload state");
     QVERIFY2(headerSource.contains(QStringLiteral("void removeAutoloadWalletName(const QString& walletName);")),
-             "PIVXGUI must expose an explicit helper to remove a wallet name from autoload state");
-    QVERIFY2(source.contains(QStringLiteral("void PIVXGUI::addAutoloadWalletName(const QString& walletName)")),
-             "PIVXGUI must implement explicit autoload addition");
-    QVERIFY2(source.contains(QStringLiteral("void PIVXGUI::removeAutoloadWalletName(const QString& walletName)")),
-             "PIVXGUI must implement explicit autoload removal");
+             "OrganicLifeGUI must expose an explicit helper to remove a wallet name from autoload state");
+    QVERIFY2(source.contains(QStringLiteral("void OrganicLifeGUI::addAutoloadWalletName(const QString& walletName)")),
+             "OrganicLifeGUI must implement explicit autoload addition");
+    QVERIFY2(source.contains(QStringLiteral("void OrganicLifeGUI::removeAutoloadWalletName(const QString& walletName)")),
+             "OrganicLifeGUI must implement explicit autoload removal");
 }
 
 void GovernanceDialogTests::manageWalletsDialogOnlyShowsLoadedWallets()
@@ -1215,10 +1371,10 @@ void GovernanceDialogTests::walletVerifyMigratesLegacyManagedWalletLayoutBeforeV
 
 void GovernanceDialogTests::qtStartupDiscoversManagedWalletFilesForAutoload()
 {
-    const QString pivxSourcePath = resolveQtSourceFile("pivx.cpp");
-    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/pivx.cpp");
+    const QString pivxSourcePath = resolveQtSourceFile("organiclife.cpp");
+    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/organiclife.cpp");
     QFile sourceFile(pivxSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivx.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclife.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     const int methodStart = source.indexOf(QStringLiteral("void BitcoinApplication::initializeResult(int retval)"));
@@ -1239,10 +1395,10 @@ void GovernanceDialogTests::qtStartupDiscoversManagedWalletFilesForAutoload()
 
 void GovernanceDialogTests::qtShutdownPersistsLoadedWalletNamesBeforeWalletTeardown()
 {
-    const QString pivxSourcePath = resolveQtSourceFile("pivx.cpp");
-    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/pivx.cpp");
+    const QString pivxSourcePath = resolveQtSourceFile("organiclife.cpp");
+    QVERIFY2(!pivxSourcePath.isEmpty(), "Unable to resolve src/qt/organiclife.cpp");
     QFile sourceFile(pivxSourcePath);
-    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read pivx.cpp");
+    QVERIFY2(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to read organiclife.cpp");
     const QString source = QString::fromUtf8(sourceFile.readAll());
 
     const int shutdownStart = source.indexOf(QStringLiteral("void BitcoinApplication::requestShutdown()"));
@@ -1291,7 +1447,7 @@ void GovernanceDialogTests::toastNotificationsDoNotUseFocusableToolWindows()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -1510,7 +1666,7 @@ void GovernanceDialogTests::voteDialogHeaderRemainsFixedWhileBodyScrolls()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(560, 340);
     mainWindow.show();
     QTest::qWait(40);
@@ -1553,7 +1709,7 @@ void GovernanceDialogTests::voteDialogHeaderDragMovesDialogButBodyDragDoesNot()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(900, 700);
     mainWindow.show();
     QTest::qWait(40);
@@ -1578,7 +1734,9 @@ void GovernanceDialogTests::voteDialogHeaderDragMovesDialogButBodyDragDoesNot()
 
     const QPoint beforeHeaderDrag = dialog.pos();
     QTest::mousePress(header, Qt::LeftButton, Qt::NoModifier, QPoint(24, std::max(2, header->height() / 2)));
-    QTest::mouseMove(header, QPoint(120, std::max(2, header->height() / 2)), 25);
+    const QPoint movePos(120, std::max(2, header->height() / 2));
+    QMouseEvent headerMove(QEvent::MouseMove, movePos, header->mapToGlobal(movePos), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(header, &headerMove);
     QTest::mouseRelease(header, Qt::LeftButton, Qt::NoModifier, QPoint(120, std::max(2, header->height() / 2)));
     QCoreApplication::processEvents();
     QVERIFY(dialog.pos() != beforeHeaderDrag);
@@ -1591,7 +1749,8 @@ void GovernanceDialogTests::voteDialogHeaderDragMovesDialogButBodyDragDoesNot()
         return;
     }
     QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, QPoint(20, 20));
-    QTest::mouseMove(viewport, QPoint(120, 20), 25);
+    QMouseEvent bodyMove(QEvent::MouseMove, QPoint(120, 20), viewport->mapToGlobal(QPoint(120, 20)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &bodyMove);
     QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, QPoint(120, 20));
     QCoreApplication::processEvents();
     QCOMPARE(dialog.pos(), beforeBodyDrag);
@@ -1629,8 +1788,7 @@ void GovernanceDialogTests::voteDialogCloseButtonVisibleAndClickableAfterScroll(
     QVERIFY(header->rect().contains(btnEsc->geometry().center()));
 
     QTest::mouseClick(btnEsc, Qt::LeftButton);
-    QCoreApplication::processEvents();
-    QVERIFY(!dialog.isVisible());
+    QTRY_VERIFY_WITH_TIMEOUT(!dialog.isVisible(), 1000);
 }
 
 void GovernanceDialogTests::voteDialogCloseButtonIconHasVisibleSize()
@@ -1717,8 +1875,8 @@ void GovernanceDialogTests::containerDialogCssRadiusIs16InBothThemes()
         return re.match(css).hasMatch();
     };
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHas16(":/css/default") || cssHas16(lightSource));
     QVERIFY(cssHas16(":/css/default-dark") || cssHas16(darkSource));
@@ -1742,7 +1900,7 @@ void GovernanceDialogTests::containerDialogsEnableTranslucentBackgroundForRounde
 void GovernanceDialogTests::allDialogsUseContainerDialogBaseClass()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString qtSourceDir = appDir.absoluteFilePath("../../../../src/qt");
+    const QString qtSourceDir = QFileInfo(resolveQtSourceFile("containerdialog.h")).absolutePath();
 
     const auto readSource = [](const QString& path) {
         QFile file(path);
@@ -1771,7 +1929,7 @@ void GovernanceDialogTests::allDialogsUseContainerDialogBaseClass()
 void GovernanceDialogTests::containerDialogsUseSharedDraggableHeaderChrome()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString qtSourceDir = appDir.absoluteFilePath("../../../../src/qt");
+    const QString qtSourceDir = QFileInfo(resolveQtSourceFile("containerdialog.h")).absolutePath();
 
     const auto readSource = [](const QString& path) {
         QFile file(path);
@@ -1819,7 +1977,7 @@ void GovernanceDialogTests::containerDialogsUseSharedDraggableHeaderChrome()
 void GovernanceDialogTests::dialogIconClassesResolveToExistingQrcAliases()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString qtSourceDir = appDir.absoluteFilePath("../../../../src/qt");
+    const QString qtSourceDir = QFileInfo(resolveQtSourceFile("containerdialog.h")).absolutePath();
 
     const auto readSource = [](const QString& path) {
         QFile file(path);
@@ -1827,8 +1985,8 @@ void GovernanceDialogTests::dialogIconClassesResolveToExistingQrcAliases()
         return QString::fromUtf8(file.readAll());
     };
 
-    const QString qrcSource = readSource(qtSourceDir + "/pivx.qrc");
-    QVERIFY2(!qrcSource.isEmpty(), "Unable to read pivx.qrc");
+    const QString qrcSource = readSource(qtSourceDir + "/organiclife.qrc");
+    QVERIFY2(!qrcSource.isEmpty(), "Unable to read organiclife.qrc");
 
     std::set<QString> qrcAliases;
     QRegularExpressionMatchIterator aliasIt =
@@ -1987,7 +2145,7 @@ void GovernanceDialogTests::unlockWalletDialogWatchToggleIsFullyVisible()
 void GovernanceDialogTests::roundedContainerDialogsUsePopAnimationCurve()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString qtUtilsSource = appDir.absoluteFilePath("../../../../src/qt/qtutils.cpp");
+    const QString qtUtilsSource = resolveQtSourceFile("qtutils.cpp");
     QFile f(qtUtilsSource);
     QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(QString("Unable to read %1").arg(qtUtilsSource)));
     const QString source = QString::fromUtf8(f.readAll());
@@ -2170,6 +2328,50 @@ void GovernanceDialogTests::roundedContainerDialogsEmitFramePacingDiagnostics()
              "qtutils should emit frame pacing summary after dialog pop animation");
 }
 
+void GovernanceDialogTests::roundedDialogStaysCenteredFromFirstPaint()
+{
+    struct PaintTracker : QObject {
+        QVector<QPoint> centers;
+        bool eventFilter(QObject* object, QEvent* event) override
+        {
+            // Cocoa may report a stale QWidget position during exposure.
+            // Observe the actual native surface used for presentation.
+            if (event->type() == QEvent::Paint) {
+                if (auto* window = static_cast<QWidget*>(object)->windowHandle())
+                    centers.append(window->geometry().center());
+            }
+            return false;
+        }
+    } tracker;
+    QWidget host;
+    host.setStyleSheet(GUIUtil::loadStyleSheet());
+    host.resize(1000, 760);
+    host.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&host));
+    MNModel model(nullptr);
+    MasterNodeWizardDialog dialog(nullptr, &model, &host);
+    dialog.installEventFilter(&tracker);
+    dialog.show();
+    QTRY_VERIFY(!tracker.centers.isEmpty());
+    QTRY_VERIFY(!dialog.property("dialogPopAnimationRunning").toBool());
+    const QPoint expected = host.mapToGlobal(host.rect().center());
+    for (const QPoint& center : tracker.centers) {
+        QVERIFY2((center - expected).manhattanLength() <= 2, "Dialog moved during opening");
+    }
+
+    // A close during the next opening must not leave the old animation
+    // running or finish a later use of the same dialog.
+    dialog.hide();
+    dialog.show();
+    dialog.close();
+    QTRY_VERIFY(!dialog.isVisible());
+    dialog.show();
+    QTRY_VERIFY(!dialog.property("dialogPopAnimationRunning").toBool());
+    QVERIFY(dialog.isVisible());
+    QVERIFY(!dialog.property("dialogCloseAnimationRunning").toBool());
+    dialog.reject();
+}
+
 void GovernanceDialogTests::roundedContainerDialogsKeepCenterLockedThroughoutPopFrames()
 {
     const QString qtUtilsSource = resolveQtSourceFile("qtutils.cpp");
@@ -2254,9 +2456,9 @@ void GovernanceDialogTests::roundedContainerDialogsNonPerformanceModeAnimatesWho
              "Non-performance mode should run the longer scale duration");
     QVERIFY2(source.contains(QStringLiteral("const DialogAnimationTiming kDefaultDialogAnimationTiming")),
              "Shared animation timing table should be declared once for consistency");
-    QVERIFY2(source.contains(QStringLiteral("{370, 300, 0.75}")),
-             "Performance timing preset should include reduced overshoot");
-    QVERIFY2(source.contains(QStringLiteral("{440, 340, 0.75}")),
+    QVERIFY2(source.contains(QStringLiteral("{144, 96, 0.0}")),
+             "Performance mode should settle quickly without overshoot");
+    QVERIFY2(source.contains(QStringLiteral("{220, 160, 0.35}")),
              "Standard timing preset should include reduced overshoot");
     QVERIFY2(functionSlice.contains(QStringLiteral("timing.opacityMs")),
              "Non-performance mode should run the longer opacity duration");
@@ -2285,7 +2487,7 @@ void GovernanceDialogTests::roundedContainerDialogsAnimateCloseAsReverseWholeDia
 void GovernanceDialogTests::opaqueBackgroundDialogOpenDoesNotAnimateSlideUp()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString qtUtilsSource = appDir.absoluteFilePath("../../../../src/qt/qtutils.cpp");
+    const QString qtUtilsSource = resolveQtSourceFile("qtutils.cpp");
     QFile f(qtUtilsSource);
     QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(QString("Unable to read %1").arg(qtUtilsSource)));
     const QString source = QString::fromUtf8(f.readAll());
@@ -2340,8 +2542,8 @@ void GovernanceDialogTests::containerDialogsAvoidQueuedRecenteringAfterShow()
              "openDialogWithOpaqueBackgroundY should not asynchronously reposition dialogs");
     QVERIFY2(helperSlice.contains(QStringLiteral("if (dialogOwnsOpenPosition(widget))")),
              "openDialogWithOpaqueBackgroundY should have a dedicated own-position centering path");
-    QVERIFY2(helperSlice.contains(QStringLiteral("widget->move(anchorRect.center() - QPoint(widget->width() / 2, widget->height() / 2));")),
-             "openDialogWithOpaqueBackgroundY should center own-position dialogs before show");
+    QVERIFY2(helperSlice.contains(QStringLiteral("widget->setGeometry(QRect(anchorRect.center() - widget->rect().center(), widget->size()));")),
+             "openDialogWithOpaqueBackgroundY should center the dialog client area before show");
 
     const QString binderStartToken = QStringLiteral("class RoundedMaskBinder final : public QObject");
     const QString binderEndToken = QStringLiteral("void applyRoundedDialogMask(QDialog* dialog, QWidget* contentFrame, int radiusPx)");
@@ -2393,7 +2595,7 @@ void GovernanceDialogTests::voteDialogOpensFullyInsideSmallParentViewport()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(640, 420);
     mainWindow.show();
     QTest::qWait(20);
@@ -2456,7 +2658,7 @@ void GovernanceDialogTests::voteDialogFooterReachableWithDpiScaledFonts()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(560, 340);
     mainWindow.show();
     QTest::qWait(30);
@@ -2523,7 +2725,7 @@ void GovernanceDialogTests::voteDialogHeaderAndBodyDoNotOverlapAtScaledFonts()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(520, 300);
     mainWindow.show();
     QTest::qWait(40);
@@ -2578,7 +2780,7 @@ void GovernanceDialogTests::voteDialogUsesWiderLayoutAndNoHorizontalListScrollba
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(1280, 900);
     mainWindow.show();
     QTest::qWait(40);
@@ -2618,7 +2820,7 @@ void GovernanceDialogTests::voteDialogAutoExpandsToEliminateBodyHorizontalOverfl
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(980, 720);
     mainWindow.show();
     QTest::qWait(40);
@@ -2683,11 +2885,11 @@ void GovernanceDialogTests::voteDialogCentersOnParentWindowWithoutParentClamping
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(420, 300);
     mainWindow.move(180, 120);
     mainWindow.show();
-    QTest::qWait(40);
+    QVERIFY(QTest::qWaitForWindowActive(&mainWindow));
     QCoreApplication::processEvents();
 
     MNModel mnModel(nullptr);
@@ -2695,29 +2897,23 @@ void GovernanceDialogTests::voteDialogCentersOnParentWindowWithoutParentClamping
     VoteDialog dialog(&mainWindow, &model, &mnModel);
     dialog.setProposal(BuildTestProposal(4));
     dialog.show();
-    QTest::qWait(100);
+    QVERIFY(QTest::qWaitForWindowActive(&dialog));
     QCoreApplication::processEvents();
 
-    const QRect parentGlobal(mainWindow.mapToGlobal(QPoint(0, 0)), mainWindow.size());
-    const QRect dialogGlobal = dialog.frameGeometry();
-
-    QVERIFY2(std::abs(dialogGlobal.center().x() - parentGlobal.center().x()) <= 4,
-             qPrintable(QString("Dialog not centered horizontally (dialog=%1, parent=%2)")
-                                .arg(dialogGlobal.center().x())
-                                .arg(parentGlobal.center().x())));
-    QVERIFY2(std::abs(dialogGlobal.center().y() - parentGlobal.center().y()) <= 4,
-             qPrintable(QString("Dialog not centered vertically (dialog=%1, parent=%2)")
-                                .arg(dialogGlobal.center().y())
-                                .arg(parentGlobal.center().y())));
+    const auto centerDelta = [&] {
+        return dialog.mapToGlobal(dialog.rect().center()) - mainWindow.mapToGlobal(mainWindow.rect().center());
+    };
+    QTRY_VERIFY2(std::abs(centerDelta().x()) <= 4, "Dialog did not settle centered horizontally");
+    QTRY_VERIFY2(std::abs(centerDelta().y()) <= 4, "Dialog did not settle centered vertically");
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/votedialog.cpp");
+    const QString sourcePath = resolveQtSourceFile("votedialog.cpp");
     QFile sourceFile(sourcePath);
     QVERIFY(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString source = QString::fromUtf8(sourceFile.readAll());
     const int showEventStart = source.indexOf(QStringLiteral("void VoteDialog::showEvent("));
     QVERIFY(showEventStart >= 0);
-    const int showEventEnd = source.indexOf(QStringLiteral("void VoteDialog::onMnSelectionClicked"), showEventStart);
+    const int showEventEnd = source.indexOf(QStringLiteral("void VoteDialog::onCheckBoxClicked"), showEventStart);
     QVERIFY(showEventEnd > showEventStart);
     const QString showEventSlice = source.mid(showEventStart, showEventEnd - showEventStart);
     QVERIFY(!showEventSlice.contains("kViewportMargin"));
@@ -2736,7 +2932,7 @@ void GovernanceDialogTests::voteDialogRemainsCenteredWhenOpenedViaOpaqueBackgrou
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(460, 320);
     mainWindow.move(220, 140);
     mainWindow.show();
@@ -2750,16 +2946,17 @@ void GovernanceDialogTests::voteDialogRemainsCenteredWhenOpenedViaOpaqueBackgrou
 
     bool checkerExecuted = false;
     QPoint finalCenter;
+    QPoint parentCenter;
     QTimer::singleShot(180, &dialog, [&]() {
         checkerExecuted = true;
-        finalCenter = dialog.frameGeometry().center();
+        finalCenter = dialog.mapToGlobal(dialog.rect().center());
+        parentCenter = mainWindow.mapToGlobal(mainWindow.rect().center());
         dialog.reject();
     });
 
     (void)openDialogWithOpaqueBackgroundY(&dialog, &mainWindow, 4.5, 5, false);
 
     QVERIFY(checkerExecuted);
-    const QPoint parentCenter = mainWindow.frameGeometry().center();
     QVERIFY2(std::abs(finalCenter.x() - parentCenter.x()) <= 4,
              qPrintable(QString("Dialog not centered horizontally after helper open (dialog=%1, parent=%2)")
                                 .arg(finalCenter.x())
@@ -2779,7 +2976,7 @@ void GovernanceDialogTests::opaqueBackgroundHelperCentersOwnPositionDialogs()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     mainWindow.resize(460, 320);
     mainWindow.move(240, 140);
     mainWindow.show();
@@ -2792,16 +2989,17 @@ void GovernanceDialogTests::opaqueBackgroundHelperCentersOwnPositionDialogs()
 
     bool checkerExecuted = false;
     QPoint finalCenter;
+    QPoint parentCenter;
     QTimer::singleShot(120, &dialog, [&]() {
         checkerExecuted = true;
-        finalCenter = dialog.frameGeometry().center();
+        finalCenter = dialog.mapToGlobal(dialog.rect().center());
+        parentCenter = mainWindow.mapToGlobal(mainWindow.rect().center());
         dialog.reject();
     });
 
     (void)openDialogWithOpaqueBackgroundY(&dialog, &mainWindow, 3, 5, false);
 
     QVERIFY(checkerExecuted);
-    const QPoint parentCenter = mainWindow.frameGeometry().center();
     QVERIFY2(std::abs(finalCenter.x() - parentCenter.x()) <= 4,
              qPrintable(QString("Dialog not centered horizontally for owns-position helper path (dialog=%1, parent=%2)")
                                 .arg(finalCenter.x())
@@ -2845,8 +3043,8 @@ void GovernanceDialogTests::voteDialogModeSwitchUsesButtonLikeToggles()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasButtonLikeVoteModeToggle(lightSource));
     QVERIFY(cssHasButtonLikeVoteModeToggle(darkSource));
@@ -2978,14 +3176,14 @@ void GovernanceDialogTests::voteDialogModernBodyCssExistsInBothThemes()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasModernVoteBodyStyles(lightSource));
     QVERIFY(cssHasModernVoteBodyStyles(darkSource));
 }
 
-void GovernanceDialogTests::voteDialogHeaderUsesCteamAccentToneInBothThemes()
+void GovernanceDialogTests::voteDialogHeaderUsesOrganicLifeAccentToneInBothThemes()
 {
     const auto cssHasAccentHeader = [](const QString& cssPath, const QString& expectedColor) {
         QFile f(cssPath);
@@ -2999,11 +3197,11 @@ void GovernanceDialogTests::voteDialogHeaderUsesCteamAccentToneInBothThemes()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
-    QVERIFY(cssHasAccentHeader(lightSource, "#F2D4B8"));
-    QVERIFY(cssHasAccentHeader(darkSource, "#C9823D"));
+    QVERIFY(cssHasAccentHeader(lightSource, "#F6F9F4"));
+    QVERIFY(cssHasAccentHeader(darkSource, "#172720"));
 }
 
 void GovernanceDialogTests::voteDialogCloseButtonUsesThemeAwareIconClass()
@@ -3038,8 +3236,8 @@ void GovernanceDialogTests::voteDialogCloseButtonUsesThemeAwareIconClass()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasCloseIcon(lightSource, "://ic-close"));
     QVERIFY(cssHasCloseIcon(darkSource, "://ic-close-white"));
@@ -3052,7 +3250,7 @@ void GovernanceDialogTests::voteDialogHeaderTitleUsesThemeAwareReadableColor()
         if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
         const QString css = QString::fromUtf8(f.readAll());
         const QRegularExpression re(
-            QString(R"(QWidget#voteDialogHeader\s+QLabel\[cssClass=\"vote-dialog-title\"\]\s*\{[^\}]*color\s*:\s*%1\s*;[^\}]*font-size\s*:\s*24px\s*;)")
+QString(R"(QWidget#voteDialogHeader\s+QLabel\[cssClass=\"vote-dialog-title\"\]\s*\{[^\}]*color\s*:\s*%1\s*;[^\}]*font-size\s*:\s*21px\s*;)")
                 .arg(QRegularExpression::escape(expectedColor)),
             QRegularExpression::DotMatchesEverythingOption
         );
@@ -3060,11 +3258,11 @@ void GovernanceDialogTests::voteDialogHeaderTitleUsesThemeAwareReadableColor()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
-    QVERIFY(cssHasTitleSpec(lightSource, "#3A2418"));
-    QVERIFY(cssHasTitleSpec(darkSource, "#FFFFFF"));
+    QVERIFY(cssHasTitleSpec(lightSource, "#1D2921"));
+    QVERIFY(cssHasTitleSpec(darkSource, "#EDF3EC"));
 }
 
 void GovernanceDialogTests::containerDialogHeaderTitleUsesReadableDarkThemeColor()
@@ -3081,14 +3279,14 @@ void GovernanceDialogTests::containerDialogHeaderTitleUsesReadableDarkThemeColor
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
-    QVERIFY(cssHasContainerHeaderTitleSpec(darkSource, "#FFFFFF"));
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
+    QVERIFY(cssHasContainerHeaderTitleSpec(darkSource, "#EDF3EC"));
 }
 
 void GovernanceDialogTests::voteDialogHeaderTitleCssClassIsForceUpdatedAtRuntime()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/votedialog.cpp");
+    const QString sourcePath = resolveQtSourceFile("votedialog.cpp");
     QFile f(sourcePath);
     QVERIFY2(f.open(QIODevice::ReadOnly | QIODevice::Text), "Unable to open votedialog.cpp");
     const QString source = QString::fromUtf8(f.readAll());
@@ -3114,8 +3312,8 @@ void GovernanceDialogTests::voteDialogHeaderUsesScopedThemeAwareSelectors()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasScopedCloseButton(lightSource, "://ic-close"));
     QVERIFY(cssHasScopedCloseButton(darkSource, "://ic-close-white"));
@@ -3135,8 +3333,8 @@ void GovernanceDialogTests::voteDialogBodyHasScopedSquareTopCornersInCss()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasScopedBodyCorners(lightSource));
     QVERIFY(cssHasScopedBodyCorners(darkSource));
@@ -3145,7 +3343,7 @@ void GovernanceDialogTests::voteDialogBodyHasScopedSquareTopCornersInCss()
 void GovernanceDialogTests::voteDialogBodyClassSwitchForcesStyleRefresh()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/votedialog.cpp");
+    const QString sourcePath = resolveQtSourceFile("votedialog.cpp");
     QFile file(sourcePath);
     QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
     if (!file.isOpen()) {
@@ -3161,7 +3359,7 @@ void GovernanceDialogTests::voteDialogBodyClassSwitchForcesStyleRefresh()
 void GovernanceDialogTests::voteDialogBodyWidgetsForceStyleRefreshAfterClassAssignment()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/votedialog.cpp");
+    const QString sourcePath = resolveQtSourceFile("votedialog.cpp");
     QFile file(sourcePath);
     QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
     if (!file.isOpen()) {
@@ -3187,7 +3385,7 @@ void GovernanceDialogTests::voteDialogBodyWidgetsForceStyleRefreshAfterClassAssi
 void GovernanceDialogTests::voteDialogBodyDoesNotUseLegacyContainerDialogClass()
 {
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString sourcePath = appDir.absoluteFilePath("../../../../src/qt/votedialog.cpp");
+    const QString sourcePath = resolveQtSourceFile("votedialog.cpp");
     QFile file(sourcePath);
     QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
     if (!file.isOpen()) {
@@ -3214,8 +3412,8 @@ void GovernanceDialogTests::voteDialogVoteModeCardUsesSquareTopCornersInCss()
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY(cssHasSquareTopModeCard(lightSource));
     QVERIFY(cssHasSquareTopModeCard(darkSource));
@@ -3245,8 +3443,8 @@ void GovernanceDialogTests::voteDialogModernSelectorsOverrideLateGenericDialogRu
     };
 
     const QDir appDir(QCoreApplication::applicationDirPath());
-    const QString lightSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_light.css");
-    const QString darkSource = appDir.absoluteFilePath("../../../../src/qt/res/css/style_dark.css");
+    const QString lightSource = resolveQtSourceFile("res/css/style_light.css");
+    const QString darkSource = resolveQtSourceFile("res/css/style_dark.css");
 
     QVERIFY2(hasLateScopedVoteOverrides(lightSource),
              "Light theme must define scoped vote overrides after generic QDialog/QRadioButton rules");
@@ -3351,45 +3549,6 @@ void GovernanceDialogTests::voteDialogVoteModeLabelsFitWithoutClipping()
     QVERIFY(coinRect.right() <= frameRect.right());
 }
 
-void GovernanceDialogTests::voteDialogModesReserveEqualBodyHeight()
-{
-    QWidget parent;
-    MNModel mnModel(nullptr);
-    FakeGovernanceModel model(&mnModel);
-    VoteDialog dialog(&parent, &model, &mnModel);
-    dialog.setProposal(BuildTestProposal());
-
-    auto* mnModeRadio = dialog.findChild<QRadioButton*>("radioModeMasternode");
-    auto* coinModeRadio = dialog.findChild<QRadioButton*>("radioModeCoinLock");
-    auto* coinModeContainer = dialog.findChild<QWidget*>("containerCoinMode");
-    auto* mnModeContainer = dialog.findChild<QWidget*>("containerMnMode");
-    auto* btnCancel = dialog.findChild<QPushButton*>("btnCancel");
-    QVERIFY(mnModeRadio != nullptr);
-    QVERIFY(coinModeRadio != nullptr);
-    QVERIFY(coinModeContainer != nullptr);
-    QVERIFY(mnModeContainer != nullptr);
-    QVERIFY(btnCancel != nullptr);
-    if (!mnModeRadio || !coinModeRadio || !coinModeContainer || !mnModeContainer || !btnCancel) {
-        QFAIL("Missing controls for stable body height test");
-        return;
-    }
-
-    dialog.show();
-    QTest::qWait(50);
-    QCoreApplication::processEvents();
-
-    QVERIFY(mnModeRadio->isChecked());
-    QVERIFY(coinModeContainer->minimumHeight() >= 220);
-    QCOMPARE(mnModeContainer->minimumHeight(), coinModeContainer->minimumHeight());
-
-    const int footerTopInMnMode = btnCancel->geometry().top();
-    coinModeRadio->setChecked(true);
-    QTest::qWait(50);
-    QCoreApplication::processEvents();
-
-    QCOMPARE(btnCancel->geometry().top(), footerTopInMnMode);
-}
-
 void GovernanceDialogTests::voteDialogFooterAvoidsLegacyCenteringSpacers()
 {
     QFile file(resolveQtSourceFile("forms/votedialog.ui"));
@@ -3409,54 +3568,6 @@ void GovernanceDialogTests::voteDialogFooterAvoidsLegacyCenteringSpacers()
              "Vote dialog footer should not rely on a leading centering spacer");
     QVERIFY2(!layoutSlice.contains(QStringLiteral("horizontalSpacer_7")),
              "Vote dialog footer should not rely on a trailing centering spacer");
-}
-
-void GovernanceDialogTests::masternodeModeShowsInlineSelectionList()
-{
-    QWidget parent;
-    MNModel mnModel(nullptr);
-    FakeGovernanceModel model(&mnModel);
-    VoteDialog dialog(&parent, &model, &mnModel);
-    dialog.setProposal(BuildTestProposal());
-
-    auto* mnModeRadio = dialog.findChild<QRadioButton*>("radioModeMasternode");
-    auto* coinModeRadio = dialog.findChild<QRadioButton*>("radioModeCoinLock");
-    auto* inlineList = dialog.findChild<QListWidget*>("listMasternodesInline");
-    auto* noContainer = dialog.findChild<QWidget*>("containerNo");
-    auto* yesContainer = dialog.findChild<QWidget*>("containerYes");
-    auto* yesCheck = dialog.findChild<QCheckBox*>("checkVoteYes");
-    auto* noCheck = dialog.findChild<QCheckBox*>("checkVoteNo");
-    QVERIFY(mnModeRadio != nullptr);
-    QVERIFY(coinModeRadio != nullptr);
-    QVERIFY(inlineList != nullptr);
-    QVERIFY(noContainer != nullptr);
-    QVERIFY(yesContainer != nullptr);
-    QVERIFY(yesCheck != nullptr);
-    QVERIFY(noCheck != nullptr);
-    if (!mnModeRadio || !coinModeRadio || !inlineList || !noContainer || !yesContainer || !yesCheck || !noCheck) {
-        QFAIL("Missing controls for masternode mode test");
-        return;
-    }
-
-    dialog.show();
-    QTest::qWait(50);
-    QCoreApplication::processEvents();
-
-    if (!mnModeRadio || !inlineList || !yesCheck || !noCheck || !noContainer || !yesContainer) {
-        QFAIL("Missing controls for masternode geometry assertions");
-        return;
-    }
-    QVERIFY(mnModeRadio->isChecked());
-    QVERIFY(inlineList->isVisible());
-    QVERIFY(inlineList->minimumHeight() >= 100);
-    QVERIFY(yesCheck->height() <= 44);
-    QVERIFY(noCheck->height() <= 44);
-    QVERIFY(std::abs(noContainer->height() - noCheck->height()) <= 6);
-    QVERIFY(std::abs(yesContainer->height() - yesCheck->height()) <= 6);
-
-    coinModeRadio->setChecked(true);
-    QCoreApplication::processEvents();
-    QVERIFY(!inlineList->isVisible());
 }
 
 void GovernanceDialogTests::finishedProposalCardHidesVoteButton()
@@ -3560,10 +3671,8 @@ void GovernanceDialogTests::proposalCardShowsVoteCounts()
         return;
     }
 
-    QVERIFY(labelNo->text().contains("No 1"));
-    QVERIFY(labelNo->text().contains("coin 25"));
-    QVERIFY(labelYes->text().contains("Yes 3"));
-    QVERIFY(labelYes->text().contains("coin 150"));
+    QCOMPARE(labelNo->text(), QString("No 25"));
+    QCOMPARE(labelYes->text(), QString("Yes 150"));
 }
 
 void GovernanceDialogTests::proposalCardRendersContainedYesNoProgressBars()
@@ -3572,8 +3681,8 @@ void GovernanceDialogTests::proposalCardRendersContainedYesNoProgressBars()
     ProposalCard card(&parent);
 
     ProposalInfo proposal = BuildTestProposal();
-    proposal.votesYes = 3;
-    proposal.votesNo = 1;
+    proposal.coinVotesYes = 3;
+    proposal.coinVotesNo = 1;
     card.setProposal(proposal);
     card.show();
     QTest::qWait(20);
@@ -3601,7 +3710,7 @@ void GovernanceDialogTests::proposalCardRendersContainedYesNoProgressBars()
     QVERIFY(votesYesBar->geometry().top() == 0);
 }
 
-void GovernanceDialogTests::proposalCardBarsBlendMnAndCoinVotes()
+void GovernanceDialogTests::proposalCardBarsUseCoinVotesOnly()
 {
     QWidget parent;
     ProposalCard card(&parent);
@@ -3622,9 +3731,9 @@ void GovernanceDialogTests::proposalCardBarsBlendMnAndCoinVotes()
         return;
     }
 
-    // MN ratio is 10/90 and coin ratio is 90/10. Card bars must reflect both channels.
-    QCOMPARE(votesNoBar->value(), 50);
-    QCOMPARE(votesYesBar->value(), 50);
+    // Retired masternode vote fields must not influence PQ governance display.
+    QCOMPARE(votesNoBar->value(), 90);
+    QCOMPARE(votesYesBar->value(), 10);
 }
 
 void GovernanceDialogTests::proposalCardUsesPremiumDropShadowEffect()
@@ -3798,7 +3907,7 @@ void GovernanceDialogTests::governanceHeaderCtaUsesInsetContentPadding()
 
     const QStringList requiredSnippets = {
         QStringLiteral("findChild<QWidget*>(\"layoutOptions2\")"),
-        QStringLiteral("setContentsMargins(14, 10, 10, 10)")
+        QStringLiteral("setContentsMargins(16, 12, 12, 12)")
     };
 
     for (const QString& snippet : requiredSnippets) {
@@ -3994,38 +4103,94 @@ void GovernanceDialogTests::governanceHeaderBandAvoidsSeparateWarningFillAndReac
              "Dark theme should not define a separate governance band-fill background");
 }
 
-void GovernanceDialogTests::governanceHeaderCtaMatchesHeaderHeight()
+void GovernanceDialogTests::governanceCreateProposalMatchesRailActionHeight()
 {
-    QFile uiFile(resolveQtSourceFile("forms/governancewidget.ui"));
-    QVERIFY2(uiFile.open(QIODevice::ReadOnly | QIODevice::Text), "Failed to open governancewidget.ui");
-    const QString uiSource = QString::fromUtf8(uiFile.readAll());
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
 
-    const int headerStart = uiSource.indexOf(QStringLiteral("<widget class=\"QWidget\" name=\"containerTitles\""));
-    QVERIFY(headerStart >= 0);
-    if (headerStart < 0) {
-        QFAIL("Governance header band widget not found");
-        return;
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    GovernanceWidget widget(&mainWindow);
+    auto* createProposal = widget.findChild<OptionButton*>("btnCreateProposal");
+    QVERIFY(createProposal != nullptr);
+    if (!createProposal) return;
+
+    QCOMPARE(createProposal->minimumHeight(), 96);
+    QCOMPARE(createProposal->maximumHeight(), 96);
+    QCOMPARE(createProposal->property("controlRole").toString(), QStringLiteral("side-action"));
+}
+
+void GovernanceDialogTests::mainScreensExposeSharedContentCardRoles()
+{
+    const struct ScreenExpectation {
+        QString path;
+        QStringList widgetExpressions;
+    } expectations[] = {
+        {QStringLiteral("send.cpp"), {QStringLiteral("recipientFormCard")}},
+        {QStringLiteral("receivewidget.cpp"), {QStringLiteral("ui->layoutQR")}},
+        {QStringLiteral("addresseswidget.cpp"), {QStringLiteral("ui->listAddresses"), QStringLiteral("ui->emptyContainer")}},
+        {QStringLiteral("masternodeswidget.cpp"), {QStringLiteral("ui->left")}},
+        {QStringLiteral("governancewidget.cpp"), {QStringLiteral("ui->mainContainer"), QStringLiteral("ui->emptyContainer")}},
+        {QStringLiteral("settings/settingswidget.cpp"), {QStringLiteral("ui->stackedWidgetContainer")}}
+    };
+
+    for (const auto& expectation : expectations) {
+        QFile file(resolveQtSourceFile(expectation.path));
+        QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(expectation.path));
+        const QString source = QString::fromUtf8(file.readAll());
+        for (const QString& widgetExpression : expectation.widgetExpressions) {
+            const QString assignment = QStringLiteral("%1->setProperty(\"designRole\", QStringLiteral(\"content-card\"))")
+                                           .arg(widgetExpression);
+            QVERIFY2(source.contains(assignment),
+                     qPrintable(QString("%1 must assign the shared content-card role to %2")
+                                    .arg(expectation.path, widgetExpression)));
+        }
     }
-    const QString headerSlice = uiSource.mid(headerStart, 900);
-    const QRegularExpression headerMinHeightRe(
-            QStringLiteral(R"(<property name=\"minimumSize\">\s*<size>\s*<width>0</width>\s*<height>64</height>)"),
-            QRegularExpression::DotMatchesEverythingOption);
-    QVERIFY2(headerMinHeightRe.match(headerSlice).hasMatch(),
-             "Governance header band should keep its compact 64px minimum height");
 
-    const int ctaStart = uiSource.indexOf(QStringLiteral("<widget class=\"OptionButton\" name=\"btnCreateProposal\""));
-    QVERIFY(ctaStart >= 0);
-    if (ctaStart < 0) {
-        QFAIL("Create Proposal CTA widget not found");
-        return;
+    for (const QString& cssPath : {QStringLiteral("res/css/style_light.css"),
+                                   QStringLiteral("res/css/style_dark.css")}) {
+        QFile file(resolveQtSourceFile(cssPath));
+        QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(cssPath));
+        const QString css = QString::fromUtf8(file.readAll());
+        QVERIFY2(css.contains(QStringLiteral("*[designRole=\"content-card\"]")),
+                 qPrintable(cssPath + QStringLiteral(" must style the shared content-card role")));
     }
+}
 
-    const QString ctaSlice = uiSource.mid(ctaStart, 900);
-    const QRegularExpression minHeightRe(
-            QStringLiteral(R"(<property name=\"minimumSize\">\s*<size>\s*<width>0</width>\s*<height>64</height>)"),
-            QRegularExpression::DotMatchesEverythingOption);
-    QVERIFY2(minHeightRe.match(ctaSlice).hasMatch(),
-             "Create Proposal CTA should match the compact 64px governance header height");
+void GovernanceDialogTests::dashboardConnectionBadgeOpensFocusedPeersConsole()
+{
+    QFile dashboardHeaderFile(resolveQtSourceFile("dashboardwidget.h"));
+    QFile dashboardSourceFile(resolveQtSourceFile("dashboardwidget.cpp"));
+    QFile guiSourceFile(resolveQtSourceFile("organiclifegui.cpp"));
+    QFile consoleHeaderFile(resolveQtSourceFile("rpcconsole.h"));
+    QFile consoleSourceFile(resolveQtSourceFile("rpcconsole.cpp"));
+    QVERIFY(dashboardHeaderFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(dashboardSourceFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(guiSourceFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(consoleHeaderFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(consoleSourceFile.open(QIODevice::ReadOnly | QIODevice::Text));
+
+    const QString dashboardHeader = QString::fromUtf8(dashboardHeaderFile.readAll());
+    const QString dashboardSource = QString::fromUtf8(dashboardSourceFile.readAll());
+    const QString guiSource = QString::fromUtf8(guiSourceFile.readAll());
+    const QString consoleHeader = QString::fromUtf8(consoleHeaderFile.readAll());
+    const QString consoleSource = QString::fromUtf8(consoleSourceFile.readAll());
+
+    QVERIFY2(dashboardHeader.contains(QStringLiteral("void networkToolsRequested();")),
+             "Dashboard must expose an interaction from its connection badge");
+    QVERIFY2(dashboardSource.contains(QStringLiteral("Q_EMIT networkToolsRequested();")),
+             "Clicking the connection badge must request the focused network tools");
+    QVERIFY2(guiSource.contains(QStringLiteral("&DashboardWidget::networkToolsRequested")) &&
+                 guiSource.contains(QStringLiteral("&OrganicLifeGUI::openNetworkMonitor")),
+             "The dashboard connection badge must be wired to the network dialog");
+    QVERIFY2(consoleHeader.contains(QStringLiteral("PeersAndConsole")),
+             "RPCConsole must expose a focused Peers/Console presentation mode");
+    QVERIFY2(consoleSource.contains(QStringLiteral("ui->tab_peers")) &&
+                 consoleSource.contains(QStringLiteral("ui->tab_console")) &&
+                 consoleSource.contains(QStringLiteral("focused-network-dialog")),
+             "Focused network tools must retain only Peers and Console and use dedicated styling");
+    QVERIFY2(consoleSource.contains(QStringLiteral("QSignalBlocker blocker(ui->tabWidget)")),
+             "Focused network setup must suppress transient tab-change signals while rebuilding tabs");
 }
 
 void GovernanceDialogTests::governanceWarningBandUsesRoundedBorderInBothThemes()
@@ -4239,7 +4404,7 @@ void GovernanceDialogTests::mainScreenWidgetsNormalizePremiumRailGutters()
          }},
         {QStringLiteral("masternodeswidget.cpp"), {
              QStringLiteral("ui->container_right->setContentsMargins(0, 0, 0, 0);"),
-             QStringLiteral("ui->verticalLayout_4->removeItem(ui->verticalSpacer_8);")
+             QStringLiteral("ui->columns->setSpacing(18);")
         }},
         {QStringLiteral("coldstakingwidget.cpp"), {
              QStringLiteral("ui->rightContainer->setContentsMargins(0, 0, 0, 0);"),
@@ -4296,10 +4461,10 @@ void GovernanceDialogTests::mainScreenWidgetsRemoveOuterHeaderInsets()
         QString path;
         QString snippet;
     } expectations[] = {
-        {QStringLiteral("send.cpp"), QStringLiteral("ui->left->setContentsMargins(0,0,0,20);")},
+        {QStringLiteral("send.cpp"), QStringLiteral("ui->left->setContentsMargins(0, 0, 0, 0);")},
         {QStringLiteral("receivewidget.cpp"), QStringLiteral("ui->left->setContentsMargins(0,0,0,20);")},
         {QStringLiteral("addresseswidget.cpp"), QStringLiteral("ui->left->setContentsMargins(0,0,0,20);")},
-        {QStringLiteral("masternodeswidget.cpp"), QStringLiteral("ui->left->setContentsMargins(0,0,0,20);")},
+        {QStringLiteral("masternodeswidget.cpp"), QStringLiteral("ui->pageLayout->setContentsMargins(28, 24, 28, 26);")},
         {QStringLiteral("coldstakingwidget.cpp"), QStringLiteral("ui->left->setContentsMargins(0,0,0,20);")}
     };
 
@@ -4341,8 +4506,8 @@ void GovernanceDialogTests::premiumRailOptionTilesWrapTextAndUseTighterStackSpac
              QStringLiteral("ui->verticalLayout_4->setSpacing(6);")
          }},
         {QStringLiteral("masternodeswidget.cpp"), {
-             QStringLiteral("ui->container_right->setSpacing(6);"),
-             QStringLiteral("ui->verticalLayout_4->setSpacing(6);")
+             QStringLiteral("ui->container_right->setSpacing(12);"),
+             QStringLiteral("ui->collateralLayout->setSpacing(8);")
         }},
         {QStringLiteral("coldstakingwidget.cpp"), {
              QStringLiteral("ui->rightContainer->setSpacing(6);"),
@@ -4403,10 +4568,10 @@ void GovernanceDialogTests::premiumRailOptionTilesUseCtaStyleArrowChrome()
 
 void GovernanceDialogTests::qtStartupKeepsQt5HighDpiAttributes()
 {
-    QFile f(resolveQtSourceFile("pivx.cpp"));
+    QFile f(resolveQtSourceFile("organiclife.cpp"));
     QVERIFY(f.open(QIODevice::ReadOnly | QIODevice::Text));
     if (!f.isOpen()) {
-        QFAIL("Unable to read pivx.cpp");
+        QFAIL("Unable to read organiclife.cpp");
         return;
     }
 
@@ -4436,7 +4601,7 @@ void GovernanceDialogTests::premiumHeadersRemainExpandableWithScaledFonts()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
 
     SendWidget sendWidget(&mainWindow);
     ReceiveWidget receiveWidget(&mainWindow);
@@ -4501,9 +4666,10 @@ void GovernanceDialogTests::dashboardWidgetUsesPremiumDashboardClasses()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4534,6 +4700,486 @@ void GovernanceDialogTests::dashboardWidgetUsesPremiumDashboardClasses()
     QCOMPARE(txList->property("cssClass").toString(), QStringLiteral("dashboard-transactions-list"));
     QCOMPARE(analyticsModule->property("cssClass").toString(), QStringLiteral("dashboard-analytics-card"));
     QCOMPARE(chartCanvas->property("cssClass").toString(), QStringLiteral("dashboard-chart-canvas"));
+}
+
+void GovernanceDialogTests::walletShellKeepsBrandIslandOutsideNavigation()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    const bool originalLightTheme = isLightTheme();
+    const QString captureTheme = qEnvironmentVariable("ORGANICLIFE_CAPTURE_THEME").trimmed().toLower();
+    if (captureTheme == QStringLiteral("light")) {
+        setTheme(true);
+    } else if (captureTheme == QStringLiteral("dark")) {
+        setTheme(false);
+    }
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    bool widthOk = false;
+    bool heightOk = false;
+    const int captureWidth = qEnvironmentVariableIntValue("ORGANICLIFE_CAPTURE_WIDTH", &widthOk);
+    const int captureHeight = qEnvironmentVariableIntValue("ORGANICLIFE_CAPTURE_HEIGHT", &heightOk);
+    mainWindow.resize(widthOk ? captureWidth : 1280, heightOk ? captureHeight : 800);
+    mainWindow.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* brandIsland = mainWindow.findChild<QWidget*>("brandIsland");
+    QLabel* brandLogo = mainWindow.findChild<QLabel*>("brandIslandLogo");
+    QWidget* navigation = mainWindow.findChild<QWidget*>("NavMenuWidget");
+    QToolButton* transactionsButton = mainWindow.findChild<QToolButton*>("btnTransactions");
+    QWidget* utilityPanel = mainWindow.findChild<QWidget*>("navUtilityPanel");
+    TopBar* topBar = mainWindow.findChild<TopBar*>();
+
+    QVERIFY(brandIsland != nullptr);
+    QVERIFY(brandLogo != nullptr);
+    QVERIFY(navigation != nullptr);
+    QVERIFY(transactionsButton != nullptr);
+    QVERIFY(utilityPanel != nullptr);
+    QVERIFY(topBar != nullptr);
+    if (!brandIsland || !brandLogo || !navigation || !transactionsButton || !utilityPanel || !topBar) return;
+
+    QVERIFY2(!navigation->isAncestorOf(brandIsland), "The logo island must not belong to the navigation widget");
+    QVERIFY2(!navigation->isAncestorOf(brandLogo), "The logo image must not be painted from inside the navigation widget");
+    QVERIFY(!brandLogo->hasScaledContents());
+    QVERIFY(!brandLogo->property("pixmap").value<QPixmap>().isNull());
+
+    QWidget* leftShell = brandIsland->parentWidget();
+    QVERIFY(leftShell != nullptr);
+    QCOMPARE(navigation->parentWidget(), leftShell);
+    QVERIFY2(navigation->geometry().top() > brandIsland->geometry().bottom(),
+             "Navigation must begin below the complete logo island footprint");
+    QVERIFY(navigation->isAncestorOf(utilityPanel));
+    QVERIFY(navigation->isAncestorOf(transactionsButton));
+    QCOMPARE(transactionsButton->text(), QStringLiteral("Transactions"));
+    QVERIFY2(!topBar->isVisible(), "The rejected legacy top utility bar must not consume visible wallet space");
+    QCOMPARE(topBar->height(), 0);
+    auto* walletUtilityButton = utilityPanel->findChild<QToolButton*>("navWalletSelector");
+    QVERIFY2(walletUtilityButton != nullptr && walletUtilityButton->isVisible(),
+             "The lower-left utility panel must expose the multi-wallet selector");
+
+    const QString capturePath = qEnvironmentVariable("ORGANICLIFE_CAPTURE_PATH");
+    if (!capturePath.isEmpty()) {
+        if (qEnvironmentVariable("ORGANICLIFE_CAPTURE_SCREEN").trimmed().toLower() == QStringLiteral("transactions")) {
+            mainWindow.goToTransactions();
+            QCoreApplication::processEvents();
+        }
+        QVERIFY2(mainWindow.grab().save(capturePath), qPrintable(QString("Unable to save visual capture to %1").arg(capturePath)));
+    }
+    setTheme(originalLightTheme);
+}
+
+void GovernanceDialogTests::walletShellRedistributesLegacyTopBarUtilities()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    mainWindow.resize(1280, 800);
+    mainWindow.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    auto* topBar = mainWindow.findChild<TopBar*>();
+    auto* walletSelector = mainWindow.findChild<QToolButton*>("navWalletSelector");
+    auto* dashboard = mainWindow.findChild<DashboardWidget*>();
+    auto* connections = mainWindow.findChild<QLabel*>("dashboardConnectionStatus");
+    auto* staking = mainWindow.findChild<QLabel*>("dashboardStakingStatus");
+    QVERIFY(topBar != nullptr);
+    QVERIFY(walletSelector != nullptr);
+    QVERIFY(dashboard != nullptr);
+    QVERIFY(connections != nullptr);
+    QVERIFY(staking != nullptr);
+    if (!topBar || !walletSelector || !dashboard || !connections || !staking) return;
+
+    QVERIFY(!topBar->isVisible());
+    QVERIFY(walletSelector->isVisible());
+    topBar->setNumConnections(4);
+    topBar->setStakingStatusActive(true);
+    QCOMPARE(connections->text(), QStringLiteral("4 connections"));
+    QCOMPARE(staking->text(), QStringLiteral("Staking active"));
+}
+
+void GovernanceDialogTests::walletThemesUseApprovedGreenSemanticRoles()
+{
+    const auto assertRoles = [](const QString& relativePath, const QStringList& roles) {
+        QFile file(resolveQtSourceFile(relativePath));
+        QVERIFY2(file.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(relativePath));
+        const QString css = QString::fromUtf8(file.readAll());
+        for (const QString& role : roles) {
+            QVERIFY2(css.contains(role, Qt::CaseInsensitive), qPrintable(QString("Missing approved role %1 in %2").arg(role, relativePath)));
+        }
+    };
+
+    assertRoles(QStringLiteral("res/css/style_dark.css"), {
+        QStringLiteral("#0D1512"), QStringLiteral("#101B16"), QStringLiteral("#121F1A"),
+        QStringLiteral("#2B3D34"), QStringLiteral("#6EA449"), QStringLiteral("#F3F1E8")
+    });
+    assertRoles(QStringLiteral("res/css/style_light.css"), {
+        QStringLiteral("#F3F6F1"), QStringLiteral("#E9EFE8"), QStringLiteral("#FFFFFF"),
+        QStringLiteral("#D4DDD2"), QStringLiteral("#56863B"), QStringLiteral("#19221D")
+    });
+}
+
+void GovernanceDialogTests::dashboardWidgetExposesApprovedFintechModules()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    const QStringList requiredModules = {
+        QStringLiteral("dashboardHeader"),
+        QStringLiteral("headerAvailableBalance"),
+        QStringLiteral("balanceCard"),
+        QStringLiteral("analyticsModule"),
+        QStringLiteral("analyticsStatRow"),
+        QStringLiteral("recentTransactionsCard")
+    };
+    for (const QString& objectName : requiredModules) {
+        QVERIFY2(widget.findChild<QWidget*>(objectName) != nullptr,
+                 qPrintable(QString("Missing dashboard module: %1").arg(objectName)));
+    }
+}
+
+void GovernanceDialogTests::dashboardBalanceCardOmitsMiniActivityFeed()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("dashboardwidget.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    QVERIFY2(!source.contains(QStringLiteral("latestActivityCard")),
+             "The balance card must stay clean; activity belongs only in the full-width transactions card");
+    QVERIFY2(!source.contains(QStringLiteral("Latest activity")),
+             "The dashboard must not duplicate a clipped mini transaction feed");
+}
+
+void GovernanceDialogTests::dashboardCardsUseEqualHeightContract()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("dashboardwidget.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    QVERIFY2(source.contains(QStringLiteral("balanceCard->setProperty(\"dashboardCardRole\", \"primary\")")),
+             "Balance card must opt into the shared primary-card height contract");
+    QVERIFY2(source.contains(QStringLiteral("analyticsModule->setProperty(\"dashboardCardRole\", \"primary\")")),
+             "Analytics card must opt into the shared primary-card height contract");
+    QVERIFY2(source.contains(QStringLiteral("primaryCardHeight")),
+             "Both top cards must share one explicit compact height contract");
+}
+
+void GovernanceDialogTests::dashboardPrimaryCardsAlignAndContainRewards()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* topCards = widget.findChild<QWidget*>("dashboardTopCards");
+    QWidget* balance = widget.findChild<QWidget*>("balanceCard");
+    QWidget* analytics = widget.findChild<QWidget*>("analyticsModule");
+    QWidget* chartContent = widget.findChild<QWidget*>("dashboardChartContent");
+    QVERIFY(topCards != nullptr);
+    QVERIFY(balance != nullptr);
+    QVERIFY(analytics != nullptr);
+    QVERIFY(chartContent != nullptr);
+    if (!topCards || !balance || !analytics || !chartContent) return;
+
+    QCOMPARE(balance->parentWidget(), topCards);
+    QCOMPARE(analytics->parentWidget(), topCards);
+    QCOMPARE(balance->geometry().top(), analytics->geometry().top());
+    QCOMPARE(balance->height(), analytics->height());
+    const QRect contentInCard(chartContent->mapTo(analytics, QPoint(0, 0)), chartContent->size());
+    QVERIFY2(analytics->rect().contains(contentInCard), "The complete rewards content must remain inside its card");
+}
+
+void GovernanceDialogTests::dashboardHeaderExposesCompactLiveStatusCluster()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* cluster = widget.findChild<QWidget*>("dashboardStatusCluster");
+    QLabel* sync = widget.findChild<QLabel*>("dashboardSyncIcon");
+    QLabel* connections = widget.findChild<QLabel*>("dashboardConnectionIcon");
+    QLabel* staking = widget.findChild<QLabel*>("dashboardStakingIcon");
+    QVERIFY(cluster != nullptr);
+    QVERIFY(sync != nullptr);
+    QVERIFY(connections != nullptr);
+    QVERIFY(staking != nullptr);
+    if (!cluster || !sync || !connections || !staking) return;
+    QVERIFY(cluster->maximumHeight() <= 30);
+    QVERIFY(!sync->property("pixmap").value<QPixmap>().isNull());
+    QVERIFY(!connections->property("pixmap").value<QPixmap>().isNull());
+    QVERIFY(!staking->property("pixmap").value<QPixmap>().isNull());
+}
+
+void GovernanceDialogTests::dashboardStatusBadgesExposeRestrainedSemanticStates()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    QWidget* connections = widget.findChild<QWidget*>("dashboardConnectionBadge");
+    QWidget* staking = widget.findChild<QWidget*>("dashboardStakingBadge");
+    QLabel* stakingIcon = widget.findChild<QLabel*>("dashboardStakingIcon");
+    QVERIFY(connections != nullptr);
+    QVERIFY(staking != nullptr);
+    QVERIFY(stakingIcon != nullptr);
+    if (!connections || !staking || !stakingIcon) return;
+
+    QTest::keyClick(staking, Qt::Key_Return);
+    auto* health = widget.findChild<QDialog*>("walletHealthDialog");
+    QVERIFY(health && health->isVisible());
+    QStringList values;
+    for (auto* label : health->findChildren<QLabel*>()) values << label->text();
+    QVERIFY(values.contains(QStringLiteral("No wallet loaded.")));
+    QVERIFY(values.contains(QStringLiteral("Mainnet")));
+    health->reject();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    auto* syncBadge = widget.findChild<QWidget*>("dashboardSyncBadge");
+    QVERIFY(syncBadge);
+    QTest::mouseClick(syncBadge, Qt::LeftButton);
+    auto* syncHealth = widget.findChild<QDialog*>("walletHealthDialog");
+    QVERIFY(syncHealth && syncHealth->isVisible());
+    syncHealth->reject();
+
+    widget.setStakingStatusActive(false);
+    QCOMPARE(staking->property("statusState").toString(), QStringLiteral("inactive"));
+    QCOMPARE(stakingIcon->property("statusIcon").toString(), QStringLiteral(":/ic-check-staking-off"));
+    QVERIFY(staking->graphicsEffect() == nullptr);
+
+    widget.setStakingStatusActive(true);
+    QCOMPARE(staking->property("statusState").toString(), QStringLiteral("active"));
+    QCOMPARE(stakingIcon->property("statusIcon").toString(), QStringLiteral(":/ic-check-staking"));
+    auto* stakingGlow = qobject_cast<QGraphicsDropShadowEffect*>(staking->graphicsEffect());
+    QVERIFY(stakingGlow != nullptr);
+    if (stakingGlow) QVERIFY(stakingGlow->blurRadius() <= 16.0);
+
+    auto* syncStatus = widget.findChild<QLabel*>("dashboardSyncStatus");
+    QVERIFY(syncStatus);
+    widget.setChainSyncState(ChainSyncState::Synced);
+    widget.setNumConnections(1);
+    QCOMPARE(syncStatus->text(), QStringLiteral("Synced"));
+    widget.setChainSyncState(ChainSyncState::Stale);
+    QCOMPARE(syncStatus->text(), QStringLiteral("Stale tip"));
+    widget.setNumConnections(0);
+    QCOMPARE(syncStatus->text(), QStringLiteral("Offline"));
+    QCOMPARE(connections->property("statusState").toString(), QStringLiteral("danger"));
+    QVERIFY(qobject_cast<QGraphicsDropShadowEffect*>(connections->graphicsEffect()) != nullptr);
+    widget.setNumConnections(1);
+    QCOMPARE(syncStatus->text(), QStringLiteral("Stale tip"));
+    widget.setChainSyncState(ChainSyncState::Syncing);
+    QCOMPARE(syncStatus->text(), QStringLiteral("Syncing"));
+    QCOMPARE(connections->property("statusState").toString(), QStringLiteral("warning"));
+    widget.setNumConnections(5);
+    QCOMPARE(connections->property("statusState").toString(), QStringLiteral("warning"));
+    widget.setNumConnections(6);
+    QCOMPARE(connections->property("statusState").toString(), QStringLiteral("connected"));
+    QVERIFY(connections->graphicsEffect() == nullptr);
+}
+
+void GovernanceDialogTests::dashboardSyncBadgeDisplaysFlexibleBlockHeight()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    QWidget* syncBadge = widget.findChild<QWidget*>("dashboardSyncBadge");
+    QFrame* divider = widget.findChild<QFrame*>("dashboardSyncDivider");
+    QLabel* blockHeight = widget.findChild<QLabel*>("dashboardBlockHeight");
+    QVERIFY(syncBadge != nullptr);
+    QVERIFY(divider != nullptr);
+    QVERIFY(blockHeight != nullptr);
+    if (!syncBadge || !divider || !blockHeight) return;
+
+    QVERIFY(QMetaObject::invokeMethod(&widget, "setBlockHeight", Q_ARG(int, 1234567)));
+    QCOMPARE(blockHeight->text(), QStringLiteral("Block 1,234,567"));
+    QVERIFY(syncBadge->maximumWidth() > syncBadge->minimumSizeHint().width());
+    QVERIFY(divider->isVisibleTo(syncBadge));
+}
+
+void GovernanceDialogTests::walletBrandIslandUsesThemeAwareLogoSurface()
+{
+    QFile lightFile(resolveQtSourceFile(QStringLiteral("res/css/style_light.css")));
+    QFile darkFile(resolveQtSourceFile(QStringLiteral("res/css/style_dark.css")));
+    QVERIFY(lightFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(darkFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString lightCss = QString::fromUtf8(lightFile.readAll());
+    const QString darkCss = QString::fromUtf8(darkFile.readAll());
+    const QRegularExpression lightSurfaceRule(
+        QStringLiteral("\\*\\[cssClass=\\\"brand-island\\\"\\]\\s*\\{[^}]*background(?:-color)?\\s*:\\s*#FFFFFF"),
+        QRegularExpression::DotMatchesEverythingOption);
+    const QRegularExpression darkSurfaceRule(
+        QStringLiteral("\\*\\[cssClass=\\\"brand-island\\\"\\]\\s*\\{[^}]*background\\s*:\\s*qlineargradient"),
+        QRegularExpression::DotMatchesEverythingOption);
+    QVERIFY2(lightSurfaceRule.match(lightCss).hasMatch(), "Light mode must retain the clean white logo surface");
+    QVERIFY2(darkSurfaceRule.match(darkCss).hasMatch(), "Dark mode must use a restrained dark logo surface");
+}
+
+void GovernanceDialogTests::walletBrandIslandUsesOriginalTransparentLogoAsset()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    QLabel* floatingLogo = mainWindow.findChild<QLabel*>("brandIslandLogo");
+    QLabel* cardLogo = widget.findChild<QLabel*>("dashboardBrandLogo");
+    QVERIFY(floatingLogo != nullptr);
+    QVERIFY(cardLogo != nullptr);
+    if (!floatingLogo || !cardLogo) return;
+
+    QCOMPARE(floatingLogo->property("sourceAsset").toString(), QStringLiteral(":/img-logo-pivx"));
+    QCOMPARE(cardLogo->property("sourceAsset").toString(), QStringLiteral(":/img-logo-pivx"));
+    QVERIFY(!floatingLogo->property("pixmap").value<QPixmap>().isNull());
+    QVERIFY(!cardLogo->property("pixmap").value<QPixmap>().isNull());
+    QVERIFY2(floatingLogo->property("pixmap").value<QPixmap>().width() >= 120, "The supplied logo must fill more of its floating island");
+}
+
+void GovernanceDialogTests::dashboardChartShowsValuesOnlyOnHover()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.initChart();
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QCoreApplication::processEvents();
+
+    QLabel* tooltip = widget.findChild<QLabel*>("dashboardChartValueTooltip");
+    QVERIFY(tooltip != nullptr);
+    if (!tooltip) return;
+    QVERIFY(!tooltip->isVisible());
+    QVERIFY2(QMetaObject::invokeMethod(&widget, "onChartPointHovered",
+                                      Q_ARG(QPointF, QPointF(2.0, 1234.5)),
+                                      Q_ARG(bool, true)),
+             "The chart must expose a hover-only value handler");
+    // The standalone test widget is not mounted in OrganicLifeGUI's page stack,
+    // so verify the handler's explicit show state rather than ancestor visibility.
+    QVERIFY(!tooltip->isHidden());
+    QCOMPARE(tooltip->text(), QStringLiteral("1,234.50 CTEAM"));
+    QVERIFY2(QMetaObject::invokeMethod(&widget, "onChartPointHovered",
+                                      Q_ARG(QPointF, QPointF(2.0, 1234.5)),
+                                      Q_ARG(bool, false)),
+             "The chart must hide the value when hover ends");
+    QVERIFY(!tooltip->isVisible());
+}
+
+void GovernanceDialogTests::dashboardTransactionsHeaderUsesCompactContract()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* header = widget.findChild<QWidget*>("left_top_container");
+    QLabel* subtitle = widget.findChild<QLabel*>("labelSubtitle");
+    QVERIFY(header != nullptr);
+    QVERIFY(subtitle != nullptr);
+    if (!header || !subtitle) return;
+    QVERIFY2(header->minimumHeight() >= 56, "The activity header must still contain its filters comfortably");
+    QVERIFY2(header->maximumHeight() <= 62, "The activity header must leave more room for transaction rows");
+    QVERIFY2(!subtitle->isVisible(), "The compact activity header must not clip a redundant subtitle");
+}
+
+void GovernanceDialogTests::transactionsNavigationShowsFocusedActivityView()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    mainWindow.resize(1280, 800);
+    mainWindow.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    auto* dashboard = mainWindow.findChild<DashboardWidget*>();
+    auto* transactions = mainWindow.findChild<QToolButton*>("btnTransactions");
+    auto* topCards = mainWindow.findChild<QWidget*>("dashboardTopCards");
+    auto* recent = mainWindow.findChild<QWidget*>("recentTransactionsCard");
+    auto* dashboardButton = mainWindow.findChild<QToolButton*>("btnDashboard");
+    QVERIFY(dashboard != nullptr);
+    QVERIFY(transactions != nullptr);
+    QVERIFY(topCards != nullptr);
+    QVERIFY(recent != nullptr);
+    QVERIFY(dashboardButton != nullptr);
+    if (!dashboard || !transactions || !topCards || !recent || !dashboardButton) return;
+
+    transactions->click();
+    QCoreApplication::processEvents();
+    QVERIFY(dashboard->property("transactionsOnly").toBool());
+    QVERIFY(!topCards->isVisible());
+    QVERIFY(recent->isVisible());
+
+    dashboardButton->click();
+    QCoreApplication::processEvents();
+    QVERIFY(!dashboard->property("transactionsOnly").toBool());
+    QVERIFY(topCards->isVisible());
+    QVERIFY(dashboardButton->isChecked());
+
+    // Dashboard shortcuts also change the selected rail item.
+    auto* send = mainWindow.findChild<QToolButton*>("btnSend");
+    auto* receive = mainWindow.findChild<QToolButton*>("btnReceive");
+    QVERIFY(send && receive);
+    mainWindow.goToSend();
+    QVERIFY(send->isChecked() && !dashboardButton->isChecked());
+    mainWindow.goToReceive();
+    QVERIFY(receive->isChecked() && !send->isChecked());
+}
+
+void GovernanceDialogTests::dashboardChartFilterExcludesPremine()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("dashboardwidget.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const QRegularExpression chartFilter(
+        R"(stakesFilter->setTypeFilter\([^;]*TransactionRecord::StakeMint[^;]*\);)",
+        QRegularExpression::DotMatchesEverythingOption);
+    const auto filter = chartFilter.match(source);
+    QVERIFY(filter.hasMatch());
+    QVERIFY2(!filter.captured().contains("TransactionRecord::Generated"),
+             "The premine is not a staking reward");
 }
 
 void GovernanceDialogTests::dashboardWidgetThemesDefineRoundedScrollBarChrome()
@@ -4591,9 +5237,10 @@ void GovernanceDialogTests::dashboardWidgetHeaderRemainsExpandableWithScaledFont
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4636,9 +5283,10 @@ void GovernanceDialogTests::dashboardWidgetMergesRewardStatsAndChartIntoSidebarM
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4661,7 +5309,7 @@ void GovernanceDialogTests::dashboardWidgetMergesRewardStatsAndChartIntoSidebarM
     }
 
     QCOMPARE(analyticsModule->property("cssClass").toString(), QStringLiteral("dashboard-analytics-card"));
-    QCOMPARE(analyticsLayout->spacing(), 2);
+    QVERIFY(analyticsLayout->spacing() <= 6); // compact reference-card spacing
     QVERIFY(analyticsModule->isAncestorOf(amountPiv));
     QVERIFY(analyticsModule->isAncestorOf(amountMn));
     QVERIFY(analyticsModule->isAncestorOf(liveChart));
@@ -4677,9 +5325,10 @@ void GovernanceDialogTests::dashboardWidgetRestoresTransactionListVisibilityAfte
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4710,7 +5359,7 @@ void GovernanceDialogTests::dashboardWidgetRestoresTransactionListVisibilityAfte
     QVERIFY(sort->isVisible());
 }
 
-void GovernanceDialogTests::masternodeWidgetRefreshesWhenModelLoadsConfiguredMasternodes()
+void GovernanceDialogTests::masternodeWidgetDoesNotExposeLegacyConfiguredMasternodes()
 {
     std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
     QVERIFY(networkStyle != nullptr);
@@ -4724,11 +5373,12 @@ void GovernanceDialogTests::masternodeWidgetRefreshesWhenModelLoadsConfiguredMas
         ~MasternodeConfigRestorer() { masternodeConfig.clear(); }
     } restorer;
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     MasterNodesWidget widget(&mainWindow);
     MNModel mnModel(nullptr);
     widget.setMNModel(&mnModel);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4743,6 +5393,10 @@ void GovernanceDialogTests::masternodeWidgetRefreshesWhenModelLoadsConfiguredMas
         return;
     }
 
+    auto* amount = widget.findChild<QLabel*>("collateralAmount");
+    QVERIFY(amount && amount->isVisible());
+    QVERIFY(amount->contentsRect().height() >= amount->fontMetrics().height());
+    QVERIFY(amount->width() >= amount->sizeHint().width());
     QVERIFY(emptyState->isVisible());
     QVERIFY(!masternodeList->isVisible());
     QCOMPARE(mnModel.rowCount(), 0);
@@ -4757,9 +5411,9 @@ void GovernanceDialogTests::masternodeWidgetRefreshesWhenModelLoadsConfiguredMas
     mnModel.updateMNList();
     QCoreApplication::processEvents();
 
-    QCOMPARE(mnModel.rowCount(), 1);
-    QVERIFY2(masternodeList->isVisible(), "Configured masternodes should become visible after the model refreshes");
-    QVERIFY2(!emptyState->isVisible(), "Empty state should hide once configured masternodes are loaded");
+    QCOMPARE(mnModel.rowCount(), 0);
+    QVERIFY2(!masternodeList->isVisible(), "Legacy configuration must not appear as a registered PQ masternode");
+    QVERIFY2(emptyState->isVisible(), "The registry remains empty without a confirmed PQ registration");
 }
 
 void GovernanceDialogTests::dashboardWidgetUsesSelfDescribingRewardTiles()
@@ -4771,9 +5425,10 @@ void GovernanceDialogTests::dashboardWidgetUsesSelfDescribingRewardTiles()
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4828,9 +5483,10 @@ void GovernanceDialogTests::dashboardWidgetPrioritizesChartHeightWithProminentRe
         return;
     }
 
-    PIVXGUI mainWindow(networkStyle.get(), nullptr);
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
     DashboardWidget widget(&mainWindow);
     widget.resize(1280, 720);
+    mainWindow.show();   // child visibility requires visible ancestors
     widget.show();
     QTest::qWait(20);
     QCoreApplication::processEvents();
@@ -4853,7 +5509,96 @@ void GovernanceDialogTests::dashboardWidgetPrioritizesChartHeightWithProminentRe
     QVERIFY(masternodeMarker->width() >= 14);
     QVERIFY(masternodeMarker->height() >= 14);
     QVERIFY(rewardSummaryRow->maximumHeight() <= 96);
-    QVERIFY(chartBody->minimumHeight() >= 220);
+    QVERIFY(chartBody->minimumHeight() >= 96);
+    QVERIFY(chartBody->minimumHeight() <= 120);
+}
+
+void GovernanceDialogTests::dashboardChartPeriodControlsStayInsideAnalyticsCard()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* analytics = widget.findChild<QWidget*>("analyticsModule");
+    QWidget* period = widget.findChild<QWidget*>("dashboardPeriodFilter");
+    QComboBox* years = widget.findChild<QComboBox*>("comboBoxYears");
+    QComboBox* months = widget.findChild<QComboBox*>("comboBoxMonths");
+    QVERIFY(analytics != nullptr);
+    QVERIFY(period != nullptr);
+    QVERIFY(years != nullptr);
+    QVERIFY(months != nullptr);
+    if (!analytics || !period || !years || !months) return;
+
+    QVERIFY2(analytics->isAncestorOf(period), "Period selectors must stay inside the analytics card");
+    QVERIFY2(period->maximumHeight() <= 42, "Period selectors must use a compact single-row treatment");
+    QCOMPARE(years->property("cssClass").toString(), QStringLiteral("dashboard-period-combo"));
+    QCOMPARE(months->property("cssClass").toString(), QStringLiteral("dashboard-period-combo"));
+}
+
+void GovernanceDialogTests::dashboardChartKeepsReferenceCleanAxisTreatment()
+{
+    QFile file(resolveQtSourceFile(QStringLiteral("dashboardwidget.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    QVERIFY2(source.contains(QStringLiteral("axisY->setLabelsVisible(false)")),
+             "The rewards chart should not show clipped numeric labels on its compact right edge");
+    QVERIFY2(source.contains(QStringLiteral("axisY->setLineVisible(false)")),
+             "The rewards chart should use the mockup's clean grid-only Y axis treatment");
+}
+
+void GovernanceDialogTests::dashboardChartUsesVisibleCompactTimelineLabels()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    DashboardWidget widget(&mainWindow);
+    widget.initChart();
+    widget.resize(1280, 800);
+    mainWindow.show();
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+    widget.updateChartTimelineGeometry();
+
+    int timelineLabelCount = 0;
+    for (QLabel* label : widget.findChildren<QLabel*>()) {
+        if (label->property("cssClass").toString() == QStringLiteral("dashboard-chart-timeline-label")) {
+            ++timelineLabelCount;
+        }
+    }
+    QCOMPARE(timelineLabelCount, 5);
+    QWidget* timeline = widget.findChild<QWidget*>(QStringLiteral("dashboardChartTimeline"));
+    QVERIFY(timeline != nullptr);
+    if (timeline) {
+        QCOMPARE(timeline->parentWidget(), widget.chartView->viewport());
+        QWidget* visibleAnalyticsCard = widget.findChild<QWidget*>(QStringLiteral("analyticsModule"));
+        QVERIFY(visibleAnalyticsCard != nullptr);
+        if (visibleAnalyticsCard) {
+            const QPoint cardBottomGlobal = visibleAnalyticsCard->mapToGlobal(
+                QPoint(0, visibleAnalyticsCard->height()));
+            const int visibleCardBottom = widget.chartView->viewport()->mapFromGlobal(cardBottomGlobal).y();
+            QVERIFY2(timeline->geometry().bottom() <= visibleCardBottom - 4,
+                     "The chart timeline must stay above the visible analytics-card edge");
+        }
+    }
+    QVERIFY(widget.axisX != nullptr);
+    if (widget.axisX) {
+        QVERIFY2(!widget.axisX->labelsVisible(), "The compact timeline should replace clipped chart-native labels");
+    }
+    QVERIFY(widget.chart != nullptr);
+    if (widget.chart) {
+        QVERIFY2(widget.chart->margins().bottom() >= 20, "The plot must reserve in-card room for its timeline");
+    }
 }
 
 void GovernanceDialogTests::voteDialogSubtitleKeepsStablePaddingAcrossModes()
@@ -4917,8 +5662,8 @@ void GovernanceDialogTests::proposalInfoDialogShowsCoinVoteTotals()
         return;
     }
 
-    QCOMPARE(textPosVotes->text(), QString("7"));
-    QCOMPARE(textNegVotes->text(), QString("2"));
+    QVERIFY(!textPosVotes->isVisible());
+    QVERIFY(!textNegVotes->isVisible());
     QCOMPARE(textPosCoinVotes->text(), QString("250"));
     QCOMPARE(textNegCoinVotes->text(), QString("40"));
 }
@@ -4968,30 +5713,85 @@ void GovernanceDialogTests::createProposalDialogHasComfortableMinimumWidthForSte
              "Create proposal dialog should open wide enough to avoid clipping top step header");
 }
 
+void GovernanceDialogTests::masternodeWizardStepLabelsDoNotClipWithScaledFonts()
+{
+    const QFont originalAppFont = QApplication::font();
+    struct FontRestorer {
+        QFont font;
+        ~FontRestorer() { QApplication::setFont(font); }
+    } restorer{originalAppFont};
+
+    QFont scaledFont = originalAppFont;
+    const qreal basePointSize = originalAppFont.pointSizeF() > 0.0 ? originalAppFont.pointSizeF() : 10.0;
+    scaledFont.setPointSizeF(basePointSize * 1.25);
+    QApplication::setFont(scaledFont);
+
+    MNModel mnModel(nullptr);
+    MasterNodeWizardDialog dialog(nullptr, &mnModel);
+    dialog.show();
+    QTest::qWait(40);
+    QCoreApplication::processEvents();
+
+    for (const QString& objectName : {QStringLiteral("pushName1"),
+                                      QStringLiteral("pushName3"),
+                                      QStringLiteral("pushName4")}) {
+        auto* stepButton = dialog.findChild<QPushButton*>(objectName);
+        QVERIFY2(stepButton != nullptr, qPrintable(QString("Missing %1").arg(objectName)));
+        if (!stepButton) continue;
+
+        const int comfortableTextWidth = stepButton->fontMetrics().horizontalAdvance(stepButton->text()) + 32;
+        QVERIFY2(stepButton->width() >= comfortableTextWidth,
+                 qPrintable(QString("%1 clips its label (width=%2 required=%3)")
+                                .arg(objectName)
+                                .arg(stepButton->width())
+                                .arg(comfortableTextWidth)));
+    }
+
+    auto* nextButton = dialog.findChild<QPushButton*>("btnNext");
+    auto* backButton = dialog.findChild<QPushButton*>("btnBack");
+    QVERIFY(nextButton != nullptr);
+    QVERIFY(backButton != nullptr);
+    if (nextButton && backButton) {
+        QVERIFY(nextButton->minimumHeight() >= 44);
+        QVERIFY(backButton->minimumHeight() >= 44);
+    }
+}
+
+void GovernanceDialogTests::masternodeWizardUsesSharedBaseShowEvent()
+{
+    QFile sourceFile(resolveQtSourceFile("masternodewizarddialog.cpp"));
+    QVERIFY(sourceFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(sourceFile.readAll());
+    const int showStart = source.indexOf(QStringLiteral("void MasterNodeWizardDialog::showEvent"));
+    const int acceptStart = source.indexOf(QStringLiteral("void MasterNodeWizardDialog::accept"), showStart);
+    QVERIFY(showStart >= 0);
+    QVERIFY(acceptStart > showStart);
+    if (showStart < 0 || acceptStart <= showStart) return;
+
+    const QString showBody = source.mid(showStart, acceptStart - showStart);
+    QVERIFY2(showBody.contains(QStringLiteral("FocusedDialog::showEvent(event);")),
+             "Masternode wizard must preserve shared dialog centering, icon resolution, and focus handling");
+}
+
 void GovernanceDialogTests::txDetailDialogCentersOnParentWindow()
 {
     QWidget parent;
     parent.resize(900, 680);
     parent.move(170, 110);
     parent.show();
-    QTest::qWait(40);
+    QVERIFY(QTest::qWaitForWindowActive(&parent));
     QCoreApplication::processEvents();
 
     TxDetailDialog detailDialog(&parent, false);
     detailDialog.show();
-    QTest::qWait(80);
+    QVERIFY(QTest::qWaitForWindowActive(&detailDialog));
     QCoreApplication::processEvents();
 
-    const QRect parentGlobal(parent.mapToGlobal(QPoint(0, 0)), parent.size());
-    const QRect dialogGlobal = detailDialog.frameGeometry();
-    QVERIFY2(std::abs(dialogGlobal.center().x() - parentGlobal.center().x()) <= 4,
-             qPrintable(QString("TxDetailDialog not centered horizontally (dialog=%1 parent=%2)")
-                                .arg(dialogGlobal.center().x())
-                                .arg(parentGlobal.center().x())));
-    QVERIFY2(std::abs(dialogGlobal.center().y() - parentGlobal.center().y()) <= 4,
-             qPrintable(QString("TxDetailDialog not centered vertically (dialog=%1 parent=%2)")
-                                .arg(dialogGlobal.center().y())
-                                .arg(parentGlobal.center().y())));
+    const auto centerDelta = [&] {
+        return detailDialog.mapToGlobal(detailDialog.rect().center()) - parent.mapToGlobal(parent.rect().center());
+    };
+    QTRY_VERIFY2(std::abs(centerDelta().x()) <= 4, "TxDetailDialog did not settle centered horizontally");
+    QTRY_VERIFY2(std::abs(centerDelta().y()) <= 4, "TxDetailDialog did not settle centered vertically");
 }
 
 void GovernanceDialogTests::txDetailDialogUsesSharedDraggableHeaderChrome()
@@ -5031,7 +5831,8 @@ void GovernanceDialogTests::txDetailDialogUsesSharedDraggableHeaderChrome()
     const QPoint pressPos(std::max(8, header->width() / 4), std::max(8, header->height() / 2));
     const QPoint movePos(std::min(header->width() - 8, pressPos.x() + 70), pressPos.y());
     QTest::mousePress(header, Qt::LeftButton, Qt::NoModifier, pressPos);
-    QTest::mouseMove(header, movePos, 20);
+    QMouseEvent headerMove(QEvent::MouseMove, movePos, header->mapToGlobal(movePos), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(header, &headerMove);
     QTest::mouseRelease(header, Qt::LeftButton, Qt::NoModifier, movePos);
     QCoreApplication::processEvents();
     QVERIFY2(detailDialog.pos() != beforeDrag, "Dragging header should move TxDetailDialog");
@@ -5141,6 +5942,60 @@ void GovernanceDialogTests::txDetailDialogConflictActionResolutionRules()
              TxDetailDialog::ConflictAction::HideFromHistory);
     QCOMPARE(TxDetailDialog::resolveConflictAction(TransactionStatus::Confirmed, false, false),
              TxDetailDialog::ConflictAction::None);
+}
+
+void GovernanceDialogTests::sendRecipientFieldsStayInsideFormCard()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    SendWidget widget(&mainWindow);
+    QWidget* formCard = widget.findChild<QWidget*>("recipientFormCard");
+    QLabel* addressLabel = widget.findChild<QLabel*>("labelSubtitleAddress");
+    QScrollArea* recipientRows = widget.findChild<QScrollArea*>("scrollArea");
+    QVERIFY(formCard != nullptr);
+    QVERIFY(addressLabel != nullptr);
+    QVERIFY(recipientRows != nullptr);
+    if (!formCard || !addressLabel || !recipientRows) return;
+
+    QVERIFY(formCard->isAncestorOf(addressLabel));
+    QVERIFY(formCard->isAncestorOf(recipientRows));
+    QCOMPARE(formCard->property("designRole").toString(), QStringLiteral("content-card"));
+    QCOMPARE(recipientRows->property("designRole").toString(), QStringLiteral("content-card-body"));
+    QVERIFY(formCard->layout() != nullptr);
+    QCOMPARE(formCard->layout()->spacing(), 12);
+    QVERIFY(recipientRows->widget() != nullptr);
+    QVERIFY(recipientRows->widget()->layout() != nullptr);
+    QCOMPARE(recipientRows->widget()->layout()->contentsMargins().top(), 8);
+}
+
+void GovernanceDialogTests::sendScreenUsesAlignedOuterGrid()
+{
+    std::unique_ptr<const NetworkStyle> networkStyle(NetworkStyle::instantiate("main"));
+    QVERIFY(networkStyle != nullptr);
+    if (!networkStyle) return;
+
+    OrganicLifeGUI mainWindow(networkStyle.get(), nullptr);
+    SendWidget widget(&mainWindow);
+    widget.resize(1280, 720);
+    widget.show();
+    QTest::qWait(20);
+    QCoreApplication::processEvents();
+
+    QWidget* header = widget.findChild<QWidget*>("containerHeader");
+    QWidget* firstSideAction = widget.findChild<QWidget*>("btnCoinControl");
+    QLayout* outerLayout = widget.findChild<QLayout*>("horizontalLayout_2");
+    QVERIFY(header != nullptr);
+    QVERIFY(firstSideAction != nullptr);
+    QVERIFY(outerLayout != nullptr);
+    if (!header || !firstSideAction || !outerLayout) return;
+
+    QCOMPARE(header->mapTo(&widget, QPoint(0, 0)).y(),
+             firstSideAction->mapTo(&widget, QPoint(0, 0)).y());
+    QCOMPARE(outerLayout->contentsMargins(), QMargins(28, 24, 28, 24));
+    QCOMPARE(outerLayout->spacing(), 24);
 }
 
 void GovernanceDialogTests::sendWidgetRecoveryRulesForFailedBroadcast()

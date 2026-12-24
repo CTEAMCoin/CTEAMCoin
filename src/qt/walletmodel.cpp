@@ -1,16 +1,20 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "walletmodel.h"
+#include "miner.h"
 
 #include "budget/budgetproposal.h"
 #include "interfaces/handler.h"
 #include "masternode-payments.h"
 #include "net.h"
+#include "pqaddress.h"
+#include "pqtransaction.h"
+#include "coincontrol.h"
 #include "sapling/key_io_sapling.h"
 #include "sapling/sapling_operation.h"
 #include "sapling/transaction_builder.h"
@@ -44,28 +48,6 @@ static std::string toHexStr(const T& obj)
     return HexStr(ss);
 }
 
-static bool HasUsableStakingPeerConnection()
-{
-    if (!g_connman)
-        return false;
-
-    std::vector<CNodeStats> vstats;
-    g_connman->GetNodeStats(vstats);
-    for (const CNodeStats& stats : vstats) {
-        if (stats.m_masternode_connection || stats.m_masternode_probe_connection)
-            continue;
-        if (stats.nVersion > 0)
-            return true;
-    }
-    return false;
-}
-
-static bool HasRequiredStakingPaymentData()
-{
-    CBlockIndex* pindexPrev = WITH_LOCK(cs_main, return chainActive.Tip(););
-    return CanBuildRequiredMasternodePayment(pindexPrev);
-}
-
 WalletModel::WalletModel(CWallet* wallet, OptionsModel* optionsModel, QObject* parent) : QObject(parent), wallet(wallet), walletWrapper(*wallet),
                                                                                          optionsModel(optionsModel),
                                                                                          cachedEncryptionStatus(Unencrypted),
@@ -92,6 +74,7 @@ void WalletModel::init()
 
 WalletModel::~WalletModel()
 {
+    stop();
     unsubscribeFromCoreSignals();
 }
 
@@ -119,11 +102,13 @@ bool WalletModel::isShutdownRequested()
 
 bool WalletModel::isColdStakingNetworkelyEnabled() const
 {
+    if (Params().SupportsPQ()) return false;
     return !sporkManager.IsSporkActive(SPORK_19_COLDSTAKING_MAINTENANCE);
 }
 
 bool WalletModel::isSaplingInMaintenance() const
 {
+    if (Params().SupportsPQ()) return true;
     return sporkManager.IsSporkActive(SPORK_20_SAPLING_MAINTENANCE);
 }
 
@@ -134,7 +119,7 @@ bool WalletModel::isV6Enforced() const
 
 bool WalletModel::isStakingStatusActive() const
 {
-    return wallet && wallet->pStakerStatus && HasUsableStakingPeerConnection() && HasRequiredStakingPaymentData() && !wallet->IsLocked() && wallet->pStakerStatus->IsActive();
+    return GetStakingState(wallet) == "active";
 }
 
 bool WalletModel::isHDEnabled() const
@@ -231,6 +216,14 @@ void WalletModel::applyHiddenTransactions()
 
 CAmount WalletModel::getBalance(const CCoinControl* coinControl, bool fIncludeDelegated, bool fUnlockedOnly, bool fIncludeShielded) const
 {
+    if (Params().SupportsPQ()) {
+        CAmount balance = 0;
+        for (const COutput& out : wallet->GetPQUnspent(!fUnlockedOnly, coinControl)) {
+            if (!coinControl || !coinControl->HasSelected() || coinControl->IsSelected(COutPoint(out.tx->GetHash(), out.i)))
+                balance += out.Value();
+        }
+        return balance;
+    }
     if (coinControl) {
         CAmount nBalance = 0;
         CWallet::AvailableCoinsFilter coinsFilter;
@@ -290,8 +283,11 @@ void WalletModel::updateStatus()
     if (!wallet) return;
     EncryptionStatus newEncryptionStatus = getEncryptionStatus();
 
-    if (cachedEncryptionStatus != newEncryptionStatus)
+    if (cachedEncryptionStatus != newEncryptionStatus) {
+        cachedEncryptionStatus = newEncryptionStatus;
+        fForceCheckBalanceChanged = true;
         Q_EMIT encryptionStatusChanged(newEncryptionStatus);
+    }
 }
 
 bool WalletModel::isWalletUnlocked() const
@@ -313,8 +309,6 @@ static bool IsImportingOrReindexing()
     return fImporting || fReindex;
 }
 
-std::atomic<bool> processingBalance{false};
-
 bool WalletModel::processBalanceChangeInternal()
 {
     int chainHeight = getLastBlockProcessedNum();
@@ -325,7 +319,9 @@ bool WalletModel::processBalanceChangeInternal()
     // there is no guarantee that the threadpool will execute the task right away.
     if (!fForceCheckBalanceChanged && m_cached_best_block_hash == blockHash) return false;
 
-    // Try to get lock only if needed
+    // Balance queries also take cs_main; keep the same chain-before-wallet order as block processing.
+    TRY_LOCK(cs_main, lockMain);
+    if (!lockMain) return false;
     TRY_LOCK(wallet->cs_wallet, lockWallet);
     if (!lockWallet) return false;
 
@@ -336,23 +332,15 @@ bool WalletModel::processBalanceChangeInternal()
     setCacheBlockHash(blockHash);
     checkBalanceChanged(getBalances());
     QMetaObject::invokeMethod(this, "updateTxModelData", Qt::QueuedConnection);
-    QMetaObject::invokeMethod(this, "pollFinished", Qt::QueuedConnection);
 
     // Address in receive tab may have been used
     Q_EMIT notifyReceiveAddressChanged();
     return true;
 }
 
-static void processBalanceChange(WalletModel* walletModel)
-{
-    if (!walletModel || !walletModel->processBalanceChangeInternal()) {
-        processingBalance = false;
-    }
-}
-
 void WalletModel::pollBalanceChanged()
 {
-    if (processingBalance || !m_client_model) return;
+    if (m_processing_balance.load() || !m_client_model) return;
 
     // Wait a little bit more when the wallet is reindexing and/or importing, no need to lock cs_main so often.
     if (IsImportingOrReindexing() || m_client_model->inInitialBlockDownload()) {
@@ -374,8 +362,11 @@ void WalletModel::pollBalanceChanged()
     // BlockTip notification was received.
     if (!fForceCheckBalanceChanged && m_cached_best_block_hash == getLastBlockProcessed()) return;
 
-    processingBalance = true;
-    pollFuture = QtConcurrent::run(processBalanceChange, this);
+    if (m_processing_balance.exchange(true)) return;
+    pollFuture = QtConcurrent::run([this] {
+        processBalanceChangeInternal();
+        m_processing_balance = false;
+    });
 }
 
 void WalletModel::updateTxModelData()
@@ -393,6 +384,7 @@ void WalletModel::emitBalanceChanged()
 
 void WalletModel::checkBalanceChanged(const interfaces::WalletBalances& newBalance)
 {
+    std::lock_guard<std::mutex> lock(m_balance_mutex);
     if (newBalance.balanceChanged(m_cached_balances)) {
         m_cached_balances = newBalance;
         QMetaObject::invokeMethod(this, "balanceNotify", Qt::QueuedConnection);
@@ -401,24 +393,17 @@ void WalletModel::checkBalanceChanged(const interfaces::WalletBalances& newBalan
 
 void WalletModel::balanceNotify()
 {
-    Q_EMIT balanceChanged(m_cached_balances);
-}
-
-void WalletModel::pollFinished()
-{
-    processingBalance = false;
+    Q_EMIT balanceChanged(GetWalletBalances());
 }
 
 void WalletModel::stop()
 {
+    if (pollTimer) pollTimer->stop();
     if (pollFuture.isRunning()) {
         pollFuture.cancel();
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        pollFuture.setSuspended(true);
-#else
-        pollFuture.setPaused(true);
-#endif
+        pollFuture.waitForFinished();
     }
+    m_processing_balance = false;
 }
 
 void WalletModel::setWalletDefaultFee(CAmount fee)
@@ -489,6 +474,14 @@ void WalletModel::updateWatchOnlyFlag(bool fHaveWatchonly)
 
 bool WalletModel::validateAddress(const QString& address)
 {
+    if (Params().SupportsPQ()) {
+        pq::KeyID id;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        pqshwallet::Recipient receiver;
+        if (pqshwallet::DecodeAddress(address.toStdString(), receiver)) return true;
+#endif
+        return pq::DecodeAddress(address.toStdString(), Params().NetworkIDString(), id);
+    }
     // Only regular base58 addresses and shielded addresses accepted here
     bool isStaking = false, isExchange = false;
     CWDestination dest = Standard::DecodeDestination(address.toStdString(), isStaking, isExchange);
@@ -499,11 +492,16 @@ bool WalletModel::validateAddress(const QString& address)
 
 bool WalletModel::validateAddress(const QString& address, bool fStaking)
 {
+    if (Params().SupportsPQ()) return !fStaking && validateAddress(address);
     return IsValidDestinationString(address.toStdString(), fStaking);
 }
 
 bool WalletModel::validateAddress(const QString& address, bool fStaking, bool& isShielded)
 {
+    if (Params().SupportsPQ()) {
+        isShielded = false;
+        return !fStaking && validateAddress(address);
+    }
     bool isStaking = false, isExchange = false;
     CWDestination dest = Standard::DecodeDestination(address.toStdString(), isStaking, isExchange);
     if (IsShieldedDestination(dest)) {
@@ -555,6 +553,25 @@ WalletModel::SendCoinsReturn WalletModel::prepareTransaction(WalletModelTransact
 
     if (isStakingOnlyUnlocked()) {
         return StakingOnlyUnlocked;
+    }
+
+    if (Params().SupportsPQ()) {
+        if (recipients.size() != 1) return TransactionCreationFailed;
+        const SendCoinsRecipient& recipient = recipients.front();
+        if (!validateAddress(recipient.address)) return InvalidAddress;
+        if (recipient.amount <= 0) return InvalidAmount;
+
+        CAmount fee = 0;
+        std::string reason;
+        if (!wallet->CreatePQTransaction(recipient.address.toStdString(), recipient.amount,
+                                         transaction->getTransaction(), fee, reason, coinControl, recipient.fSubtractFee)) {
+            if (reason == "Insufficient eligible confirmed funds") return AmountExceedsBalance;
+            Q_EMIT message(tr("Send Coins"), tr("Transaction creation failed!\n%1")
+                    .arg(QString::fromStdString(reason)), CClientUIInterface::MSG_ERROR);
+            return TransactionCreationFailed;
+        }
+        transaction->setTransactionFee(fee);
+        return OK;
     }
 
     QSet<QString> setAddress; // Used to detect duplicates
@@ -686,7 +703,7 @@ WalletModel::SendCoinsReturn WalletModel::sendCoins(WalletModelTransaction& tran
     // and emit coinsSent signal for each recipient
     for (const SendCoinsRecipient& rcp : transaction.getRecipients()) {
         // Don't touch the address book when we have a payment request
-        {
+        if (newTx->nType != CTransaction::PQ) {
             bool isStaking = false, isExchange = false, isShielded = false;
             auto address = Standard::DecodeDestination(rcp.address.toStdString(), isStaking, isExchange, isShielded);
             std::string purpose = isShielded ? AddressBook::AddressBookPurpose::SHIELDED_SEND :
@@ -750,7 +767,7 @@ OperationResult WalletModel::createAndSendProposalFeeTx(CBudgetProposal& proposa
     CTransactionRef wtx;
     const uint256& nHash = proposal.GetHash();
     CReserveKey keyChange(wallet);
-    if (!wallet->CreateBudgetFeeTX(wtx, nHash, keyChange, BUDGET_FEE_TX_OLD)) { // 100 CTEAM collateral for proposal
+    if (!wallet->CreateBudgetFeeTX(wtx, nHash, keyChange, BUDGET_FEE_TX_OLD)) { // 100 OLC collateral for proposal
         return {false , "Error making fee transaction for proposal. Please check your wallet balance."};
     }
 
@@ -791,10 +808,10 @@ WalletModel::EncryptionStatus WalletModel::getEncryptionStatus() const
     if (!wallet) throw std::runtime_error("Error, cannot get encryption status. Wallet doesn't exist");
     if (!wallet->IsCrypted()) {
         return Unencrypted;
-    } else if (wallet->fWalletUnlockStaking) {
-        return UnlockedForStaking;
     } else if (wallet->IsLocked()) {
         return Locked;
+    } else if (wallet->fWalletUnlockStaking) {
+        return UnlockedForStaking;
     } else {
         return Unlocked;
     }
@@ -816,7 +833,6 @@ bool WalletModel::setWalletLocked(bool locked, const SecureString& passPhrase, b
 {
     if (locked) {
         // Lock
-        wallet->fWalletUnlockStaking = false;
         return wallet->Lock();
     } else {
         // Unlock
@@ -826,13 +842,21 @@ bool WalletModel::setWalletLocked(bool locked, const SecureString& passPhrase, b
 
 bool WalletModel::lockForStakingOnly(const SecureString& passPhrase)
 {
-    if (!wallet->IsLocked()) {
-        wallet->fWalletUnlockStaking = true;
-        return true;
-    } else {
-        setWalletLocked(false, passPhrase, true);
+    bool wasLocked = false;
+    {
+        LOCK(wallet->cs_wallet);
+        wasLocked = wallet->IsLocked();
+        if (!wasLocked) {
+            wallet->fWalletUnlockStaking = true;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            wallet->CancelPQShieldedProof();
+            wallet->ClearPQNoteCache();
+#endif
+        }
     }
-    return false;
+    if (wasLocked) return setWalletLocked(false, passPhrase, true);
+    wallet->NotifyStatusChanged(wallet);
+    return true;
 }
 
 bool WalletModel::isStakingOnlyUnlocked()
@@ -842,19 +866,19 @@ bool WalletModel::isStakingOnlyUnlocked()
 
 bool WalletModel::changePassphrase(const SecureString& oldPass, const SecureString& newPass)
 {
-    bool retval;
-    {
-        LOCK(wallet->cs_wallet);
-        wallet->Lock(); // Make sure wallet is locked before attempting pass change
-        retval = wallet->ChangeWalletPassphrase(oldPass, newPass);
-    }
-    return retval;
+    // Keep the wallet's lock state on failure. Do not hold cs_wallet while the
+    // wallet evaluates Argon2id outside its locks, and lock only after success
+    // so the UI returns to the locked state without consuming a cancelled or
+    // mistyped change.
+    if (!wallet->ChangeWalletPassphrase(oldPass, newPass)) return false;
+    wallet->Lock();
+    return true;
 }
 
-bool WalletModel::backupWallet(const QString& filename)
+bool WalletModel::backupWallet(const QString& filename, bool exclusive)
 {
     // Attempt regular backup
-    if (!wallet->BackupWallet(filename.toLocal8Bit().data())) {
+    if (!wallet->BackupWallet(filename.toLocal8Bit().data(), exclusive)) {
         return error("ERROR: Failed to backup wallet!");
     }
 
@@ -973,6 +997,7 @@ void WalletModel::unsubscribeFromCoreSignals()
 // WalletModel::UnlockContext implementation
 WalletModel::UnlockContext WalletModel::requestUnlock()
 {
+    const QPointer<WalletModel> selectedWallet(this);
     const WalletModel::EncryptionStatus status_before = getEncryptionStatus();
     if (status_before == Locked || status_before == UnlockedForStaking)
     {
@@ -980,9 +1005,9 @@ WalletModel::UnlockContext WalletModel::requestUnlock()
         Q_EMIT requireUnlock();
     }
     // If wallet is still locked, unlock was failed or cancelled, mark context as invalid
-    bool valid = isWalletUnlocked();
+    bool valid = selectedWallet && selectedWallet->isWalletUnlocked();
 
-    return UnlockContext(this, valid, status_before);
+    return UnlockContext(selectedWallet.data(), valid, status_before);
 }
 
 WalletModel::UnlockContext::UnlockContext(WalletModel *_wallet, bool _valid, const WalletModel::EncryptionStatus& status_before):
@@ -1232,6 +1257,16 @@ void WalletModel::listAvailableNotes(std::map<ListCoinsKey, std::vector<ListCoin
 // AvailableCoins + LockedCoins grouped by wallet address (put change in one group with wallet address)
 void WalletModel::listCoins(std::map<ListCoinsKey, std::vector<ListCoinsValue>>& mapCoins) const
 {
+    if (Params().SupportsPQ()) {
+        LOCK2(cs_main, wallet->cs_wallet);
+        for (const auto& out : wallet->GetPQUnspent(true)) {
+            pq::KeyID id;
+            if (!pq::ExtractID(out.tx->tx->vout[out.i].scriptPubKey, id)) continue;
+            const ListCoinsKey key{QString::fromStdString(pq::EncodeAddress(id, Params().NetworkIDString())), false, nullopt};
+            mapCoins[key].emplace_back(out.tx->GetHash(), out.i, out.Value(), out.tx->GetTxTime(), out.nDepth);
+        }
+        return;
+    }
     for (const auto& it: wallet->ListCoins()) {
         const std::pair<CTxDestination, Optional<CTxDestination>>& addresses = it.first;
         const std::vector<COutput>& coins = it.second;
@@ -1314,6 +1349,19 @@ bool WalletModel::isMine(const CWDestination& address)
 
 bool WalletModel::isMine(const QString& addressStr)
 {
+    if (Params().SupportsPQ()) {
+        pq::KeyID id;
+        if (pq::DecodeAddress(addressStr.toStdString(), Params().NetworkIDString(), id))
+            return wallet->IsPQMine(CTxOut(0, pq::GetScript(id)));
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        pqshwallet::Recipient receiver;
+        if (pqshwallet::DecodeAddress(addressStr.toStdString(), receiver)) {
+            const auto receivers = wallet->GetPQShieldedReceivers();
+            return std::find(receivers.begin(), receivers.end(), receiver) != receivers.end();
+        }
+#endif
+        return false;
+    }
     return IsMine(*wallet, DecodeDestination(addressStr.toStdString()));
 }
 

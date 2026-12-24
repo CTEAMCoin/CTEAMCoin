@@ -11,7 +11,7 @@
 
 #include <QListView>
 
-SettingsWalletOptionsWidget::SettingsWalletOptionsWidget(PIVXGUI* _window, QWidget *parent) :
+SettingsWalletOptionsWidget::SettingsWalletOptionsWidget(OrganicLifeGUI* _window, QWidget *parent) :
     PWidget(_window, parent),
     ui(new Ui::SettingsWalletOptionsWidget)
 {
@@ -82,7 +82,7 @@ void SettingsWalletOptionsWidget::onResetClicked()
 
 void SettingsWalletOptionsWidget::setMapper(QDataWidgetMapper *mapper)
 {
-    mapper->addMapping(ui->radioButtonSpend, OptionsModel::SpendZeroConfChange);
+    ui->radioButtonSpend->hide();
 
     // Network
     mapper->addMapping(ui->mapPortUpnp, OptionsModel::MapPortUPnP);

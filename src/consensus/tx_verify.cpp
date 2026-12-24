@@ -1,14 +1,17 @@
 // Copyright (c) 2017-2017 The Bitcoin Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "tx_verify.h"
 
 #include "consensus/consensus.h"
-#include "consensus/zerocoin_verify.h"
+#include "pqtransaction.h"
 #include "sapling/sapling_validation.h"
 #include "../validation.h"
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include <pqshielded.h>
+#endif
 
 bool IsFinalTx(const CTransactionRef& tx, int nBlockHeight, int64_t nBlockTime)
 {
@@ -34,13 +37,12 @@ unsigned int GetLegacySigOpCount(const CTransaction& tx)
     for (const CTxOut& txout : tx.vout) {
         nSigOps += txout.scriptPubKey.GetSigOpCount(false);
     }
-    return nSigOps;
+    return nSigOps + pq::GetSigOpCost(tx);
 }
 
 unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& inputs)
 {
-    if (tx.IsCoinBase() || tx.HasZerocoinSpendInputs())
-        // a tx containing a zc spend can have only zc inputs
+    if (tx.IsCoinBase())
         return 0;
 
     unsigned int nSigOps = 0;
@@ -54,6 +56,13 @@ unsigned int GetP2SHSigOpCount(const CTransaction& tx, const CCoinsViewCache& in
 
 bool CheckTransaction(const CTransaction& tx, CValidationState& state, bool fColdStakingActive)
 {
+    // A normal coinbase carries the block height and PQ reward scripts.
+    if (!tx.IsCoinBase() && tx.nType != CTransaction::PQ &&
+        pq::PaymentsActive(Params(), 1))
+        return state.DoS(100, false, REJECT_INVALID, "bad-pq-only-transaction");
+    std::string pq_reason;
+    if (!pq::CheckStructure(tx, Params(), pq_reason))
+        return state.DoS(100, false, REJECT_INVALID, pq_reason);
     // Basic checks that don't depend on any context
     // Transactions containing empty `vin` must have non-empty `vShieldedSpend`,
     // or they must be quorum commitments (only one per-type allowed in a block)
@@ -72,18 +81,24 @@ bool CheckTransaction(const CTransaction& tx, CValidationState& state, bool fCol
     }
 
     // Size limits
-    static_assert(MAX_BLOCK_SIZE_CURRENT >= MAX_TX_SIZE_AFTER_SAPLING, "Max block size must be bigger than max TX size");    // sanity
-    static_assert(MAX_TX_SIZE_AFTER_SAPLING > MAX_ZEROCOIN_TX_SIZE, "New max TX size must be bigger than old max TX size");  // sanity
-    const unsigned int nMaxSize = tx.IsShieldedTx() ? MAX_TX_SIZE_AFTER_SAPLING : MAX_ZEROCOIN_TX_SIZE;
-    if (tx.GetTotalSize() > nMaxSize) {
-        return state.DoS(10, error("tx oversize: %d > %d", tx.GetTotalSize(), nMaxSize), REJECT_INVALID, "bad-txns-oversize");
+    static_assert(MAX_TX_SIZE_AFTER_SAPLING < MAX_BLOCK_SIZE_CURRENT, "Max block size must be bigger than max TX size");    // sanity
+    size_t size_limit = MAX_TX_SIZE_AFTER_SAPLING;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (pqshielded::IsExperiment(tx)) size_limit = pqshielded::MAX_TX_SIZE;
+#endif
+    if (tx.GetTotalSize() > size_limit) {
+        return state.DoS(10, error("tx oversize: %d > %d", tx.GetTotalSize(), size_limit), REJECT_INVALID, "bad-txns-oversize");
     }
 
     // Dispatch to Sapling validator
     CAmount nValueOut = 0;
+#ifndef OLC_PQ_DAEMON
     if (!SaplingValidation::CheckTransaction(tx, state, nValueOut)) {
         return false;
     }
+#else
+    if (tx.hasSaplingData()) return state.DoS(100, false, REJECT_INVALID, "bad-legacy-shielded");
+#endif
 
     // Check for negative or overflow output values
     const Consensus::Params& consensus = Params().GetConsensus();
@@ -111,9 +126,7 @@ bool CheckTransaction(const CTransaction& tx, CValidationState& state, bool fCol
         // Check for duplicate inputs
         if (vInOutPoints.count(txin.prevout))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-duplicate");
-        if (!txin.IsZerocoinSpend()) {
-            vInOutPoints.insert(txin.prevout);
-        }
+        vInOutPoints.insert(txin.prevout);
     }
 
     bool hasExchangeUTXOs = tx.HasExchangeAddr();
@@ -125,24 +138,26 @@ bool CheckTransaction(const CTransaction& tx, CValidationState& state, bool fCol
             return state.DoS(100, false, REJECT_INVALID, "bad-exchange-address-in-cb");
     } else {
         for (const CTxIn& txin : tx.vin)
-            if (txin.prevout.IsNull() && !txin.IsZerocoinSpend())
+            if (txin.prevout.IsNull())
                 return state.DoS(10, false, REJECT_INVALID, "bad-txns-prevout-null");
     }
 
     return true;
 }
 
-bool ContextualCheckTransaction(const CTransactionRef& tx, CValidationState& state, const CChainParams& chainparams, int nHeight, bool isMined, bool fIBD)
+bool ContextualCheckTransaction(const CTransactionRef& tx, CValidationState& state, const CChainParams& chainparams, int nHeight, bool isMined, bool fIBD, int64_t parent_mtp)
 {
+    std::string pq_reason;
+    if (!pq::CheckContext(*tx, chainparams, nHeight, pq_reason, parent_mtp))
+        return state.DoS(100, false, REJECT_INVALID, pq_reason);
+#ifndef OLC_PQ_DAEMON
     // Dispatch to Sapling validator
     if (!SaplingValidation::ContextualCheckTransaction(*tx, state, chainparams, nHeight, isMined, fIBD)) {
         return false; // Failure reason has been set in validation state object
     }
-
-    // Dispatch to ZerocoinTx validator
-    if (!ContextualCheckZerocoinTx(tx, state, chainparams.GetConsensus(), nHeight, isMined)) {
-        return false; // Failure reason has been set in validation state object
-    }
+#else
+    if (tx->hasSaplingData()) return state.DoS(100, false, REJECT_INVALID, "bad-legacy-shielded");
+#endif
 
     return true;
 }

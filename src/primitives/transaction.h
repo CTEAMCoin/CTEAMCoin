@@ -1,7 +1,7 @@
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -111,9 +111,6 @@ public:
     bool IsFinal() const { return nSequence == SEQUENCE_FINAL; }
     bool IsNull() const { return prevout.IsNull() && scriptSig.empty() && IsFinal(); }
 
-    bool IsZerocoinSpend() const;
-    bool IsZerocoinPublicSpend() const;
-
     friend bool operator==(const CTxIn& a, const CTxIn& b)
     {
         return (a.prevout   == b.prevout &&
@@ -174,8 +171,6 @@ public:
     }
 
     uint256 GetHash() const;
-
-    bool IsZerocoinMint() const;
 
     friend bool operator==(const CTxOut& a, const CTxOut& b)
     {
@@ -261,6 +256,7 @@ public:
         LLMQCOMM = 5,
         GOVVOTELOCK = 6,
         GOVVOTECAST = 7,
+        PQ = 8, // Experimental regtest-only funding/transfer payload.
     };
 
     static const int16_t CURRENT_VERSION = TxVersion::LEGACY;
@@ -301,6 +297,10 @@ public:
         return vin.empty() && vout.empty();
     }
 
+    // Transfer payload v2 keeps authorizations on the wire, outside txid.
+    // Merkle leaves always authenticate the complete wire transaction.
+    bool HasPQWitness() const;
+    uint256 GetWitnessHash() const;
     const uint256& GetHash() const {
         return hash;
     }
@@ -367,18 +367,9 @@ public:
     // Return sum of (positive valueBalance or zero) and JoinSplit vpub_new
     CAmount GetShieldedValueIn() const;
 
-    bool HasZerocoinSpendInputs() const;
-
-    bool HasZerocoinMintOutputs() const;
-
-    bool ContainsZerocoins() const
-    {
-        return HasZerocoinSpendInputs() || HasZerocoinMintOutputs();
-    }
-
     bool IsCoinBase() const
     {
-        return (vin.size() == 1 && vin[0].prevout.IsNull() && !vin[0].scriptSig.IsZerocoinSpend());
+        return (vin.size() == 1 && vin[0].prevout.IsNull());
     }
 
     bool IsCoinStake() const;

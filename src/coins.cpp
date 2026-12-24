@@ -25,6 +25,16 @@ bool CCoinsView::BatchWrite(CCoinsMap& mapCoins,
                             CAnchorsSaplingMap& mapSaplingAnchors,
                             CNullifiersMap& mapSaplingNullifiers) { return false; }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+bool CCoinsView::GetPQShieldedRecord(const pqshielded::Bytes&, pqshielded::Bytes& value) const { value.clear(); return false; }
+bool CCoinsView::BatchWritePQ(CCoinsMap& coins, const uint256& block, const uint256& anchor,
+                             CAnchorsSaplingMap& anchors, CNullifiersMap& nullifiers,
+                             pqshielded::RecordChanges& records)
+{
+    return records.empty() && BatchWrite(coins, block, anchor, anchors, nullifiers);
+}
+#endif
+
 // Sapling
 bool CCoinsView::GetSaplingAnchorAt(const uint256 &rt, SaplingMerkleTree &tree) const { return false; }
 bool CCoinsView::GetNullifier(const uint256 &nullifier) const { return false; }
@@ -46,6 +56,41 @@ bool CCoinsViewBacked::BatchWrite(CCoinsMap& mapCoins,
                                   CNullifiersMap& mapSaplingNullifiers)
 { return base->BatchWrite(mapCoins, hashBlock, hashSaplingAnchor, mapSaplingAnchors, mapSaplingNullifiers); }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+bool CCoinsViewBacked::GetPQShieldedRecord(const pqshielded::Bytes& key, pqshielded::Bytes& value) const { return base->GetPQShieldedRecord(key, value); }
+bool CCoinsViewBacked::BatchWritePQ(CCoinsMap& coins, const uint256& block, const uint256& anchor,
+                                   CAnchorsSaplingMap& anchors, CNullifiersMap& nullifiers,
+                                   pqshielded::RecordChanges& records)
+{
+    return base->BatchWritePQ(coins, block, anchor, anchors, nullifiers, records);
+}
+bool CCoinsViewCache::GetPQShieldedRecord(const pqshielded::Bytes& key, pqshielded::Bytes& value) const
+{
+    if (!pqshielded::ValidRecord(key, nullopt)) throw std::logic_error("invalid shielded record key");
+    value.clear();
+    const auto it = cachePQShielded.find(key);
+    if (it == cachePQShielded.end()) return base->GetPQShieldedRecord(key, value);
+    if (!it->second) return false;
+    value = *it->second;
+    return true;
+}
+void CCoinsViewCache::SetPQShieldedRecord(const pqshielded::Bytes& key, const Optional<pqshielded::Bytes>& value)
+{
+    if (!pqshielded::ValidRecord(key, value)) throw std::logic_error("invalid shielded record");
+    cachePQShielded[key] = value;
+}
+bool CCoinsViewCache::BatchWritePQ(CCoinsMap& coins, const uint256& block, const uint256& anchor,
+                                  CAnchorsSaplingMap& anchors, CNullifiersMap& nullifiers,
+                                  pqshielded::RecordChanges& records)
+{
+    for (const auto& entry : records) if (!pqshielded::ValidRecord(entry.first, entry.second)) return false;
+    if (!BatchWrite(coins, block, anchor, anchors, nullifiers)) return false;
+    for (const auto& entry : records) SetPQShieldedRecord(entry.first, entry.second);
+    records.clear();
+    return true;
+}
+#endif
+
 // Sapling
 bool CCoinsViewBacked::GetSaplingAnchorAt(const uint256 &rt, SaplingMerkleTree &tree) const { return base->GetSaplingAnchorAt(rt, tree); }
 bool CCoinsViewBacked::GetNullifier(const uint256 &nullifier) const { return base->GetNullifier(nullifier); }
@@ -57,10 +102,21 @@ SaltedIdHasher::SaltedIdHasher() : k0(GetRand(std::numeric_limits<uint64_t>::max
 CCoinsViewCache::CCoinsViewCache(CCoinsView *baseIn) : CCoinsViewBacked(baseIn), cachedCoinsUsage(0) {}
 
 size_t CCoinsViewCache::DynamicMemoryUsage() const {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    size_t shielded_usage = memusage::DynamicUsage(cachePQShielded);
+    for (const auto& record : cachePQShielded) {
+        shielded_usage += memusage::DynamicUsage(record.first);
+        if (record.second) shielded_usage += memusage::DynamicUsage(*record.second);
+    }
+#endif
     return memusage::DynamicUsage(cacheCoins) +
            memusage::DynamicUsage(cacheSaplingAnchors) +
            memusage::DynamicUsage(cacheSaplingNullifiers) +
-           cachedCoinsUsage;
+           cachedCoinsUsage
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+           + shielded_usage
+#endif
+           ;
 }
 
 CCoinsMap::iterator CCoinsViewCache::FetchCoin(const COutPoint& outpoint) const
@@ -94,7 +150,6 @@ bool CCoinsViewCache::GetCoin(const COutPoint& outpoint, Coin& coin) const
 void CCoinsViewCache::AddCoin(const COutPoint& outpoint, Coin&& coin, bool possible_overwrite) {
     assert(!coin.IsSpent());
     if (coin.out.scriptPubKey.IsUnspendable()) return;
-    if (coin.out.IsZerocoinMint()) return;
     CCoinsMap::iterator it;
     bool inserted;
     std::tie(it, inserted) = cacheCoins.emplace(std::piecewise_construct, std::forward_as_tuple(outpoint), std::tuple<>());
@@ -308,11 +363,18 @@ bool CCoinsViewCache::BatchWrite(CCoinsMap& mapCoins,
 
 bool CCoinsViewCache::Flush()
 {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    bool fOk = base->BatchWritePQ(cacheCoins, hashBlock, hashSaplingAnchor,
+                                 cacheSaplingAnchors, cacheSaplingNullifiers, cachePQShielded);
+    if (!fOk) return false;
+    cachePQShielded.clear();
+#else
     bool fOk = base->BatchWrite(cacheCoins,
             hashBlock,
             hashSaplingAnchor,
             cacheSaplingAnchors,
             cacheSaplingNullifiers);
+#endif
     cacheCoins.clear();
     cacheSaplingAnchors.clear();
     cacheSaplingNullifiers.clear();
@@ -341,11 +403,7 @@ CAmount CCoinsViewCache::GetValueIn(const CTransaction& tx) const
 
     CAmount nResult = 0;
     for (const CTxIn& in : tx.vin) {
-        if (in.IsZerocoinSpend() || in.IsZerocoinPublicSpend()) {
-            nResult += in.nSequence * COIN;
-        } else {
-            nResult += AccessCoin(in.prevout).out.nValue;
-        }
+        nResult += AccessCoin(in.prevout).out.nValue;
     }
 
     // Sapling
@@ -356,7 +414,7 @@ CAmount CCoinsViewCache::GetValueIn(const CTransaction& tx) const
 
 bool CCoinsViewCache::HaveInputs(const CTransaction& tx) const
 {
-    if (!tx.IsCoinBase() && !tx.HasZerocoinSpendInputs()) {
+    if (!tx.IsCoinBase()) {
         for (unsigned int i = 0; i < tx.vin.size(); i++) {
             if (!HaveCoin(tx.vin[i].prevout)) {
                 return false;
@@ -388,20 +446,6 @@ CAmount CCoinsViewCache::GetTotalAmount() const
     }
 
     return nTotal;
-}
-
-bool CCoinsViewCache::PruneInvalidEntries()
-{
-    // Prune zerocoin Mints and fraudulent/frozen outputs
-    bool loaded = invalid_out::LoadOutpoints();
-    assert(loaded);
-    for (const COutPoint& out: invalid_out::setInvalidOutPoints) {
-        if (HaveCoin(out)) {
-            LogPrintf("Pruning invalid output %s\n", out.ToString());
-            SpendCoin(out);
-        }
-    }
-    return Flush();
 }
 
 static const size_t MAX_OUTPUTS_PER_BLOCK = MAX_BLOCK_SIZE_CURRENT /  ::GetSerializeSize(CTxOut(), PROTOCOL_VERSION); // TODO: merge with similar definition in undo.h.

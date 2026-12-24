@@ -310,8 +310,8 @@ CBlockPolicyEstimator::CBlockPolicyEstimator(const CFeeRate& _minRelayFee)
 
 void CBlockPolicyEstimator::processTransaction(const CTxMemPoolEntry& entry, bool validFeeEstimate)
 {
-    if(entry.HasZerocoins() || entry.IsShielded()) {
-        // Zerocoin spends/mints had fixed feerate. Skip them for the estimates.
+    if(entry.IsShielded()) {
+        // Shielded txes had fixed feerate. Skip them for the estimates.
         return;
     }
 
@@ -348,8 +348,8 @@ void CBlockPolicyEstimator::processTransaction(const CTxMemPoolEntry& entry, boo
 
 bool CBlockPolicyEstimator::processBlockTx(unsigned int nBlockHeight, const CTxMemPoolEntry* entry)
 {
-    if(entry->HasZerocoins() || entry->IsShielded()) {
-        // Zerocoin spends/mints had fixed feerate. Skip them for the estimates.
+    if(entry->IsShielded()) {
+        // Shielded txes had fixed feerate. Skip them for the estimates.
         return false;
     }
 
@@ -466,7 +466,7 @@ void CBlockPolicyEstimator::Read(CAutoFile& filein, int nFileVersion)
     filein >> nFileBestSeenHeight;
     feeStats.Read(filein);
     nBestSeenHeight = nFileBestSeenHeight;
-    if (nFileVersion < 4029900) {
+    if (nFileVersion < FEE_ESTIMATES_VERSION) {
         TxConfirmStats priStats;
         priStats.Read(filein);
     }

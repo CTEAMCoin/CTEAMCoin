@@ -19,7 +19,7 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this software; if not, write to the Free Software
 # Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
-"""HTTP proxy for opening RPC connection to pivxd.
+"""HTTP proxy for opening RPC connection to cteamd.
 
 AuthServiceProxy has the following improvements over python-jsonrpc's
 ServiceProxy class:
@@ -112,9 +112,10 @@ class AuthServiceProxy():
                 return self._get_response()
             else:
                 raise
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # Python 3.5+ raises BrokenPipeError instead of BadStatusLine when the connection was reset
             # ConnectionResetError happens on FreeBSD with Python 3.4
+            # Windows can report an expired persistent connection as WSAECONNABORTED.
             self.__conn.close()
             self.__conn.request(method, path, postdata, headers)
             return self._get_response()

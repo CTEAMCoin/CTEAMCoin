@@ -126,6 +126,7 @@ const CLogCategoryDesc LogCategories[] = {
         {BCLog::NET_MN,         "net_mn"},
         {BCLog::DKG,            "dkg"},
         {BCLog::CHAINLOCKS,     "chainlocks"},
+        {BCLog::PQ,             "pq"},
         {BCLog::ALL,            "1"},
         {BCLog::ALL,            "all"},
 };
@@ -263,7 +264,7 @@ void BCLog::Logger::ShrinkDebugFile()
         fclose(file);
 }
 
-/// CTEAM
+/// OrganicLife
 
 CBatchedLogger::CBatchedLogger(BCLog::Logger* _logger, BCLog::LogFlags _category, const std::string& _header) :
     logger(_logger),

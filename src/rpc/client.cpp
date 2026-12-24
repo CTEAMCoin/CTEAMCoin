@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -28,6 +28,7 @@ public:
  * @note Parameter indexes start from 0.
  */
 static const CRPCConvertParam vRPCConvertParams[] = {
+    { "preparepqstake", 0, "outpoints" },
     { "addmultisigaddress", 0, "nrequired" },
     { "addmultisigaddress", 1, "keys" },
     { "addpeeraddress", 1, "port" },
@@ -40,6 +41,9 @@ static const CRPCConvertParam vRPCConvertParams[] = {
     { "creategovvotelock", 1, "amount" },
     { "creategovvotelock", 2, "unlock_height" },
     { "creategovvotelock", 3, "return_lock_ref" },
+    { "createpqproposal", 2, "payments" },
+    { "createpqproposal", 3, "start" },
+    { "createpqproposal", 5, "amount" },
     { "createrawmnfinalbudget", 1, "blockstart" },
     { "createrawmnfinalbudget", 2, "proposals" },
     { "castgovvote", 2, "lock_refs" },
@@ -65,6 +69,12 @@ static const CRPCConvertParam vRPCConvertParams[] = {
     { "getblockindexstats", 1, "range" },
     { "getblocktemplate", 0, "template_request" },
     { "getfeeinfo", 0, "blocks" },
+    { "walletshieldedexperiment", 1, "options" },
+    { "sendpqmany", 0, "amounts" },
+    { "sendpqmany", 2, "selected_inputs" },
+    { "sendpqtoaddress", 1, "amount" },
+    { "sendpqtoaddress", 3, "selected_inputs" },
+    { "sendpqmasternode", 1, "options" },
     { "getshieldbalance", 1, "minconf" },
     { "getshieldbalance", 2, "include_watchonly" },
     { "getminedcommitment", 0, "llmq_type" },
@@ -121,8 +131,7 @@ static const CRPCConvertParam vRPCConvertParams[] = {
     { "listunspent", 4, "query_options" },
     { "listunspent", 5, "include_unsafe" },
     { "lockunspent", 0, "unlock" },
-    { "lockunspent", 1, "transparent" },
-    { "lockunspent", 2, "transactions" },
+    { "lockunspent", 1, "transactions" },
     { "logging", 0, "include" },
     { "logging", 1, "exclude" },
     { "mnbudgetvote", 4, "legacy" },
@@ -148,6 +157,7 @@ static const CRPCConvertParam vRPCConvertParams[] = {
     { "rawshieldsendmany", 1, "amounts" },
     { "rawshieldsendmany", 2, "minconf" },
     { "rawshieldsendmany", 3, "fee" },
+    { "setuppqhd", 2, "gap" },
     { "rescanblockchain", 0, "start_height"},
     { "rescanblockchain", 1, "stop_height"},
     { "sendmany", 1, "amounts" },

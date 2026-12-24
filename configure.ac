@@ -1,13 +1,13 @@
 dnl require autoconf 2.60 (AS_ECHO/AS_ECHO_N)
 AC_PREREQ([2.60])
-define(_CLIENT_VERSION_MAJOR, 2)
+define(_CLIENT_VERSION_MAJOR, 3)
 define(_CLIENT_VERSION_MINOR, 0)
-define(_CLIENT_VERSION_REVISION, 2)
+define(_CLIENT_VERSION_REVISION, 0)
 define(_CLIENT_VERSION_BUILD, 0)
 define(_CLIENT_VERSION_RC, 0)
 define(_CLIENT_VERSION_IS_RELEASE, true)
 define(_COPYRIGHT_YEAR, 2026)
-AC_INIT([CTEAM],m4_join([.], _CLIENT_VERSION_MAJOR, _CLIENT_VERSION_MINOR, _CLIENT_VERSION_REVISION, m4_if(_CLIENT_VERSION_BUILD, [0], [], _CLIENT_VERSION_BUILD))m4_if(_CLIENT_VERSION_RC, [0], [], [rc]_CLIENT_VERSION_RC),[https://github.com/CTEAMCoin/CTEAMCoin/issues],[cteam],[https://github.com/CTEAMCoin/CTEAMCoin])
+AC_INIT([CTEAM],m4_join([.], _CLIENT_VERSION_MAJOR, _CLIENT_VERSION_MINOR, _CLIENT_VERSION_REVISION, m4_if(_CLIENT_VERSION_BUILD, [0], [], _CLIENT_VERSION_BUILD))m4_if(_CLIENT_VERSION_RC, [0], [], [rc]_CLIENT_VERSION_RC),[https://github.com/CTEAMCoin/CTEAMCoin/issues],[cteampq],[https://github.com/CTEAMCoin/CTEAMCoin])
 AC_CONFIG_SRCDIR([src/validation.cpp])
 AC_CONFIG_HEADERS([src/config/pivx-config.h])
 AC_CONFIG_AUX_DIR([build-aux])
@@ -75,6 +75,7 @@ AC_PROG_OBJCXX
 
 dnl Libtool init checks.
 LT_INIT([pic-only])
+AM_PROG_AS
 
 dnl Check/return PATH for base programs.
 AC_PATH_TOOL([AR], [ar])
@@ -107,6 +108,12 @@ AC_ARG_ENABLE([online-rust],
   [enable_online_rust=$enableval],
   [enable_online_rust=yes])
 AM_CONDITIONAL([ENABLE_ONLINE_RUST], [test "$enable_online_rust" != no])
+
+AC_ARG_ENABLE([pq-shielded-experiment],
+  [AS_HELP_STRING([--enable-pq-shielded-experiment], [PQ shielded consensus support (required)])],
+  [AS_IF([test "x$enableval" != xyes], [AC_MSG_ERROR([PQ shielded consensus support is required])])])
+AM_CONDITIONAL([ENABLE_PQ_SHIELDED_EXPERIMENT], [true])
+AC_DEFINE([ENABLE_PQ_SHIELDED_EXPERIMENT], [1], [Enable PQ shielded consensus support])
 
 AC_ARG_WITH([params-dir],
   [AS_HELP_STRING([--with-params-dir=PARAMS_DIR],
@@ -240,6 +247,61 @@ AC_ARG_ENABLE([asm],
   [Enable assembly routines (default is yes)])],
   [use_asm=$enableval],
   [use_asm=yes])
+
+AC_ARG_ENABLE([mldsa-simd],
+  [AS_HELP_STRING([--enable-mldsa-simd], [Target ML-DSA arithmetic to AArch64 NEON or x86-64 AVX2/BMI2/POPCNT (default no)])],
+  [use_mldsa_simd=$enableval], [use_mldsa_simd=no])
+AS_IF([test "x$use_mldsa_simd" = xyes && test "x$use_asm" != xyes],
+  [AC_MSG_ERROR([--enable-mldsa-simd requires assembly support])])
+MLDSA_SIMD_CPPFLAGS=""
+MLDSA_SIMD_FLAGS=""
+if test "x$use_mldsa_simd" = xyes; then
+  case "$host_cpu" in
+    aarch64*|arm64*)
+      MLDSA_SIMD_CPPFLAGS="-DOLC_MLDSA_SIMD"
+      AC_MSG_CHECKING([whether the compiler targets little-endian AArch64 with NEON])
+      AC_LANG_PUSH([C++])
+      mldsa_save_CPPFLAGS="$CPPFLAGS"
+      CPPFLAGS="$CPPFLAGS $MLDSA_SIMD_CPPFLAGS"
+      AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+        #if !defined(__AARCH64EL__) || !defined(__ARM_NEON)
+        #error "ML-DSA SIMD requires little-endian AArch64 NEON"
+        #endif
+      ]], [[]])], [AC_MSG_RESULT([yes])],
+        [CPPFLAGS="$mldsa_save_CPPFLAGS";
+         AC_MSG_ERROR([--enable-mldsa-simd requires little-endian AArch64 NEON target macros])])
+      CPPFLAGS="$mldsa_save_CPPFLAGS"
+      AC_LANG_POP([C++])
+      ;;
+    x86_64*|amd64*)
+      MLDSA_SIMD_CPPFLAGS="-DOLC_MLDSA_SIMD"
+      MLDSA_SIMD_FLAGS="-mavx2 -mbmi2 -mpopcnt"
+      AC_MSG_CHECKING([whether the compiler supports x86-64 AVX2, BMI2 and POPCNT target macros])
+      AC_LANG_PUSH([C++])
+      mldsa_save_CPPFLAGS="$CPPFLAGS"
+      mldsa_save_CXXFLAGS="$CXXFLAGS"
+      CPPFLAGS="$CPPFLAGS $MLDSA_SIMD_CPPFLAGS"
+      CXXFLAGS="$CXXFLAGS $MLDSA_SIMD_FLAGS"
+      AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+        #if !defined(__x86_64__) || !defined(__AVX2__) || !defined(__BMI2__) || !defined(__POPCNT__)
+        #error "ML-DSA SIMD requires x86-64 AVX2, BMI2 and POPCNT"
+        #endif
+      ]], [[]])], [AC_MSG_RESULT([yes])],
+        [CPPFLAGS="$mldsa_save_CPPFLAGS";
+         CXXFLAGS="$mldsa_save_CXXFLAGS";
+         AC_MSG_ERROR([--enable-mldsa-simd requires compiler support for -mavx2 -mbmi2 -mpopcnt])])
+      CPPFLAGS="$mldsa_save_CPPFLAGS"
+      CXXFLAGS="$mldsa_save_CXXFLAGS"
+      AC_LANG_POP([C++])
+      ;;
+    *)
+      AC_MSG_ERROR([--enable-mldsa-simd supports only AArch64 and x86-64 targets])
+      ;;
+  esac
+fi
+AC_SUBST([MLDSA_SIMD_CPPFLAGS])
+AC_SUBST([MLDSA_SIMD_FLAGS])
+AM_CONDITIONAL([ENABLE_MLDSA_SIMD], [test "x$use_mldsa_simd" = xyes])
 
 if test "x$use_asm" = xyes; then
   AC_DEFINE([USE_ASM], [1], [Define this symbol to build in assembly routines])
@@ -579,7 +641,6 @@ case $host in
          dnl the user (--without-wallet or --without-gui for example).
 
          qt5_prefix=`$BREW --prefix qt5 2>/dev/null`
-         gmp_prefix=`$BREW --prefix gmp 2>/dev/null`
          if $BREW list --versions berkeley-db@4 >/dev/null && test "x$BDB_CFLAGS" = "x" && test "x$BDB_LIBS" = "x"; then
            bdb_prefix=$($BREW --prefix berkeley-db@4 2>/dev/null)
            dnl This must precede the call to BITCOIN_FIND_BDB48 below.
@@ -589,10 +650,6 @@ case $host in
          if test x$qt5_prefix != x; then
            PKG_CONFIG_PATH="$qt5_prefix/lib/pkgconfig:$PKG_CONFIG_PATH"
            export PKG_CONFIG_PATH
-         fi
-         if test x$gmp_prefix != x; then
-           CPPFLAGS="$CPPFLAGS -I$gmp_prefix/include"
-           LIBS="$LIBS -L$gmp_prefix/lib"
          fi
        fi
      else
@@ -1212,14 +1269,6 @@ if test x$use_pkgconfig = xyes; then
           PKG_CHECK_MODULES([EVENT_PTHREADS], [libevent_pthreads], [], [AC_MSG_ERROR([libevent_pthreads not found.])])
         fi
         PKG_CHECK_MODULES([SODIUM], [libsodium], [], [AC_MSG_ERROR([libsodium not found.])])
-        dnl Ubuntu Bionic's libgmp-dev package doesn't include pkgconfig files,
-        dnl so we need to do some gymnastics here.
-        dnl TODO: Remove this drill down once Ubuntu Bionic is no longer supported.
-        PKG_CHECK_MODULES([GMP], [gmp], [], [
-          AC_CHECK_HEADER([gmp.h], [
-            AC_CHECK_LIB([gmp], [__gmpz_init], [LIBS="$LIBS -lgmp"], [AC_MSG_ERROR([libgmp missing])])
-          ], [AC_MSG_ERROR([libgmp headers missing])])
-        ])
       fi
 
       if test "x$use_zmq" = "xyes"; then
@@ -1243,8 +1292,6 @@ else
     fi
     AC_CHECK_HEADER([sodium/core.h], [], [AC_MSG_ERROR([libsodium headers missing])])
     AC_CHECK_LIB([sodium], [main], [SODIUM_LIBS=-lsodium], [AC_MSG_ERROR([libsodium missing])])
-    AC_CHECK_HEADER([gmp.h], [], [AC_MSG_ERROR([libgmp headers missing])])
-    AC_CHECK_LIB([gmp], [__gmpz_init], [LIBS="$LIBS -lgmp"], [AC_MSG_ERROR([libgmp missing])])
   fi
 
   if test "x$use_zmq" = "xyes"; then
@@ -1349,7 +1396,8 @@ AC_SUBST(UNIVALUE_LIBS)
 RUST_LIBS=""
 case $host in
   *mingw*)
-    RUST_LIBS="$RUST_LIBS -luserenv"
+    dnl Rust std uses NT file APIs and Triton calls GetProcessMemoryInfo.
+    RUST_LIBS="$RUST_LIBS -luserenv -lpsapi -lntdll"
     ;;
   *)
     RUST_LIBS="$RUST_LIBS -ldl"
@@ -1365,7 +1413,7 @@ dnl Additional Zcash flags
 AX_CHECK_COMPILE_FLAG([-fno-strict-aliasing], [CXXFLAGS="$CXXFLAGS -fno-strict-aliasing"])
 AX_CHECK_COMPILE_FLAG([-Wno-builtin-declaration-mismatch], [CXXFLAGS="$CXXFLAGS -Wno-builtin-declaration-mismatch"], [], [$CXXFLAG_WERROR])
 
-LIBZCASH_LIBS="$BOOST_SYSTEM_LIB $SODIUM_LIBS $RUST_LIBS $GMP_LIBS"
+LIBZCASH_LIBS="$BOOST_SYSTEM_LIB $SODIUM_LIBS $RUST_LIBS"
 
 AC_MSG_CHECKING([whether to build cteamd])
 AM_CONDITIONAL([BUILD_BITCOIND], [test x$build_bitcoind = xyes])
@@ -1377,6 +1425,9 @@ AC_MSG_RESULT([$build_bitcoin_utils])
 
 AC_MSG_CHECKING([whether to build libraries])
 AM_CONDITIONAL([BUILD_BITCOIN_LIBS], [test x$build_bitcoin_libs = xyes])
+if test x$build_bitcoin_libs = xyes; then
+  AC_MSG_ERROR([Use --without-libs; the script-only consensus ABI cannot verify PQ proofs.])
+fi
 if test x$build_bitcoin_libs = xyes; then
   AC_DEFINE([HAVE_CONSENSUS_LIB], [1], [Define this symbol if the consensus lib has been built])
   AC_CONFIG_FILES([libbitcoinconsensus.pc:libbitcoinconsensus.pc.in])
@@ -1631,7 +1682,7 @@ AC_SUBST(HAVE_BUILTIN_PREFETCH)
 AC_SUBST(HAVE_MM_PREFETCH)
 AC_SUBST(HAVE_STRONG_GETAUXVAL)
 AC_SUBST(HAVE_WEAK_GETAUXVAL)
-AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile params/Makefile share/setup.nsi share/qt/Info.plist test/config.ini])
+AC_CONFIG_FILES([Makefile src/Makefile doc/man/Makefile share/setup.nsi share/qt/Info.plist test/config.ini])
 AC_CONFIG_FILES([contrib/devtools/split-debug.sh],[chmod +x contrib/devtools/split-debug.sh])
 AM_COND_IF([HAVE_DOXYGEN], [AC_CONFIG_FILES([doc/Doxyfile])])
 AC_CONFIG_LINKS([contrib/filter-lcov.py:contrib/filter-lcov.py])
@@ -1662,10 +1713,9 @@ unset PKG_CONFIG_PATH
 PKG_CONFIG_PATH="$PKGCONFIG_PATH_TEMP"
 export PKG_CONFIG_PATH
 
-PKGCONFIG_LIBDIR_TEMP="$PKG_CONFIG_LIBDIR"
-unset PKG_CONFIG_LIBDIR
-PKG_CONFIG_LIBDIR="$PKGCONFIG_LIBDIR_TEMP"
-export PKG_CONFIG_LIBDIR
+dnl Leave PKG_CONFIG_LIBDIR unset for native builds. Exporting an empty
+dnl value hides the default search paths from subprojects such as chiabls.
+dnl Cross-build config.site files already export their target directories.
 
 if test x$need_bundled_univalue = xyes; then
   AC_CONFIG_SUBDIRS([src/univalue])
@@ -1673,7 +1723,11 @@ fi
 
 AC_CONFIG_SUBDIRS([src/chiabls])
 
+dnl Apply bundled-library options after recording the root recheck arguments;
+dnl otherwise config.status --recheck silently disables the project's tests.
+AC_CONFIG_COMMANDS_POST([
 ac_configure_args="${ac_configure_args} --disable-shared --with-pic --with-bignum=no --enable-module-recovery --disable-jni --disable-openssl-tests --enable-benchmark=no --enable-tests=no --enable-exhaustive-tests=no"
+])
 AC_CONFIG_SUBDIRS([src/secp256k1])
 
 AC_OUTPUT
@@ -1720,6 +1774,7 @@ echo "  with upnp     = $use_upnp"
 echo "  with natpmp   = $use_natpmp"
 echo "  with params   = $params_path"
 echo "  use asm       = $use_asm"
+echo "  ML-DSA SIMD   = $use_mldsa_simd${MLDSA_SIMD_CPPFLAGS:+ ($MLDSA_SIMD_CPPFLAGS${MLDSA_SIMD_FLAGS:+ $MLDSA_SIMD_FLAGS})}"
 echo "  sanitizers    = $use_sanitizers"
 echo "  debug enabled = $enable_debug"
 echo "  gprof enabled = $enable_gprof"

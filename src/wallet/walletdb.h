@@ -10,6 +10,9 @@
 #include "amount.h"
 #include "wallet/db.h"
 #include "wallet/hdchain.h"
+#include "wallet/pqkey.h"
+#include "wallet/pqhd.h"
+#include "wallet/pqshieldedkey.h"
 #include "key.h"
 #include "keystore.h"
 #include "script/keyorigin.h"
@@ -53,7 +56,8 @@ enum DBErrors {
     DB_NONCRITICAL_ERROR,
     DB_TOO_NEW,
     DB_LOAD_FAIL,
-    DB_NEED_REWRITE
+    DB_NEED_REWRITE,
+    DB_LEGACY_KEYS
 };
 
 class CKeyMetadata
@@ -151,7 +155,24 @@ public:
 
     bool WriteKey(const CPubKey& vchPubKey, const CPrivKey& vchPrivKey, const CKeyMetadata& keyMeta);
     bool WriteCryptedKey(const CPubKey& vchPubKey, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata& keyMeta);
+#ifndef OLC_PQ_DAEMON
+    bool ReplaceEncryptedSecrets(const CryptedKeyMap& keys, const CryptedSaplingSpendingKeyMap& sapling);
+#endif
     bool WriteMasterKey(unsigned int nID, const CMasterKey& kMasterKey);
+    bool WritePQHD(const pqhd::State& state, bool overwrite);
+    bool WritePQKey(const pq::KeyID& id, const pqwallet::Record& record, bool overwrite = false);
+    bool WritePQChange(const pq::KeyID& id);
+    bool ErasePQKeyInTransaction(const pq::KeyID& id);
+    bool ErasePQNoteCache();
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    bool ReadPQNoteCache(const uint256& txid, pqshwallet::NoteCacheRow& row);
+    bool WritePQNoteCache(const uint256& txid, const pqshwallet::NoteCacheRow& row);
+    bool WritePQShieldedReceiver(const uint256& genesis, const uint256& id,
+                                 const pqshwallet::Record& record, bool overwrite = false);
+    bool ErasePQShieldedReceiver(const uint256& genesis, const uint256& id);
+#endif
+    bool WritePQOperatorRecovery(const uint256& genesis, const pq::KeyID& id,
+                                 const pqwallet::OperatorRecovery& recovery, bool overwrite = false);
 
     bool WriteCScript(const uint160& hash, const CScript& redeemScript);
 

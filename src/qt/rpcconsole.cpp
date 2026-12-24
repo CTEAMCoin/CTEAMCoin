@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -10,9 +10,10 @@
 
 #include "bantablemodel.h"
 #include "clientmodel.h"
-#include "pivxgui.h"
+#include "organiclifegui.h"
 #include "peertablemodel.h"
 #include "qt/rpcexecutor.h"
+#include "qtutils.h"
 #include "walletmodel.h"
 
 #include "chainparams.h"
@@ -27,6 +28,7 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QThread>
 #include <QTime>
 #include <QStringList>
@@ -51,18 +53,6 @@ static QKeyEvent* CloneKeyEvent(const QKeyEvent* keyevt)
 #endif
 }
 
-// From qtutils.cpp
-bool isLightTheme();
-
-// Repair parameters
-const QString SALVAGEWALLET("-salvagewallet");
-const QString RESCAN("-rescan");
-const QString ZAPTXES1("-zapwallettxes=1");
-const QString ZAPTXES2("-zapwallettxes=2");
-const QString UPGRADEWALLET("-upgradewallet");
-const QString REINDEX("-reindex");
-const QString RESYNC("-resync");
-
 const struct {
     const char* url;
     const char* source;
@@ -73,8 +63,12 @@ const struct {
     {"misc", ":/icons/tx_inout"},
     {nullptr, nullptr}};
 
-RPCConsole::RPCConsole(QWidget* parent) : QDialog(parent, Qt::WindowSystemMenuHint | Qt::WindowTitleHint | Qt::WindowCloseButtonHint),
+RPCConsole::RPCConsole(QWidget* parent, ViewMode mode) : QDialog(parent, Qt::WindowSystemMenuHint | Qt::WindowTitleHint | Qt::WindowCloseButtonHint),
                                           ui(new Ui::RPCConsole),
+                                          viewMode(mode),
+                                          geometryKey(mode == ViewMode::PeersAndConsole
+                                                          ? QStringLiteral("nFocusedNetworkDialogWindow")
+                                                          : QStringLiteral("nRPCConsoleWindow")),
                                           clientModel(nullptr),
                                           walletModel(nullptr),
                                           historyPtr(0),
@@ -83,7 +77,10 @@ RPCConsole::RPCConsole(QWidget* parent) : QDialog(parent, Qt::WindowSystemMenuHi
                                           banTableContextMenu(nullptr)
 {
     ui->setupUi(this);
-    GUIUtil::restoreWindowGeometry("nRPCConsoleWindow", this->size(), this);
+    if (viewMode == ViewMode::PeersAndConsole) {
+        configureFocusedNetworkMode();
+    }
+    GUIUtil::restoreWindowGeometry(geometryKey, this->size(), this);
 
 #ifndef Q_OS_MAC
     ui->openDebugLogfileButton->setIcon(QIcon(":/icons/export"));
@@ -129,11 +126,42 @@ RPCConsole::RPCConsole(QWidget* parent) : QDialog(parent, Qt::WindowSystemMenuHi
 
 RPCConsole::~RPCConsole()
 {
-    GUIUtil::saveWindowGeometry("nRPCConsoleWindow", this);
+    GUIUtil::saveWindowGeometry(geometryKey, this);
     Q_EMIT stopExecutor();
     RPCUnsetTimerInterface(rpcTimerInterface);
     delete rpcTimerInterface;
     delete ui;
+}
+
+void RPCConsole::configureFocusedNetworkMode()
+{
+    setObjectName(QStringLiteral("focusedNetworkDialog"));
+    setProperty("designRole", QStringLiteral("focused-network-dialog"));
+    setWindowTitle(tr("Network peers and console"));
+    setMinimumSize(760, 520);
+    resize(900, 600);
+
+    if (layout()) {
+        layout()->setContentsMargins(18, 18, 18, 18);
+        layout()->setSpacing(12);
+    }
+
+    {
+        const QSignalBlocker blocker(ui->tabWidget);
+        ui->tabWidget->clear();
+        ui->tabWidget->addTab(ui->tab_peers, tr("Peers"));
+        ui->tabWidget->addTab(ui->tab_console, tr("Console"));
+        ui->tabWidget->setCurrentWidget(ui->tab_peers);
+    }
+    ui->tabWidget->setProperty("designRole", QStringLiteral("network-tools-tabs"));
+    ui->peerWidget->setProperty("designRole", QStringLiteral("network-peers-table"));
+    ui->messagesWidget->setProperty("designRole", QStringLiteral("network-console-output"));
+    ui->lineEdit->setProperty("designRole", QStringLiteral("network-console-input"));
+    ui->clearButton->setProperty("designRole", QStringLiteral("network-console-clear"));
+    ui->clearButton->setIcon(QIcon());
+    ui->clearButton->setText(tr("Clear"));
+    ui->clearButton->setMinimumSize(72, 40);
+    ui->clearButton->setMaximumSize(QWIDGETSIZE_MAX, 40);
 }
 
 bool RPCConsole::eventFilter(QObject* obj, QEvent* event)
@@ -308,7 +336,7 @@ void RPCConsole::setWalletModel(WalletModel* model)
 {
     walletModel = model;
 #ifdef ENABLE_WALLET
-    if (auto* window = qobject_cast<PIVXGUI*>(parentWidget())) {
+    if (auto* window = qobject_cast<OrganicLifeGUI*>(parentWidget())) {
         if (WalletModel* primaryWalletModel = window->getWallet(window->primaryWalletName())) {
             walletModel = primaryWalletModel;
         } else if (WalletModel* implicitPrimaryWalletModel = window->getWallet(QString())) {
@@ -364,22 +392,7 @@ void RPCConsole::walletReindex()
 /** Restart wallet with "-resync" */
 void RPCConsole::walletResync()
 {
-    QString resyncWarning = tr("This will delete your local blockchain folders and the wallet will synchronize the complete Blockchain from scratch.<br /><br />");
-        resyncWarning +=   tr("This needs quite some time and downloads a lot of data.<br /><br />");
-        resyncWarning +=   tr("Your transactions and funds will be visible again after the download has completed.<br /><br />");
-        resyncWarning +=   tr("Do you want to continue?.<br />");
-    QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm resync Blockchain"),
-        resyncWarning,
-        QMessageBox::Yes | QMessageBox::Cancel,
-        QMessageBox::Cancel);
-
-    if (retval != QMessageBox::Yes) {
-        // Resync canceled
-        return;
-    }
-
-    // Restart and resync
-    buildParameterlist(RESYNC);
+    if (confirmBlockchainResync(this)) buildParameterlist(RESYNC);
 }
 
 /** Build command-line parameter list for restart */
@@ -650,31 +663,31 @@ void RPCConsole::updateTrafficStats(quint64 totalBytesIn, quint64 totalBytesOut)
 
 void RPCConsole::showInfo()
 {
-    ui->tabWidget->setCurrentIndex(0);
+    ui->tabWidget->setCurrentWidget(ui->tab_info);
     show();
 }
 
 void RPCConsole::showConsole()
 {
-    ui->tabWidget->setCurrentIndex(1);
+    ui->tabWidget->setCurrentWidget(ui->tab_console);
     show();
 }
 
 void RPCConsole::showNetwork()
 {
-    ui->tabWidget->setCurrentIndex(2);
+    ui->tabWidget->setCurrentWidget(ui->tab_nettraffic);
     show();
 }
 
 void RPCConsole::showPeers()
 {
-    ui->tabWidget->setCurrentIndex(3);
+    ui->tabWidget->setCurrentWidget(ui->tab_peers);
     show();
 }
 
 void RPCConsole::showRepair()
 {
-    ui->tabWidget->setCurrentIndex(4);
+    ui->tabWidget->setCurrentWidget(ui->tab_repair);
     show();
 }
 

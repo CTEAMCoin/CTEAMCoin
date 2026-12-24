@@ -34,7 +34,7 @@ struct CCheckpointData {
 
 /**
  * CChainParams defines various tweakable parameters of a given instance of the
- * CTEAM system. There are three: the main network on which people trade goods
+ * OrganicLife system. There are three: the main network on which people trade goods
  * and services, the public test network which gets reset from time to time and
  * a regression test mode which is intended for private networks only. It has
  * minimal difficulty to ensure that blocks can be found instantly.
@@ -80,6 +80,20 @@ public:
     int LLMQConnectionRetryTimeout() const { return nLLMQConnectionRetryTimeout; }
     /** If this chain is exclusively used for testing */
     bool IsTestChain() const { return IsTestnet() || IsRegTestNet(); }
+    int PQHardeningHeight() const {
+        return IsRegTestNet() ? 2 * consensus.nBudgetCycleBlocks : IsTestnet() ? 0 : 0;
+    }
+    bool PQHardeningActive(int height) const {
+        return SupportsPQ() && height >= PQHardeningHeight();
+    }
+    int64_t GovernanceMinQuorumCoins() const {
+        return IsRegTestNet() ? 10 : IsTestnet() ? 1000 : 1000000;
+    }
+#ifndef OLC_PQ_DAEMON
+    bool SupportsPQ() const { return strNetworkID == "main" || IsTestChain(); }
+#else
+    bool SupportsPQ() const { return true; }
+#endif
     /** Make miner wait to have peers to avoid wasting work */
     bool MiningRequiresPeers() const { return !IsRegTestNet(); }
     /** Headers first syncing is disabled */

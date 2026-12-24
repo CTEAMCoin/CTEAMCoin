@@ -13,7 +13,7 @@ can be found in the contrib/init folder.
 Service User
 ---------------------------------
 
-All three Linux startup configurations assume the existence of a "cteam" user
+All three Linux startup configurations assume the existence of a "organiclife" user
 and group.  They must be created before attempting to use these scripts.
 The macOS configuration assumes cteamd will be set up for the current user.
 
@@ -54,29 +54,29 @@ Paths
 All three configurations assume several paths that might need to be adjusted.
 
 Binary:              /usr/bin/cteamd
-Configuration file:  /etc/cteam/CTEAM.conf
+Configuration file:  /etc/organiclife/organiclifecoin.conf
 Data directory:      /var/lib/cteamd
 PID file:            `/var/run/cteamd/cteamd.pid` (OpenRC and Upstart) or `/run/cteamd/cteamd.pid` (systemd)
 Lock file:           `/var/lock/subsys/cteamd` (CentOS)
 
 The configuration file, PID directory (if applicable) and data directory
-should all be owned by the cteam user and group.  It is advised for security
+should all be owned by the organiclife user and group.  It is advised for security
 reasons to make the configuration file and data directory only readable by the
-cteam user and group.  Access to cteam-cli and other cteamd rpc clients
+organiclife user and group.  Access to cteam-cli and other cteamd rpc clients
 can then be controlled by group membership.
 
 NOTE: When using the systemd .service file, the creation of the aforementioned
 directories and the setting of their permissions is automatically handled by
-systemd. Directories are given a permission of 710, giving the cteam group
+systemd. Directories are given a permission of 710, giving the organiclife group
 access to files under it _if_ the files themselves give permission to the
-cteam group to do so (e.g. when `-sysperms` is specified). This does not allow
+organiclife group to do so (e.g. when `-sysperms` is specified). This does not allow
 for the listing of files under the directory.
 
 NOTE: It is not currently possible to override `datadir` in
-`/etc/cteam/CTEAM.conf` with the current systemd, OpenRC, and Upstart init
+`/etc/organiclife/organiclifecoin.conf` with the current systemd, OpenRC, and Upstart init
 files out-of-the-box. This is because the command line options specified in the
 init files take precedence over the configurations in
-`/etc/cteam/CTEAM.conf`. However, some init systems have their own
+`/etc/organiclife/organiclifecoin.conf`. However, some init systems have their own
 configuration mechanisms that would allow for overriding the command line
 options specified in the init files (e.g. setting `BITCOIND_DATADIR` for
 OpenRC).
@@ -84,9 +84,9 @@ OpenRC).
 ### macOS
 
 Binary:              `/usr/local/bin/cteamd`
-Configuration file:  `~/Library/Application Support/CTEAM/CTEAM.conf`
-Data directory:      `~/Library/Application Support/CTEAM`
-Lock file:           `~/Library/Application Support/CTEAM/.lock`
+Configuration file:  `~/Library/Application Support/OrganicLife/organiclifecoin.conf`
+Data directory:      `~/Library/Application Support/OrganicLife`
+Lock file:           `~/Library/Application Support/OrganicLife/.lock`
 
 Installing Service Configuration
 -----------------------------------
@@ -129,14 +129,14 @@ setting the PIVXD and FLAGS environment variables in the file
 
 ### macOS
 
-Copy org.cteam.cteamd.plist into ~/Library/LaunchAgents. Load the launch agent by
-running `launchctl load ~/Library/LaunchAgents/org.cteam.cteamd.plist`.
+Copy org.organiclife.cteamd.plist into ~/Library/LaunchAgents. Load the launch agent by
+running `launchctl load ~/Library/LaunchAgents/org.organiclife.cteamd.plist`.
 
 This Launch Agent will cause cteamd to start whenever the user logs in.
 
 NOTE: This approach is intended for those wanting to run cteamd as the current user.
-You will need to modify org.cteam.cteamd.plist if you intend to use it as a
-Launch Daemon with a dedicated cteam user.
+You will need to modify org.organiclife.cteamd.plist if you intend to use it as a
+Launch Daemon with a dedicated organiclife user.
 
 Auto-respawn
 -----------------------------------

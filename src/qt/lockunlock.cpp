@@ -1,28 +1,33 @@
 // Copyright (c) 2019-2020 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "lockunlock.h"
 #include "ui_lockunlock.h"
+#include <QGuiApplication>
+#include <QLabel>
+#include <QScreen>
+#include <algorithm>
 
 LockUnlock::LockUnlock(QWidget *parent) :
-    QWidget(parent),
+    QWidget(parent, Qt::Popup | Qt::FramelessWindowHint),
     ui(new Ui::LockUnlock)
 {
     ui->setupUi(this);
 
-    // Load css.
-    this->setStyleSheet(parent->styleSheet());
-
-    ui->container->setProperty("cssClass", "top-sub-menu");
-
-    ui->pushButtonUnlocked->setProperty("cssClass", "btn-check-lock-sub-menu-unlocked");
-    ui->pushButtonUnlocked->setStyleSheet("padding-left: 34px;");
-    ui->pushButtonLocked->setProperty("cssClass", "btn-check-lock-sub-menu-locked");
-    ui->pushButtonLocked->setStyleSheet("padding-left: 34px;");
-    ui->pushButtonStaking->setProperty("cssClass", "btn-check-lock-sub-menu-staking");
-    ui->pushButtonStaking->setStyleSheet("padding-left: 34px;");
+    setAttribute(Qt::WA_TranslucentBackground);
+    setFixedWidth(288);
+    ui->container->setProperty("cssClass", "wallet-lock-menu");
+    ui->verticalLayout->setContentsMargins(12, 12, 12, 12);
+    ui->verticalLayout->setSpacing(6);
+    ui->accessTitle->setProperty("cssClass", "wallet-lock-title");
+    ui->accessDescription->setProperty("cssClass", "wallet-lock-description");
+    for (auto* button : {ui->pushButtonUnlocked, ui->pushButtonLocked, ui->pushButtonStaking}) {
+        button->setProperty("cssClass", "wallet-lock-action");
+        button->setFixedHeight(44);
+        button->setCursor(Qt::PointingHandCursor);
+    }
 
     // Connect
     connect(ui->pushButtonUnlocked, &QPushButton::clicked, this, &LockUnlock::onUnlockClicked);
@@ -35,64 +40,69 @@ LockUnlock::~LockUnlock()
     delete ui;
 }
 
-void LockUnlock::updateStatus(WalletModel::EncryptionStatus status)
+QString LockUnlock::statusText(WalletModel::EncryptionStatus status)
 {
     switch (status) {
-        case WalletModel::EncryptionStatus::Unlocked:
-            ui->pushButtonUnlocked->setChecked(true);
-            ui->pushButtonLocked->setChecked(false);
-            ui->pushButtonStaking->setChecked(false);
-            break;
-        case WalletModel::EncryptionStatus::UnlockedForStaking:
-            ui->pushButtonUnlocked->setChecked(false);
-            ui->pushButtonLocked->setChecked(false);
-            ui->pushButtonStaking->setChecked(true);
-            break;
-        case WalletModel::EncryptionStatus::Locked:
-            ui->pushButtonUnlocked->setChecked(false);
-            ui->pushButtonLocked->setChecked(true);
-            ui->pushButtonStaking->setChecked(false);
-            break;
-        default:
-            break;
+    case WalletModel::Locked: return tr("Wallet locked");
+    case WalletModel::Unlocked: return tr("Wallet unlocked");
+    case WalletModel::UnlockedForStaking: return tr("Staking only");
+    case WalletModel::Unencrypted: return tr("Not encrypted");
     }
+    return {};
+}
+
+void LockUnlock::updateStatus(WalletModel::EncryptionStatus status)
+{
+    if (status == WalletModel::Unencrypted) {
+        close();
+        return;
+    }
+    ui->accessTitle->setText(statusText(status));
+    ui->pushButtonLocked->setVisible(status != WalletModel::Locked);
+    ui->pushButtonUnlocked->setVisible(status != WalletModel::Unlocked);
+    ui->pushButtonStaking->setVisible(status != WalletModel::UnlockedForStaking);
+    ui->pushButtonStaking->setText(status == WalletModel::Unlocked
+        ? tr("Restrict to staking only") : tr("Unlock for staking only"));
+    ui->pushButtonUnlocked->setText(status == WalletModel::UnlockedForStaking
+        ? tr("Unlock for spending") : tr("Unlock wallet"));
+    if (status == WalletModel::Locked)
+        ui->accessDescription->setText(tr("Unlock to send payments or stake."));
+    else if (status == WalletModel::UnlockedForStaking)
+        ui->accessDescription->setText(tr("Staking is allowed. Sending requires your passphrase."));
+    else
+        ui->accessDescription->setText(tr("Payments can be signed without entering your passphrase again."));
+    if (isVisible()) adjustSize();
 }
 
 void LockUnlock::onLockClicked()
 {
-    lock = 0;
     Q_EMIT lockClicked(StateClicked::LOCK);
 }
 
 void LockUnlock::onUnlockClicked()
 {
-    lock = 1;
     Q_EMIT lockClicked(StateClicked::UNLOCK);
 }
 
 void LockUnlock::onStakingClicked()
 {
-    lock = 2;
     Q_EMIT lockClicked(StateClicked::UNLOCK_FOR_STAKING);
 }
 
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-void LockUnlock::enterEvent(QEnterEvent*)
-#else
-void LockUnlock::enterEvent(QEvent*)
-#endif
+void LockUnlock::showBeside(QWidget* anchor)
 {
-    isOnHover = true;
-    Q_EMIT Mouse_Entered();
-}
-
-void LockUnlock::leaveEvent(QEvent*)
-{
-    isOnHover = false;
-    Q_EMIT Mouse_Leave();
-}
-
-bool LockUnlock::isHovered()
-{
-    return isOnHover;
+    if (!anchor) return;
+    setStyleSheet(parentWidget()->styleSheet());
+    adjustSize();
+    const QPoint bottomRight = anchor->mapToGlobal(QPoint(anchor->width(), anchor->height()));
+    QPoint position(bottomRight.x() + 8, bottomRight.y() - height());
+    if (auto* screen = QGuiApplication::screenAt(anchor->mapToGlobal(anchor->rect().center()))) {
+        const QRect area = screen->availableGeometry();
+        position.setX(std::clamp(position.x(), area.left(), std::max(area.left(), area.right() - width() + 1)));
+        position.setY(std::clamp(position.y(), area.top(), std::max(area.top(), area.bottom() - height() + 1)));
+    }
+    move(position);
+    show();
+    auto* first = ui->pushButtonLocked->isVisible() ? ui->pushButtonLocked : ui->pushButtonUnlocked;
+    first->setFocus(Qt::PopupFocusReason);
 }

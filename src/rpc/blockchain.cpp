@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -16,7 +16,6 @@
 #include "kernel.h"
 #include "key_io.h"
 #include "llmq/quorums_chainlocks.h"
-#include "masternodeman.h"
 #include "policy/feerate.h"
 #include "policy/policy.h"
 #include "rpc/server.h"
@@ -138,7 +137,7 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
         result.pushKV("previousblockhash", blockindex->pprev->GetBlockHash().GetHex());
     if (pnext)
         result.pushKV("nextblockhash", pnext->GetBlockHash().GetHex());
-    result.pushKV("chainlock", llmq::chainLocksHandler->HasChainLock(blockindex->nHeight, blockindex->GetBlockHash()));
+    result.pushKV("chainlock", false);
     return result;
 }
 
@@ -192,7 +191,7 @@ UniValue blockToJSON(const CBlock& block, const CBlockIndex* tip, const CBlockIn
         result.pushKV("stakeModifier", stakeModifier);
         result.pushKV("hashProofOfStake", hashProofOfStakeRet.GetHex());
     }
-    result.pushKV("chainlock", llmq::chainLocksHandler->HasChainLock(blockindex->nHeight, blockindex->GetBlockHash()));
+    result.pushKV("chainlock", false);
 
     return result;
 }
@@ -262,6 +261,7 @@ UniValue getbestchainlock(const JSONRPCRequest& request)
             "\nExamples:\n" +
             HelpExampleCli("getbestchainlock", "") + HelpExampleRpc("getbestchainlock", ""));
     UniValue result(UniValue::VOBJ);
+    if (!llmq::chainLocksHandler) throw JSONRPCError(RPC_MISC_ERROR, "Legacy chain locks are disabled");
     llmq::CChainLockSig clsig = llmq::chainLocksHandler->GetBestChainLock();
     if (clsig.IsNull()) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to find any chainlock");
@@ -981,9 +981,6 @@ static UniValue SoftForkMajorityDesc(int version, const CBlockIndex* pindex, con
     case 3:
         idx = Consensus::BASE_NETWORK;
         break;
-    case 4:
-        idx = Consensus::UPGRADE_ZC;
-        break;
     case 5:
         idx = Consensus::UPGRADE_BIP65;
         break;
@@ -1285,6 +1282,8 @@ UniValue invalidateblock(const JSONRPCRequest& request)
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
 
         CBlockIndex* pblockindex = mapBlockIndex[hash];
+#ifndef OLC_PQ_DAEMON
+#ifdef ENABLE_WALLET
         // For each wallet in your wallet list
         std::string errString = "";
         for (auto* pwallet : vpwallets) {
@@ -1295,6 +1294,8 @@ UniValue invalidateblock(const JSONRPCRequest& request)
                 }
             }
         }
+#endif
+#endif
         InvalidateBlock(state, Params(), pblockindex);
     }
 
@@ -1302,7 +1303,6 @@ UniValue invalidateblock(const JSONRPCRequest& request)
         ActivateBestChain(state);
         int nHeight = WITH_LOCK(cs_main, return chainActive.Height(); );
         g_budgetman.SetBestHeight(nHeight);
-        mnodeman.SetBestHeight(nHeight);
     }
 
     if (!state.IsValid()) {
@@ -1342,7 +1342,6 @@ UniValue reconsiderblock(const JSONRPCRequest& request)
         ActivateBestChain(state);
         int nHeight = WITH_LOCK(cs_main, return chainActive.Height(); );
         g_budgetman.SetBestHeight(nHeight);
-        mnodeman.SetBestHeight(nHeight);
     }
 
     if (!state.IsValid()) {
@@ -1443,10 +1442,6 @@ UniValue getblockindexstats(const JSONRPCRequest& request) {
         // loop through each tx in block and save size and fee (except for coinbase/coinstake)
         for (int idx = firstTxIndex; idx < ntx; idx++) {
             const CTransaction& tx = *(block.vtx[idx]);
-
-            // zerocoin txes have fixed fee, don't count them here.
-            if (tx.ContainsZerocoins())
-                continue;
 
             // Transaction size
             nBytes += GetSerializeSize(tx, CLIENT_VERSION);
@@ -1742,10 +1737,8 @@ static const CRPCCommand commands[] =
 { //  category              name                      actor (function)         okSafe argNames
   //  --------------------- ------------------------  -----------------------  ------ --------
     { "blockchain",         "getbestblockhash",       &getbestblockhash,       true,  {} },
-    { "blockchain",         "getbestsaplinganchor",   &getbestsaplinganchor,   true,  {} },
     { "blockchain",         "getblock",               &getblock,               true,  {"blockhash","verbose|verbosity"} },
     { "blockchain",         "getblockchaininfo",      &getblockchaininfo,      true,  {} },
-    { "blockchain",         "getbestchainlock",       &getbestchainlock,       true,  {} },
     { "blockchain",         "getblockcount",          &getblockcount,          true,  {} },
     { "blockchain",         "getblockhash",           &getblockhash,           true,  {"height"} },
     { "blockchain",         "getblockheader",         &getblockheader,         false, {"blockhash","verbose"} },
@@ -1758,7 +1751,6 @@ static const CRPCCommand commands[] =
     { "blockchain",         "getsupplyinfo",          &getsupplyinfo,          true,  {"force_update"} },
     { "blockchain",         "gettxout",               &gettxout,               true,  {"txid","n","include_mempool"} },
     { "blockchain",         "gettxoutsetinfo",        &gettxoutsetinfo,        true,  {} },
-    { "blockchain",         "scantxoutset",           &scantxoutset,           true,  {"action", "scanobjects"} },
     { "blockchain",         "verifychain",            &verifychain,            true,  {"nblocks"} },
 
     /* Not shown in help */
@@ -1773,6 +1765,9 @@ static const CRPCCommand commands[] =
 
 void RegisterBlockchainRPCCommands(CRPCTable &tableRPC)
 {
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
-        tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
+    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++) {
+        const std::string name = commands[vcidx].name;
+        if (name != "getbestsaplinganchor" && name != "getbestchainlock" && name != "scantxoutset")
+            tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
+    }
 }

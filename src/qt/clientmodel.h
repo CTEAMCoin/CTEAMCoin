@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -40,6 +40,8 @@ enum BlockSource {
     BLOCK_SOURCE_NETWORK
 };
 
+enum class ChainSyncState { Syncing, Stale, Synced };
+
 enum NumConnections {
     CONNECTIONS_NONE = 0,
     CONNECTIONS_IN = (1U << 0),
@@ -47,7 +49,7 @@ enum NumConnections {
     CONNECTIONS_ALL = (CONNECTIONS_IN | CONNECTIONS_OUT),
 };
 
-/** Model for CTEAM network client. */
+/** Model for OrganicLife network client. */
 class ClientModel : public QObject
 {
     Q_OBJECT
@@ -80,6 +82,7 @@ public:
 
     //! Return true if core is doing initial block download
     bool inInitialBlockDownload() const;
+    ChainSyncState chainSyncState() const;
     //! Return true if core is importing blocks
     enum BlockSource getBlockSource() const;
     //! Return true if network activity in core is enabled
@@ -136,7 +139,8 @@ private:
     QString cachedMasternodeCountString;
     bool cachedReindexing;
     bool cachedImporting;
-    std::atomic<bool> cachedInitialSync{false};
+    std::atomic<bool> cachedInitialSync{true};
+    ChainSyncState lastSyncState{ChainSyncState::Syncing};
     std::atomic<int> m_last_notified_blocks{-1};
     std::atomic<bool> m_last_notified_initial_sync{false};
 

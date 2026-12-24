@@ -1,6 +1,6 @@
 // Copyright (c) 2018-2021 The Dash Core developers
 // Copyright (c) 2021-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -15,10 +15,10 @@
 #include "core_io.h"
 #include "key_io.h"
 #include "guiinterface.h"
-#include "masternodeman.h" // for mnodeman (!TODO: remove)
 #include "script/standard.h"
 #include "spork.h"
 #include "sync.h"
+#include "validationinterface.h"
 
 #include <univalue.h>
 
@@ -615,14 +615,6 @@ bool CDeterministicMNManager::BuildNewListFromBlock(const CBlock& block, const C
             dmn->collateralOutpoint = pl.collateralOutpoint.hash.IsNull() ? COutPoint(tx.GetHash(), pl.collateralOutpoint.n)
                                                                           : pl.collateralOutpoint;
 
-            // if the collateral outpoint appears in the legacy masternode list, remove the old node
-            // !TODO: remove this when the transition to DMN is complete
-            CMasternode* old_mn = mnodeman.Find(dmn->collateralOutpoint);
-            if (old_mn) {
-                old_mn->SetSpent();
-                mnodeman.CheckAndRemove();
-            }
-
             auto replacedDmn = newList.GetMNByCollateral(dmn->collateralOutpoint);
             if (replacedDmn != nullptr) {
                 // This might only happen with a ProRegTx that refers an external collateral
@@ -878,7 +870,12 @@ CDeterministicMNList CDeterministicMNManager::GetListForBlock(const CBlockIndex*
         if (!evoDb.Read(std::make_pair(DB_LIST_DIFF, pindex->GetBlockHash()), diff)) {
             // no snapshot and no diff on disk means that it's initial snapshot (empty list)
             // If we get here, then this must be the block before the enforcement of DIP3.
-            if (!IsActivationHeight(pindex->nHeight + 1, Params().GetConsensus(), Consensus::UPGRADE_V6_0)) {
+            // Special case: if V6_0 (DIP3) is active from genesis (activation height 0),
+            // there is no block before the enforcement, so the genesis block itself is
+            // the anchor for the initial (empty) list.
+            bool fIsActivationAnchor = IsActivationHeight(pindex->nHeight + 1, Params().GetConsensus(), Consensus::UPGRADE_V6_0);
+            bool fIsGenesisAnchor = pindex->pprev == nullptr && IsActivationHeight(pindex->nHeight, Params().GetConsensus(), Consensus::UPGRADE_V6_0);
+            if (!fIsActivationAnchor && !fIsGenesisAnchor) {
                 std::string err = strprintf("No masternode list data found for block %s at height %d. "
                                             "Possible corrupt database.", pindex->GetBlockHash().ToString(), pindex->nHeight);
                 throw std::runtime_error(err);
@@ -927,9 +924,7 @@ CDeterministicMNList CDeterministicMNManager::GetListAtChainTip()
 
 bool CDeterministicMNManager::IsDIP3Enforced(int nHeight) const
 {
-    (void)nHeight;
-    // CTEAM never activates deterministic masternodes.
-    return false;
+    return Params().GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V6_0);
 }
 
 bool CDeterministicMNManager::IsDIP3Enforced() const
@@ -940,10 +935,7 @@ bool CDeterministicMNManager::IsDIP3Enforced() const
 
 bool CDeterministicMNManager::LegacyMNObsolete(int nHeight) const
 {
-    // CTEAM policy: keep legacy masternodes enabled permanently.
-    // SPORK_21 must never force deterministic-only mode on this network.
-    (void)nHeight;
-    return false;
+    return IsDIP3Enforced(nHeight);
 }
 
 bool CDeterministicMNManager::LegacyMNObsolete() const

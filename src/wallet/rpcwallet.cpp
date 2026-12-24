@@ -6,6 +6,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "wallet/rpcwallet.h"
+#include "miner.h"
+#include "masternode-payments.h"
 
 #include "addressbook.h"
 #include "amount.h"
@@ -13,12 +15,18 @@
 #include "coincontrol.h"
 #include "core_io.h"
 #include "destination_io.h"
+#include "evo/pqmasternode.h"
 #include "httpserver.h"
 #include "key_io.h"
-#include "masternode-payments.h"
 #include "messagesigner.h"
 #include "net.h"
+#include "netbase.h"
 #include "policy/feerate.h"
+#include "pqaddress.h"
+#include "pqtransaction.h"
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include "pqshielded.h"
+#endif
 #include "primitives/transaction.h"
 #include "rpc/server.h"
 #include "sapling/key_io_sapling.h"
@@ -33,7 +41,13 @@
 #include "wallet/walletutil.h"
 
 #include <stdint.h>
+#include <array>
+#include <set>
 #include <univalue.h>
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+extern "C" int32_t olc_pqsh_verify_experiment(const uint8_t*, size_t, const uint8_t*, size_t);
+#endif
 
 
 static const std::string WALLET_ENDPOINT_BASE = "/wallet/";
@@ -52,12 +66,6 @@ static bool HasUsableStakingPeerConnection()
             return true;
     }
     return false;
-}
-
-static bool HasRequiredStakingPaymentData()
-{
-    CBlockIndex* pindexPrev = WITH_LOCK(cs_main, return chainActive.Tip(););
-    return CanBuildRequiredMasternodePayment(pindexPrev);
 }
 
 CWallet* GetWalletForJSONRPCRequest(const JSONRPCRequest& request)
@@ -552,6 +560,651 @@ UniValue getnewaddress(const JSONRPCRequest& request)
     return EncodeDestination(GetNewAddressFromLabel(pwallet, AddressBook::AddressBookPurpose::RECEIVE, request.params));
 }
 
+UniValue setuppqhd(const JSONRPCRequest& request)
+{
+    CWallet* const wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() < 2 || request.params.size() > 3)
+        throw std::runtime_error("setuppqhd \"create|restore\" \"absolute_phrase_file\" ( gap )\n"
+            "Enable deterministic PQ keys on a fully unlocked encrypted wallet. On Windows use a private file on local NTFS.\n"
+            "Creation writes a NEW private plaintext 24-word file. Secure it offline. Never supply the words via RPC.\n"
+            "Restore reads a private file and searches confirmed history up to a gap of 20 (1-1000).\n"
+            "Existing random keys, unused addresses and metadata still require wallet backups.\n");
+    const auto action = request.params[0].get_str();
+    if (action != "create" && action != "restore")
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected create or restore");
+    const bool restore = action == "restore";
+    const auto gap = request.params[2].isNull() ? 20 : request.params[2].get_int();
+    if (gap < 1 || gap > 1000) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid gap");
+    std::string reason;
+    pqhd::Counters counts{};
+    WalletRescanReserver reserver(wallet);
+    if (!reserver.reserve())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Wallet is currently rescanning. Abort existing rescan or wait.");
+    if (!wallet->SetupPQHD(fs::path(request.params[1].get_str()), restore, gap, counts, reason, &reserver))
+        throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("receive", int64_t(counts[pqhd::RECEIVE]));
+    result.pushKV("change", int64_t(counts[pqhd::CHANGE]));
+    result.pushKV("operator", int64_t(counts[pqhd::OPERATOR]));
+    result.pushKV("shielded", int64_t(counts[pqhd::SHIELDED]));
+    result.pushKV("warning", "Keep the phrase private and offline. Preserve wallet backups for pre-existing random keys and metadata.");
+    return result;
+}
+
+UniValue getnewpqaddress(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() > 1)
+        throw std::runtime_error("getnewpqaddress ( \"backup_destination\" )\nCreate an ML-DSA-44 address on the selected network, including before activation.\n"
+                                "Encrypted wallets must be fully unlocked. Encryption and backups are optional.\n"
+                                "A nonempty backup_destination must be a new file in an existing directory; that snapshot must succeed before the address is returned.\n"
+                                "Returns {address, payable, warning}; payable requires active PQ consensus.\n"
+                                "BIP32 seeds and dumpwallet do not back up PQ keys.\n");
+    if (!Params().SupportsPQ()) throw JSONRPCError(RPC_MISC_ERROR, "PQ wallets are unavailable on this network");
+    LOCK2(cs_main, pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    const fs::path backup = request.params.empty() ? fs::path() : fs::path(request.params[0].get_str());
+    if (!backup.empty() && fs::exists(backup))
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup destination must be a new file");
+    std::string address;
+    if (!pwallet->GeneratePQAddress(address)) throw JSONRPCError(RPC_WALLET_ERROR, "Could not create, persist or back up PQ key");
+    if (!backup.empty() && !pwallet->BackupWallet(backup.string(), true)) {
+        if (!pwallet->ErasePQAddress(address))
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup and unused-key cleanup failed; back up the wallet before using any listed PQ address");
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup failed; the new address was not returned");
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("address", address);
+    result.pushKV("payable", CWallet::PQPaymentsActive());
+    result.pushKV("warning", "BIP32 and dumpwallet omit PQ keys. A PQ HD phrase covers only its derived keys. Keep a wallet backup to protect against loss.");
+    return result;
+}
+
+UniValue createpqoperator(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() > 1)
+        throw std::runtime_error("createpqoperator ( \"backup_destination\" )\n"
+            "Create or retry a controller-local PQ operator recovery key on the selected network.\n"
+            "Encrypted wallets must be fully unlocked. A backup to a new file is optional.\n"
+            "A pending key is retried after backup failure or restoration, before generating another key.\n"
+            "Returns only publickey and recovery_only; does not register, export or start an operator.\n");
+    LOCK2(cs_main, pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    mldsa44::PublicKey public_key{};
+    std::string reason;
+    if (!pwallet->PreparePQOperator(request.params.empty() ? fs::path() : fs::path(request.params[0].get_str()), public_key, reason))
+        throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("publickey", HexStr(public_key));
+    result.pushKV("recovery_only", true);
+    return result;
+}
+
+UniValue listpqoperators(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("listpqoperators\nList public operator keys stored by this controller wallet.\n"
+                                "Pending keys are hidden. This is not a registry, service or finality status.\n");
+    UniValue result(UniValue::VARR);
+    for (const auto& public_key : pwallet->GetPQOperators()) result.push_back(HexStr(public_key));
+    return result;
+}
+
+UniValue exportpqoperator(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() != 2)
+        throw std::runtime_error("exportpqoperator \"publickey\" \"credential_directory\"\n"
+            "Prepare operator-only credentials for a backed recovery identity on the selected network.\n"
+            "Encrypted controller wallets must be fully unlocked. No spending keys are exported.\n"
+            "The absolute destination must not exist; its parent must be a trusted private directory.\n"
+            "Supports Linux, macOS and Windows (local fixed NTFS).\n"
+            "Publishes an owner-private directory with two secret credential files.\n"
+            "Transfer only over a protected channel and seal BOTH files on the operator host.\n"
+            "Returns only publickey and credentials_only; does not register or start an operator.\n");
+    RPCTypeCheck(request.params, {UniValue::VSTR, UniValue::VSTR});
+    LOCK2(cs_main, pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    const auto text = request.params[0].get_str();
+    if (text.size() != 2 * mldsa44::PUBLIC_KEY_SIZE || !IsHex(text))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ operator public key");
+    const auto bytes = ParseHex(text);
+    mldsa44::PublicKey public_key{};
+    std::copy(bytes.begin(), bytes.end(), public_key.begin());
+    std::string reason;
+    if (!pwallet->ExportPQOperator(public_key, request.params[1].get_str(), reason))
+        throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("publickey", HexStr(public_key));
+    result.pushKV("credentials_only", true);
+    return result;
+}
+
+UniValue sendpqmasternode(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() < 2 || request.params.size() > 3)
+        throw std::runtime_error("sendpqmasternode \"action\" {options} ( \"backup_destination\" )\n"
+            "Test-chain controller transactions; require active PQ masternodes.\n"
+            "Actions: register, update, service, revoke. Encrypted wallets must be fully unlocked.\n"
+            "register requires collateral_address, owner_address, operator_publickey, payout_address.\n"
+            "Optional register fields: service (numeric IP:port), operator_reward (0..10000 basis points),\n"
+            "operator_payout_address; collateral_txid and collateral_vout select an existing bond.\n"
+            "Otherwise creates exact collateral at output zero. Owner/collateral keys must be wallet-owned.\n"
+            "Other actions require registration (txid) and sequence (next unsigned decimal STRING).\n"
+            "update requires payout_address and operator_publickey (same key or a backed replacement).\n"
+            "service requires service; omitted operator_payout_address preserves the current payout.\n"
+            "After rotation, reward-bearing operators must set a new operator payout. revoke has no other fields.\n"
+            "Operators must have ready controller recovery records; no private keys are accepted.\n"
+            "An optional backup must succeed before commit/relay. Returns txid and fee.\n"
+            "If the response is lost, inspect wallet transactions and registry before retrying.\n");
+    RPCTypeCheck(request.params, {UniValue::VSTR, UniValue::VOBJ, UniValue::VSTR});
+    pwallet->BlockUntilSyncedToCurrentChain();
+    LOCK2(cs_main, pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    const auto action = request.params[0].get_str();
+    const auto& options = request.params[1];
+    pqmn::Payload op;
+    std::set<std::string> allowed;
+    if (action == "register") {
+        op.action = pqmn::Action::REGISTER;
+        allowed = {"collateral_address", "owner_address", "operator_publickey", "payout_address", "service",
+                   "operator_reward", "operator_payout_address", "collateral_txid", "collateral_vout"};
+    } else {
+        allowed = {"registration", "sequence"};
+        if (action == "update") {
+            op.action = pqmn::Action::UPDATE;
+            allowed.insert({"payout_address", "operator_publickey"});
+        } else if (action == "service") {
+            op.action = pqmn::Action::SERVICE;
+            allowed.insert({"service", "operator_payout_address"});
+        } else if (action == "revoke") op.action = pqmn::Action::REVOKE;
+        else throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown PQ masternode action");
+    }
+    std::set<std::string> seen;
+    for (const auto& name : options.getKeys())
+        if (!allowed.count(name) || !seen.insert(name).second)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown or duplicate PQ masternode option");
+    const auto text = [&](const char* name) {
+        if (!options.exists(name) || !options[name].isStr())
+            throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Required string: ") + name);
+        return options[name].get_str();
+    };
+    const auto address = [&](const char* name) {
+        pq::KeyID id;
+        if (!pq::DecodeAddress(text(name), Params().NetworkIDString(), id))
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid PQ address for this network");
+        return id;
+    };
+    const auto owned = [&](const char* name) {
+        mldsa44::Key key;
+        if (!pwallet->GetPQKey(address(name), key, false))
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ owner or collateral key is not in this wallet");
+        return mldsa44::PublicKey(key.GetPublicKey());
+    };
+    const auto hash = [&](const char* name) {
+        const auto value = text(name);
+        if (value.size() != 64 || !IsHex(value) || uint256S(value).IsNull())
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid transaction identifier");
+        return uint256S(value);
+    };
+    const auto integer = [&](const char* name, int64_t maximum, const char* message) {
+        int64_t value;
+        if (!options[name].isNum() || !ParseInt64(options[name].getValStr(), &value) || value < 0 || value > maximum)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, message);
+        return value;
+    };
+    if (op.action == pqmn::Action::REGISTER || op.action == pqmn::Action::UPDATE) {
+        const auto value = text("operator_publickey");
+        if (value.size() != 2 * mldsa44::PUBLIC_KEY_SIZE || !IsHex(value))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ operator public key");
+        const auto bytes = ParseHex(value);
+        std::copy(bytes.begin(), bytes.end(), op.operatorKey.begin());
+        op.payout = address("payout_address");
+    }
+    if (op.action == pqmn::Action::REGISTER) {
+        op.owner = owned("owner_address"); op.collateralKey = owned("collateral_address");
+        op.collateral = COutPoint(uint256(), 0);
+        if (options.exists("collateral_txid") != options.exists("collateral_vout"))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Both collateral_txid and collateral_vout are required");
+        if (options.exists("collateral_txid")) {
+            const auto n = integer("collateral_vout", UINT32_MAX, "Invalid collateral index");
+            op.collateral = COutPoint(hash("collateral_txid"), n);
+        }
+        if (options.exists("operator_reward"))
+            op.operatorReward = integer("operator_reward", 10000, "Invalid operator reward");
+    } else {
+        op.registration = hash("registration");
+        const auto value = text("sequence");
+        if (value.empty() || value.size() > 20 || value[0] == '0' ||
+            value.find_first_not_of("0123456789") != std::string::npos ||
+            (value.size() == 20 && value > "18446744073709551615"))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid sequence; use the next unsigned decimal string");
+        op.sequence = std::stoull(value);
+    }
+    if (op.action == pqmn::Action::SERVICE || options.exists("service")) {
+        op.service = LookupNumeric(text("service"));
+        if (!op.service.IsValid() || op.service.GetPort() == 0)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid numeric IP:port service");
+    }
+    if (options.exists("operator_payout_address")) op.operatorPayout = address("operator_payout_address");
+    else if (op.action == pqmn::Action::SERVICE) {
+        if (!pq::MasternodesActive(Params(), chainActive.Height() + 1) || !evoDb)
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ masternodes are not active on this network");
+        try {
+            pqmn::Index index(*evoDb, Params());
+            pqmn::Record current;
+            if (!index.MatchesChainTip(chainActive.Tip()) || !index.Get(op.registration, current))
+                throw std::runtime_error("unavailable registry record");
+            op.operatorPayout = current.operatorPayout;
+        } catch (const std::exception&) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ masternode registration is unavailable or not current");
+        }
+    }
+    CTransactionRef tx;
+    CAmount fee;
+    std::string reason;
+    if (!pwallet->PreparePQMasternodeTransaction(op, request.params.size() > 2 ? fs::path(request.params[2].get_str()) : fs::path(), tx, fee, reason))
+        throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    const auto committed = pwallet->CommitTransaction(tx, nullptr, g_connman.get());
+    if (committed.status != CWallet::CommitStatus::OK) throw JSONRPCError(RPC_WALLET_ERROR, committed.ToString());
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", committed.hashTx.ToString());
+    result.pushKV("fee", ValueFromAmount(fee));
+    return result;
+}
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+static CTransactionRef SignShieldedFunding(CWallet* pwallet, const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pwallet->cs_wallet);
+    pqshielded::Payload payload;
+    if (!pqshielded::DecodePayload(tx, payload) || payload.authorizations.size() != tx.vin.size())
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Invalid shielded experiment carrier or authorization count");
+    std::vector<CTxOut> prevouts;
+    std::string reason;
+    if (!pqshielded::FundingCoins(*pcoinsTip, tx, Params(), chainActive.Height() + 1, prevouts, reason))
+        throw JSONRPCError(RPC_INVALID_PARAMETER, reason);
+    std::vector<unsigned char> bound;
+    CAmount balance;
+    if (!pqshielded::BindStatement(tx, prevouts, Params(), payload.statement, bound, balance, reason) ||
+        bound != payload.statement)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, reason.empty() ? "Shielded statement effects are not bound" : reason);
+    std::array<mldsa44::Key, 2> keys;
+    for (size_t i = 0; i < prevouts.size(); ++i) {
+        pq::KeyID id;
+        if (!pq::ExtractID(prevouts[i].scriptPubKey, id) || !pwallet->GetPQKey(id, keys[i], false))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Wallet does not hold the matching PQ funding key");
+        payload.authorizations[i].public_key = keys[i].GetPublicKey();
+    }
+    if (olc_pqsh_verify_experiment(payload.statement.data(), payload.statement.size(),
+                                            payload.proof.data(), payload.proof.size()) != 1)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid shielded experiment proof");
+    for (size_t i = 0; i < prevouts.size(); ++i) {
+        const auto message = pqshielded::SignatureMessage(payload.statement, payload, i);
+        std::vector<unsigned char> signature;
+        if (message.empty() || !keys[i].Sign(message, pqshielded::SignatureContext(Params()), signature) ||
+            signature.size() != payload.authorizations[i].signature.size())
+            throw JSONRPCError(RPC_WALLET_ERROR, "Could not sign shielded experiment funding input");
+        std::copy(signature.begin(), signature.end(), payload.authorizations[i].signature.begin());
+    }
+    CMutableTransaction result(tx);
+    result.extraPayload = pqshielded::EncodePayload(payload);
+    if (!result.extraPayload || result.extraPayload->empty())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Could not encode shielded experiment carrier");
+    return MakeTransactionRef(std::move(result));
+}
+
+static void CheckShieldedFunding(CWallet* wallet, const std::vector<CTxIn>& inputs)
+{
+    if (inputs.empty()) return;
+    const auto coins = wallet->GetPQUnspent();
+    for (const auto& input : inputs) {
+        if (std::none_of(coins.begin(), coins.end(), [&](const COutput& coin) {
+                return input.prevout == COutPoint(coin.tx->GetHash(), coin.i);
+            }))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Funding is not a spendable wallet output");
+    }
+}
+
+std::string SubmitShieldedPayment(CWallet* wallet, const uint256& job)
+{
+    LOCK2(cs_main, wallet->cs_wallet);
+    if (!pqshwallet::Available() || job.IsNull() || job != wallet->PQShieldedJobID())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown shielded job");
+    std::string reason;
+    EnsureWalletIsUnlocked(wallet);
+    CTransactionRef prepared;
+    if (!wallet->CollectPQShieldedProof(*pcoinsTip, prepared, reason)) throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    CheckShieldedFunding(wallet, prepared->vin);
+    const auto signedTx = SignShieldedFunding(wallet, *prepared);
+    wallet->CancelPQShieldedProof();
+    const auto committed = wallet->CommitTransaction(signedTx, nullptr, g_connman.get());
+    if (committed.status != CWallet::CommitStatus::OK) throw JSONRPCError(RPC_WALLET_ERROR, committed.ToString());
+    return committed.hashTx.GetHex();
+}
+
+static UniValue walletshieldedexperiment(const JSONRPCRequest& request)
+{
+    CWallet* const wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet, request.fHelp)) return NullUniValue;
+    if (!pqshwallet::Available())
+        throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Unsupported shielded network");
+    if (request.fHelp || request.params.empty() || request.params.size() > 2)
+        throw std::runtime_error(
+            "walletshieldedexperiment action ( options )\n"
+            "newreceiver and notes take no options.\n"
+            "loadview enables incoming detection for current receivers even when locked, until clearview or restart.\n"
+            "incoming lists received values for a wallet transaction {txid} without determining spend status.\n"
+            "prepare requires funding and notes arrays of {txid,index}, transparent array of {address,amount}, "
+            "shielded array of {receiver,amount}, and fee. Amounts in CTEAM. Include change explicitly.\n"
+            "send and cancel require {job}. Retry send while proving.\n");
+    RPCTypeCheck(request.params, {UniValue::VSTR, UniValue::VOBJ});
+    const auto action = request.params[0].get_str();
+    LOCK2(cs_main, wallet->cs_wallet);
+    std::string reason;
+    if (action == "loadview" || action == "clearview") {
+        if (request.params.size() != 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unexpected options");
+        if (action == "loadview") EnsureWalletIsUnlocked(wallet);
+        if (!wallet->SetPQIncomingView(action == "loadview"))
+            throw JSONRPCError(RPC_WALLET_ERROR, "Fully unlock an encrypted wallet with shielded receivers first");
+        return true;
+    }
+    if (action == "newreceiver" || action == "notes") {
+        if (request.params.size() != 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unexpected options");
+        EnsureWalletIsUnlocked(wallet);
+        if (action == "newreceiver") {
+            pqshwallet::Recipient receiver;
+            if (!wallet->GeneratePQShieldedReceiver(receiver, reason)) throw JSONRPCError(RPC_WALLET_ERROR, reason);
+            return pqshwallet::EncodeAddress(receiver);
+        }
+        std::vector<pqshwallet::Note> notes;
+        if (!wallet->GetPQShieldedNotes(*pcoinsTip, notes, reason)) throw JSONRPCError(RPC_WALLET_ERROR, reason);
+        UniValue result(UniValue::VARR);
+        for (const auto& note : notes) {
+            UniValue item(UniValue::VOBJ);
+            item.pushKV("txid", note.outpoint.hash.GetHex());
+            item.pushKV("index", int64_t(note.outpoint.n));
+            item.pushKV("amount", ValueFromAmount(note.value));
+            item.pushKV("confirmed", bool(note.position));
+            item.pushKV("spent", note.spent);
+            item.pushKV("pending_spend", note.pending_spend);
+            item.pushKV("proving", note.proving);
+            result.push_back(item);
+        }
+        return result;
+    }
+    if (request.params.size() != 2) throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected options");
+    const auto& opts = request.params[1];
+    if (action == "incoming") {
+        RPCTypeCheckObj(opts, {{"txid", UniValue::VSTR}}, false, true);
+        const auto* wtx = wallet->GetWalletTx(ParseHashV(opts["txid"], "txid"));
+        if (!wtx) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown wallet transaction");
+        UniValue result(UniValue::VARR);
+        for (const auto& [index, value] : wallet->PQIncomingValues(*wtx->tx)) {
+            UniValue item(UniValue::VOBJ);
+            item.pushKV("index", int64_t(index));
+            item.pushKV("amount", ValueFromAmount(value));
+            result.push_back(item);
+        }
+        return result;
+    }
+    if (action == "prepare") {
+        EnsureWalletIsUnlocked(wallet);
+        RPCTypeCheckObj(opts, {{"funding", UniValue::VARR}, {"notes", UniValue::VARR},
+                              {"transparent", UniValue::VARR}, {"shielded", UniValue::VARR},
+                              {"fee", UniValueType()}}, false, true);
+        for (const auto name : {"funding", "notes", "transparent", "shielded"})
+            if (opts[name].size() > 2) throw JSONRPCError(RPC_INVALID_PARAMETER, "At most two entries per array");
+        const auto point = [](const UniValue& entry) {
+            RPCTypeCheckObj(entry, {{"txid", UniValue::VSTR}, {"index", UniValue::VNUM}}, false, true);
+            const int index = entry["index"].get_int();
+            if (index < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative output index");
+            return COutPoint(ParseHashV(entry["txid"], "txid"), index);
+        };
+        CMutableTransaction tx;
+        tx.nVersion = 3;
+        tx.nType = CTransaction::PQ;
+        tx.sapData = nullopt;
+        std::vector<COutPoint> selected;
+        std::vector<pqshwallet::Output> outputs;
+        for (const auto& entry : opts["funding"].getValues()) tx.vin.emplace_back(point(entry));
+        CheckShieldedFunding(wallet, tx.vin);
+        for (const auto& entry : opts["notes"].getValues()) selected.push_back(point(entry));
+        for (const auto& entry : opts["transparent"].getValues()) {
+            RPCTypeCheckObj(entry, {{"address", UniValue::VSTR}, {"amount", UniValueType()}}, false, true);
+            pq::KeyID id;
+            if (!pq::DecodeAddress(entry["address"].get_str(), Params().NetworkIDString(), id))
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid PQ address");
+            tx.vout.emplace_back(AmountFromValue(entry["amount"]), pq::GetScript(id));
+        }
+        for (const auto& entry : opts["shielded"].getValues()) {
+            RPCTypeCheckObj(entry, {{"receiver", UniValue::VSTR}, {"amount", UniValueType()}}, false, true);
+            pqshwallet::Output output;
+            if (!pqshwallet::DecodeAddress(entry["receiver"].get_str(), output.recipient))
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid shielded receiver");
+            output.value = AmountFromValue(entry["amount"]);
+            outputs.push_back(output);
+        }
+        const auto fee = AmountFromValue(opts["fee"]);
+        if (fee > maxTxFee) throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee exceeds wallet maximum");
+        if (!wallet->StartPQShieldedProof(*pcoinsTip, tx, selected, outputs, fee, reason))
+            throw JSONRPCError(RPC_WALLET_ERROR, reason);
+        return wallet->PQShieldedJobID().GetHex();
+    }
+    if (action != "send" && action != "cancel") throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown action");
+    RPCTypeCheckObj(opts, {{"job", UniValue::VSTR}}, false, true);
+    const auto job = ParseHashV(opts["job"], "job");
+    if (job.IsNull() || job != wallet->PQShieldedJobID()) throw JSONRPCError(RPC_INVALID_PARAMETER, "Unknown shielded job");
+    if (action == "cancel") {
+        wallet->CancelPQShieldedProof();
+        return true;
+    }
+    return SubmitShieldedPayment(wallet, job);
+}
+
+static UniValue signshieldedexperiment(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (!pqshwallet::Available())
+        throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Unsupported shielded network");
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error("signshieldedexperiment \"hexstring\"\n"
+            "Verify the experimental proof and sign trusted wallet funding inputs. Does not accept or relay the transaction.\n");
+    RPCTypeCheck(request.params, {UniValue::VSTR});
+    LOCK2(cs_main, pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(pwallet);
+    const auto& hex = request.params[0].get_str();
+    CMutableTransaction mtx;
+    if (hex.size() > 2 * (pqshielded::MAX_CARRIER + 1024) || !DecodeHexTx(mtx, hex) ||
+        mtx.vin.size() > 2 || mtx.vout.size() > 2)
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
+    CTransaction tx(std::move(mtx));
+    return EncodeHexTx(*SignShieldedFunding(pwallet, tx));
+}
+#endif
+
+UniValue listpqaddresses(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("listpqaddresses\nList ML-DSA-44 addresses on the selected network, including before activation.\n"
+                                "Works while locked. Returns {addresses, payable}.\n"
+                                "Payable requires active PQ consensus and dedicated PQ commands.\n");
+    if (!Params().SupportsPQ()) throw JSONRPCError(RPC_MISC_ERROR, "PQ wallets are unavailable on this network");
+    UniValue addresses(UniValue::VARR);
+    for (const auto& address : pwallet->GetPQAddresses()) addresses.push_back(address);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("addresses", addresses);
+    result.pushKV("payable", CWallet::PQPaymentsActive());
+    return result;
+}
+
+UniValue listpqunspent(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("listpqunspent\nList confirmed PQ outputs on the selected network. Works while locked.\n"
+                                "Empty before payment activation; historical pre-activation testnet marker outputs are never spendable.\n"
+                                "Locked outputs are listed but cannot be selected for payments.\n");
+    if (!Params().SupportsPQ()) throw JSONRPCError(RPC_MISC_ERROR, "PQ wallets are unavailable on this network");
+    pwallet->BlockUntilSyncedToCurrentChain();
+    LOCK2(cs_main, pwallet->cs_wallet);
+    UniValue result(UniValue::VARR);
+    for (const auto& coin : pwallet->GetPQUnspent(true)) {
+        const auto& output = coin.tx->tx->vout[coin.i];
+        pq::KeyID id;
+        if (!pq::ExtractID(output.scriptPubKey, id)) continue;
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("txid", coin.tx->GetHash().ToString());
+        entry.pushKV("vout", coin.i);
+        entry.pushKV("address", pq::EncodeAddress(id, Params().NetworkIDString()));
+        entry.pushKV("amount", ValueFromAmount(output.nValue));
+        entry.pushKV("confirmations", coin.nDepth);
+        entry.pushKV("locked", pwallet->IsPQLocked(COutPoint(coin.tx->GetHash(), coin.i)));
+        result.push_back(entry);
+    }
+    return result;
+}
+
+static UniValue SendPQPayment(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    const bool batch = request.strMethod == "sendpqmany";
+    const size_t required = batch ? 1 : 2;
+    if (batch && (request.fHelp || request.params.empty() || request.params.size() > 3))
+        throw std::runtime_error("sendpqmany {\"address\":amount,...} ( \"backup_destination\" selected_inputs )\n"
+            "Pay up to 15 distinct PQ addresses in one v2 transfer. The wallet reserves one output for change.\n"
+            "Use a new backup file or an empty string. Optional selected_inputs takes up to 16 {txid,vout} objects.\n"
+            "WARNING: explicitly selecting masternode collateral spends its bond and removes the masternode.\n"
+            "Requires full unlock. Returns {txid, fee}.\n");
+    if (!batch && (request.fHelp || request.params.size() < 2 || request.params.size() > 4))
+        throw std::runtime_error(request.strMethod + " \"address\" amount ( \"backup_destination\" selected_inputs )\n"
+            "Send CTEAM to a PQ address using up to 16 confirmed PQ inputs (two before activation) and optional PQ change.\n"
+            "Requires active PQ consensus; encrypted wallets must be fully unlocked.\n"
+            "Backups are optional. A nonempty backup_destination must be a new file and the snapshot must succeed before relay.\n"
+            "selected_inputs optionally restricts funding to unique {\"txid\":\"hex\",\"vout\":n} objects.\n"
+            "WARNING: explicitly selecting masternode collateral spends its bond and removes the masternode. Manual locks still apply.\n"
+            "Returns {txid, fee}.\n");
+    if (!Params().SupportsPQ()) throw JSONRPCError(RPC_MISC_ERROR, "PQ wallets are unavailable on this network");
+    pwallet->BlockUntilSyncedToCurrentChain();
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (!CWallet::PQPaymentsActive()) throw JSONRPCError(RPC_MISC_ERROR, "PQ payments are not active on this network");
+    EnsureWalletIsUnlocked(pwallet);
+    const fs::path backup = request.params.size() > required ? fs::path(request.params[required].get_str()) : fs::path();
+    if (!backup.empty() && fs::exists(backup))
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup destination must be a new file");
+    std::vector<CTxOut> outputs;
+    std::set<pq::KeyID> recipients;
+    const auto addRecipient = [&](const std::string& address, const UniValue& amount) {
+        pq::KeyID id;
+        if (!pq::DecodeAddress(address, Params().NetworkIDString(), id))
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid PQ address for this network");
+        if (!recipients.insert(id).second)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Duplicate PQ recipient");
+        outputs.emplace_back(AmountFromValue(amount), pq::GetScript(id));
+    };
+    if (batch) {
+        if (!Params().PQHardeningActive(chainActive.Height() + 1))
+            throw JSONRPCError(RPC_MISC_ERROR, "PQ transfer v2 is not active");
+        const auto& payees = request.params[0];
+        if (!payees.isObject() || payees.empty() || payees.size() >= pq::MAX_OUTPUTS)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Expected 1 to 15 PQ recipients");
+        const auto& addresses = payees.getKeys();
+        const auto& amounts = payees.getValues();
+        for (size_t i = 0; i < addresses.size(); ++i) addRecipient(addresses[i], amounts[i]);
+    } else {
+        addRecipient(request.params[0].get_str(), request.params[1]);
+    }
+    CCoinControl selection;
+    if (request.params.size() == required + 2) {
+        const auto& inputs = request.params[required + 1];
+        if (!inputs.isArray() || inputs.empty() || inputs.size() > (Params().PQHardeningActive(chainActive.Height()+1) ? pq::MAX_INPUTS : pq::LEGACY_MAX_INPUTS))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "selected_inputs must respect the active transfer input limit");
+        for (const auto& input : inputs.getValues()) {
+            uint32_t index;
+            if (!input.isObject() || input.size() != 2 || !input["txid"].isStr() ||
+                input["txid"].get_str().size() != 64 || !IsHex(input["txid"].get_str()) ||
+                !input["vout"].isNum() || !ParseUInt32(input["vout"].getValStr(), &index))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid selected input; expected {txid, vout}");
+            const COutPoint outpoint(uint256S(input["txid"].get_str()), index);
+            if (outpoint.hash.IsNull() || selection.IsSelected(outpoint))
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid or duplicate selected input");
+            selection.Select(outpoint);
+        }
+        selection.fAllowOtherInputs = false;
+    }
+    CTransactionRef tx;
+    CAmount fee;
+    std::string reason;
+    const auto pq_addresses_before = pwallet->GetPQAddresses();
+    const auto cleanup_new_pq_keys = [&]() {
+        bool cleaned = true;
+        for (const auto& candidate : pwallet->GetPQAddresses()) {
+            if (std::find(pq_addresses_before.begin(), pq_addresses_before.end(), candidate) == pq_addresses_before.end())
+                cleaned &= pwallet->ErasePQAddress(candidate);
+        }
+        return cleaned;
+    };
+    if (!pwallet->CreatePQTransaction(outputs, pq::TRANSFER, {}, tx, fee, reason,
+                                     request.params.size() == required + 2 ? &selection : nullptr)) {
+        if (!cleanup_new_pq_keys())
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ payment preparation and unused-key cleanup failed; back up the wallet before using any listed PQ address");
+        throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    }
+    if (!backup.empty() && !pwallet->BackupWallet(backup.string(), true)) {
+        if (!cleanup_new_pq_keys())
+            throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup and unused-key cleanup failed; back up the wallet before using any listed PQ address");
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ wallet backup failed; the payment was not relayed");
+    }
+    const auto committed = pwallet->CommitTransaction(tx, nullptr, g_connman.get());
+    if (committed.status != CWallet::CommitStatus::OK)
+        throw JSONRPCError(RPC_WALLET_ERROR, committed.ToString());
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", committed.hashTx.ToString());
+    result.pushKV("fee", ValueFromAmount(fee));
+    return result;
+}
+
+UniValue consolidatepqutxos(const JSONRPCRequest& request)
+{
+    auto* const wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("consolidatepqutxos\nMerge up to 16 confirmed unlocked PQ outputs at the same address (two before v2 activation). "
+                                 "The fee is limited by the wallet maximum transaction fee; automatic consolidation is capped at 1%. Wait for confirmation before repeating.\n");
+    wallet->BlockUntilSyncedToCurrentChain();
+    LOCK2(cs_main, wallet->cs_wallet);
+    EnsureWalletIsUnlocked(wallet);
+    CTransactionRef tx;
+    CAmount fee = 0;
+    std::string reason;
+    if (!wallet->CreatePQConsolidation(0, tx, fee, reason, true)) throw JSONRPCError(RPC_WALLET_ERROR, reason);
+    const auto committed = wallet->CommitTransaction(tx, nullptr, g_connman.get());
+    if (committed.status != CWallet::CommitStatus::OK)
+        throw JSONRPCError(RPC_WALLET_ERROR, committed.ToString());
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", committed.hashTx.ToString());
+    result.pushKV("inputs", int64_t(tx->vin.size()));
+    result.pushKV("fee", ValueFromAmount(fee));
+    return result;
+}
+
+UniValue sendpqtoaddress(const JSONRPCRequest& request) { return SendPQPayment(request); }
+
 UniValue getnewexchangeaddress(const JSONRPCRequest& request)
 {
     CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
@@ -1025,7 +1678,7 @@ UniValue getrawchangeaddress(const JSONRPCRequest& request)
     LOCK2(cs_main, pwallet->cs_wallet);
 
     if (!pwallet->IsLocked())
-        pwallet->TopUpKeyPool();
+        if (!Params().SupportsPQ()) pwallet->TopUpKeyPool();
 
     CReserveKey reservekey(pwallet);
     CPubKey vchPubKey;
@@ -1048,31 +1701,9 @@ UniValue setlabel(const JSONRPCRequest& request)
         return NullUniValue;
 
     if (request.fHelp || request.params.size() != 2)
-        throw std::runtime_error(
-            "setlabel \"address\" \"label\"\n"
-            "\nSets the label associated with the given address.\n"
-
-            "\nArguments:\n"
-            "1. \"address\"       (string, required) The pivx address to be associated with a label.\n"
-            "2. \"label\"         (string, required) The label to assign to the address.\n"
-
-            "\nExamples:\n" +
-            HelpExampleCli("setlabel", "\"DMJRSsuU9zfyrvxVaAEFQqK4MxZg6vgeS6\" \"tabby\"") + HelpExampleRpc("setlabel", "\"DMJRSsuU9zfyrvxVaAEFQqK4MxZg6vgeS6\", \"tabby\""));
-
-    LOCK2(cs_main, pwallet->cs_wallet);
-
-    bool isStaking = false, isExchange = false, isShielded = false;
-    const CWDestination& dest = Standard::DecodeDestination(request.params[0].get_str(), isStaking, isExchange, isShielded);
-    // Make sure the destination is valid
-    if (!Standard::IsValidDestination(dest)) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-    }
-
-    std::string old_label = pwallet->GetNameForAddressBookEntry(dest);
-    std::string label = LabelFromValue(request.params[1]);
-
-    pwallet->SetAddressBook(dest, label, "");
-
+        throw std::runtime_error("setlabel \"address\" \"label\"\nStore a transparent or shielded PQ contact in this wallet.");
+    if (!pwallet->SetPQLabel(request.params[0].get_str(), LabelFromValue(request.params[1])))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid PQ address or address book write failed");
     return NullUniValue;
 }
 
@@ -1090,7 +1721,7 @@ static void SendMoney(CWallet* const pwallet, const CTxDestination& address, CAm
     if (!g_connman)
         throw JSONRPCError(RPC_CLIENT_P2P_DISABLED, "Error: Peer-to-peer functionality missing or disabled");
 
-    // Parse CTEAM address
+    // Parse OrganicLife address
     CScript scriptPubKey = GetScriptForDestination(address);
 
     // Create and send the transaction
@@ -1181,7 +1812,7 @@ UniValue sendtoaddress(const JSONRPCRequest& request)
 
             "\nArguments:\n"
             "1. \"address\"     (string, required) The pivx address to send to.\n"
-            "2. \"amount\"      (numeric, required) The amount in PIV to send. eg 0.1\n"
+            "2. \"amount\"      (numeric, required) The amount in CTEAM to send. eg 0.1\n"
             "3. \"comment\"     (string, optional) A comment used to store what the transaction is for. \n"
             "                             This is not part of the transaction, just kept in your wallet.\n"
             "4. \"comment-to\"  (string, optional) A comment to store the name of the person or organization \n"
@@ -1371,7 +2002,7 @@ UniValue delegatestake(const JSONRPCRequest& request)
 
             "\nArguments:\n"
             "1. \"staking_addr\"      (string, required) The pivx staking address to delegate.\n"
-            "2. \"amount\"            (numeric, required) The amount in PIV to delegate for staking. eg 100\n"
+            "2. \"amount\"            (numeric, required) The amount in CTEAM to delegate for staking. eg 100\n"
             "3. \"owner_addr\"        (string, optional) The pivx address corresponding to the key that will be able to spend the stake.\n"
             "                               If not provided, or empty string, a new wallet address is generated.\n"
             "4. \"ext_owner\"         (boolean, optional, default = false) use the provided 'owneraddress' anyway, even if not present in this wallet.\n"
@@ -1428,7 +2059,7 @@ UniValue rawdelegatestake(const JSONRPCRequest& request)
 
             "\nArguments:\n"
             "1. \"staking_addr\"      (string, required) The pivx staking address to delegate.\n"
-            "2. \"amount\"            (numeric, required) The amount in PIV to delegate for staking. eg 100\n"
+            "2. \"amount\"            (numeric, required) The amount in CTEAM to delegate for staking. eg 100\n"
             "3. \"owner_addr\"        (string, optional) The pivx address corresponding to the key that will be able to spend the stake.\n"
             "                               If not provided, or empty string, a new wallet address is generated.\n"
             "4. \"ext_owner\"         (boolean, optional, default = false) use the provided 'owneraddress' anyway, even if not present in this wallet.\n"
@@ -1901,7 +2532,7 @@ UniValue shieldsendmany(const JSONRPCRequest& request)
                 "2. \"amounts\"             (array, required) An array of json objects representing the amounts to send.\n"
                 "    [{\n"
                 "      \"address\":address  (string, required) The address is a transparent addr or shield addr\n"
-                "      \"amount\":amount    (numeric, required) The numeric amount in " + "PIV" + " is the value\n"
+                "      \"amount\":amount    (numeric, required) The numeric amount in " + "CTEAM" + " is the value\n"
                 "      \"memo\":memo        (string, optional) If the address is a shield addr, message string of max 512 bytes\n"
                 "    }, ... ]\n"
                 "3. minconf               (numeric, optional, default=1) Only use funds confirmed at least this many times.\n"
@@ -1910,7 +2541,7 @@ UniValue shieldsendmany(const JSONRPCRequest& request)
                 "                            based on the expected transaction size and the current value of -minRelayTxFee.\n"
                 "5. subtract_fee_from     (array, optional) A json array with addresses.\n"
                 "                           The fee will be equally deducted from the amount of each selected address.\n"
-                "                           Those recipients will receive less PIV than you enter in their corresponding amount field.\n"
+                "                           Those recipients will receive less CTEAM than you enter in their corresponding amount field.\n"
                 "                           If no addresses are specified here, the sender pays the fee.\n"
                 "    [\n"
                 "      \"address\"          (string) Subtract fee from this address\n"
@@ -1964,7 +2595,7 @@ UniValue rawshieldsendmany(const JSONRPCRequest& request)
                 "2. \"amounts\"             (array, required) An array of json objects representing the amounts to send.\n"
                 "    [{\n"
                 "      \"address\":address  (string, required) The address is a transparent addr or shield addr\n"
-                "      \"amount\":amount    (numeric, required) The numeric amount in " + "PIV" + " is the value\n"
+                "      \"amount\":amount    (numeric, required) The numeric amount in " + "CTEAM" + " is the value\n"
                 "      \"memo\":memo        (string, optional) If the address is a shield addr, message string of max 512 bytes\n"
                 "    }, ... ]\n"
                 "3. minconf               (numeric, optional, default=1) Only use funds confirmed at least this many times.\n"
@@ -2010,7 +2641,7 @@ UniValue listaddressgroupings(const JSONRPCRequest& request)
             "  [\n"
             "    [\n"
             "      \"pivxaddress\",     (string) The pivx address\n"
-            "      amount,                 (numeric) The amount in PIV\n"
+            "      amount,                 (numeric) The amount in CTEAM\n"
             "      \"label\"             (string, optional) The label\n"
             "    ]\n"
             "    ,...\n"
@@ -2120,7 +2751,7 @@ UniValue getreceivedbyaddress(const JSONRPCRequest& request)
             "2. minconf        (numeric, optional, default=1) Only include transactions confirmed at least this many times.\n"
 
             "\nResult:\n"
-            "amount   (numeric) The total amount in PIV received at this address.\n"
+            "amount   (numeric) The total amount in CTEAM received at this address.\n"
 
             "\nExamples:\n"
             "\nThe amount from transactions with at least 1 confirmation\n" +
@@ -2186,7 +2817,7 @@ UniValue getreceivedbylabel(const JSONRPCRequest& request)
             "2. minconf          (numeric, optional, default=1) Only include transactions confirmed at least this many times.\n"
 
             "\nResult:\n"
-            "amount              (numeric) The total amount in PIV received for this label.\n"
+            "amount              (numeric) The total amount in CTEAM received for this label.\n"
 
             "\nExamples:\n"
             "\nAmount received by the default label with at least 1 confirmation\n" +
@@ -2245,6 +2876,10 @@ UniValue getbalance(const JSONRPCRequest& request)
             "\nReturns the server's total available balance.\n"
             "The available balance is what the wallet considers currently spendable, and is\n"
             "thus affected by options which limit spendability such as -spendzeroconfchange.\n"
+            "On PQ networks this reports confirmed, mature owned PQ outputs, including\n"
+            "manually locked outputs and masternode collateral, and governance locks.\n"
+            "Pending PQ change is reported by getunconfirmedbalance, not included here.\n"
+            "The legacy watch-only, delegated and shield flags do not affect PQ balances.\n"
 
             "\nArguments:\n"
             "1. minconf          (numeric, optional, default=0) Only include transactions confirmed at least this many times.\n"
@@ -2253,7 +2888,7 @@ UniValue getbalance(const JSONRPCRequest& request)
             "4. include_shield    (bool, optional, default=true) Also include shield balance\n"
 
             "\nResult:\n"
-            "amount              (numeric) The total amount in PIV received for this wallet.\n"
+            "amount              (numeric) The total amount in CTEAM received for this wallet.\n"
 
             "\nExamples:\n"
             "\nThe total amount in the wallet\n" +
@@ -2279,7 +2914,8 @@ UniValue getbalance(const JSONRPCRequest& request)
                                               (fIncludeShielded ? ISMINE_WATCH_ONLY_ALL : ISMINE_WATCH_ONLY) : ISMINE_NO);
     filter |= fIncludeDelegated ? ISMINE_SPENDABLE_DELEGATED : ISMINE_NO;
     filter |= fIncludeShielded ? ISMINE_SPENDABLE_SHIELDED : ISMINE_NO;
-    return ValueFromAmount(pwallet->GetAvailableBalance(filter, true, nMinDepth));
+    return ValueFromAmount(Params().SupportsPQ() ? pwallet->GetPQBalance(nMinDepth).m_mine_trusted :
+        pwallet->GetAvailableBalance(filter, true, nMinDepth));
 }
 
 UniValue getcoldstakingbalance(const JSONRPCRequest& request)
@@ -2295,7 +2931,7 @@ UniValue getcoldstakingbalance(const JSONRPCRequest& request)
             "\nReturns the server's total available cold balance.\n"
 
             "\nResult:\n"
-            "amount              (numeric) The total amount in PIV received for this wallet in P2CS contracts.\n"
+            "amount              (numeric) The total amount in CTEAM received for this wallet in P2CS contracts.\n"
 
             "\nExamples:\n"
             "\nThe total amount in the wallet\n" +
@@ -2326,7 +2962,7 @@ UniValue getdelegatedbalance(const JSONRPCRequest& request)
             "to a cold staking address to stake on behalf of addresses of this wallet).\n"
 
             "\nResult:\n"
-            "amount              (numeric) The total amount in PIV received for this wallet in P2CS contracts.\n"
+            "amount              (numeric) The total amount in CTEAM received for this wallet in P2CS contracts.\n"
 
             "\nExamples:\n"
             "\nThe total amount in the wallet\n" +
@@ -2361,7 +2997,8 @@ UniValue getunconfirmedbalance(const JSONRPCRequest& request)
 
     LOCK2(cs_main, pwallet->cs_wallet);
 
-    return ValueFromAmount(pwallet->GetUnconfirmedBalance());
+    return ValueFromAmount(Params().SupportsPQ() ? pwallet->GetPQBalance().m_mine_untrusted_pending :
+        pwallet->GetUnconfirmedBalance());
 }
 
 /*
@@ -2465,7 +3102,7 @@ UniValue sendmany(const JSONRPCRequest& request)
             "2. \"amounts\"             (string, required) A json object with addresses and amounts\n"
             "    {\n"
             "      \"address\":amount   (numeric) The pivx address (either transparent or shield) is the key,\n"
-            "                                     the numeric amount in PIV is the value\n"
+            "                                     the numeric amount in CTEAM is the value\n"
             "      ,...\n"
             "    }\n"
             "3. minconf                 (numeric, optional, default=1) Only use the balance confirmed at least this many times.\n"
@@ -2473,7 +3110,7 @@ UniValue sendmany(const JSONRPCRequest& request)
             "5. include_delegated       (bool, optional, default=false) Also include balance delegated to cold stakers\n"
             "6. subtract_fee_from       (array, optional) A json array with addresses.\n"
             "                           The fee will be equally deducted from the amount of each selected address.\n"
-            "                           Those recipients will receive less PIV than you enter in their corresponding amount field.\n"
+            "                           Those recipients will receive less CTEAM than you enter in their corresponding amount field.\n"
             "                           If no addresses are specified here, the sender pays the fee.\n"
             "    [\n"
             "      \"address\"          (string) Subtract fee from this address\n"
@@ -2763,7 +3400,7 @@ UniValue listreceivedbyaddress(const JSONRPCRequest& request)
             "  {\n"
             "    \"involvesWatchonly\" : \"true\",    (bool) Only returned if imported addresses were involved in transaction\n"
             "    \"address\" : \"receivingaddress\",  (string) The receiving address\n"
-            "    \"amount\" : x.xxx,                  (numeric) The total amount in PIV received by the address\n"
+            "    \"amount\" : x.xxx,                  (numeric) The total amount in CTEAM received by the address\n"
             "    \"confirmations\" : n                (numeric) The number of confirmations of the most recent transaction included\n"
             "    \"bcconfirmations\" : n,             (numeric) DEPRECATED: Will be removed in a future release\n"
             "    \"label\" : \"label\",               (string) The label of the receiving address. The default label is \"\".\n"
@@ -3020,6 +3657,44 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
         entry.pushKV("address", EncodeDestination(dest));
 }
 
+struct PQAmounts {
+    CAmount credit{0};
+    CAmount debit{0};
+    CAmount fee{0}; // signed like gettransaction
+    bool allInputsMine{true};
+};
+
+static PQAmounts GetPQAmounts(const CWallet& wallet, const CWalletTx& wtx)
+{
+    PQAmounts amounts;
+    for (const auto& output : wtx.tx->vout)
+        if (wallet.IsPQMine(output)) amounts.credit += output.nValue;
+    if (wtx.IsCoinBase()) return amounts;
+    for (const auto& input : wtx.tx->vin) {
+        const auto prev = wallet.mapWallet.find(input.prevout.hash);
+        if (prev == wallet.mapWallet.end() || input.prevout.n >= prev->second.tx->vout.size() ||
+            !wallet.IsPQMine(prev->second.tx->vout[input.prevout.n])) {
+            amounts.allInputsMine = false;
+            continue;
+        }
+        amounts.debit += prev->second.tx->vout[input.prevout.n].nValue;
+    }
+    if (amounts.allInputsMine && amounts.debit && !wtx.IsCoinStake()) {
+        amounts.fee = wtx.tx->GetValueOut() - amounts.debit;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshielded::IsExperiment(*wtx.tx)) {
+            pqshielded::Payload payload;
+            pqshielded::PublicStatement statement;
+            if (pqshielded::DecodePayload(*wtx.tx, payload) &&
+                pqshielded::DecodePublicStatement(payload.statement, statement)) {
+                amounts.fee = -statement.fee;
+            }
+        }
+#endif
+    }
+    return amounts;
+}
+
 static bool ListCoinStakeTransaction(CWallet* const pwallet, const CWalletTx& wtx, int nMinDepth, bool fLong, UniValue& ret, const isminefilter& filter) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     if (!wtx.IsCoinStake()) {
@@ -3069,6 +3744,65 @@ static bool ListCoinStakeTransaction(CWallet* const pwallet, const CWalletTx& wt
 static void ListTransactions(CWallet* const pwallet, const CWalletTx& wtx, int nMinDepth, bool fLong, UniValue& ret, const isminefilter& filter) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     AssertLockHeld(cs_main);
+
+    if (Params().SupportsPQ()) {
+        const auto amounts = GetPQAmounts(*pwallet, wtx);
+        const auto labels = pwallet->GetPQLabels();
+        const auto addLabel = [&](UniValue& obj, const std::string& addr) {
+            const auto it = labels.find(addr);
+            if (it != labels.end() && !it->second.empty()) obj.pushKV("label", it->second);
+        };
+        const bool reward = wtx.IsCoinBase() || wtx.IsCoinStake();
+        CAmount principal = wtx.IsCoinStake() ? amounts.debit : 0;
+        bool feeReported = false;
+        const bool batchCapable = wtx.tx->HasPQWitness() && (*wtx.tx->extraPayload)[1] == pq::TRANSFER;
+        for (size_t i = 0; i < wtx.tx->vout.size(); ++i) {
+            const auto& output = wtx.tx->vout[i];
+            pq::KeyID id;
+            if (!pq::ExtractID(output.scriptPubKey, id)) continue;
+            const bool mine = pwallet->IsPQMine(output);
+            const bool send = !reward && amounts.debit && !mine;
+            if (!send && (!mine || wtx.GetDepthInMainChain() < nMinDepth)) continue;
+            // Older wallets have no branch markers and produced at most one
+            // recipient. For v2 an owned recipient can occur at any position.
+            if (!reward && mine && amounts.debit && i > 0 && i + 1 == wtx.tx->vout.size() &&
+                (!batchCapable || pwallet->IsPQChange(id))) continue;
+            const std::string addr = pq::EncodeAddress(id, Params().NetworkIDString());
+            if (mine && !reward && amounts.allInputsMine && amounts.debit) {
+                UniValue outgoing(UniValue::VOBJ);
+                outgoing.pushKV("address", addr);
+                outgoing.pushKV("category", "send");
+                outgoing.pushKV("amount", ValueFromAmount(-output.nValue));
+                addLabel(outgoing, addr);
+                outgoing.pushKV("vout", int(i));
+                if (!feeReported) outgoing.pushKV("fee", ValueFromAmount(amounts.fee));
+                feeReported = true;
+                if (fLong) WalletTxToJSON(wtx, outgoing);
+                ret.push_back(outgoing);
+            }
+            CAmount value = send ? -output.nValue : output.nValue;
+            if (reward) {
+                const auto returned = std::min(value, principal);
+                principal -= returned;
+                value -= returned;
+                if (!value) continue;
+            }
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("address", addr);
+            entry.pushKV("category", reward ? (wtx.GetDepthInMainChain() < 1 ? "orphan" :
+                         wtx.GetBlocksToMaturity() > 0 ? "immature" : "generate") : send ? "send" : "receive");
+            entry.pushKV("amount", ValueFromAmount(value));
+            addLabel(entry, addr);
+            entry.pushKV("vout", int(i));
+            if (send && amounts.allInputsMine && !feeReported) {
+                entry.pushKV("fee", ValueFromAmount(amounts.fee));
+                feeReported = true;
+            }
+            if (fLong) WalletTxToJSON(wtx, entry);
+            ret.push_back(entry);
+        }
+        return;
+    }
 
     if (ListCoinStakeTransaction(pwallet, wtx, nMinDepth, fLong, ret, filter)) {
         return;
@@ -3157,12 +3891,12 @@ UniValue listtransactions(const JSONRPCRequest& request)
             "\nResult:\n"
             "[\n"
             "  {\n"
-            "    \"address\":\"pivxaddress\",    (string) The pivx address of the transaction.\n"
+            "    \"address\":\"olcaddress\",     (string) The CTEAM PQ address of the transaction.\n"
             "    \"category\":\"category\",      (string) The transaction category (send|receive|orphan|immature|generate).\n"
-            "    \"amount\": x.xxx,          (numeric) The amount in PIV. This is negative for the 'send' category, and positive\n"
+            "    \"amount\": x.xxx,          (numeric) The amount in CTEAM. This is negative for the 'send' category, and positive\n"
             "                                         for the 'receive' category,\n"
             "    \"vout\" : n,               (numeric) the vout value\n"
-            "    \"fee\": x.xxx,             (numeric) The amount of the fee in PIV. This is negative and only available for the \n"
+            "    \"fee\": x.xxx,             (numeric) The amount of the fee in CTEAM. This is negative and only available for the \n"
             "                                         'send' category of transactions.\n"
             "    \"confirmations\": n,     (numeric) The number of blockchain confirmations for the transaction. Available for 'send'\n"
             "                                         'receive' category of transactions. Negative confirmations indicate the\n"
@@ -3275,12 +4009,12 @@ UniValue listsinceblock(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"transactions\": [\n"
-            "    \"address\":\"pivxaddress\",    (string) The pivx address of the transaction. Not present for move transactions (category = move).\n"
+            "    \"address\":\"olcaddress\",     (string) The CTEAM PQ address of the transaction.\n"
             "    \"category\":\"send|receive\",     (string) The transaction category. 'send' has negative amounts, 'receive' has positive amounts.\n"
-            "    \"amount\": x.xxx,          (numeric) The amount in PIV. This is negative for the 'send' category, and for the 'move' category for moves \n"
+            "    \"amount\": x.xxx,          (numeric) The amount in CTEAM. This is negative for the 'send' category, and for the 'move' category for moves \n"
             "                                          outbound. It is positive for the 'receive' category, and for the 'move' category for inbound funds.\n"
             "    \"vout\" : n,               (numeric) the vout value\n"
-            "    \"fee\": x.xxx,             (numeric) The amount of the fee in PIV. This is negative and only available for the 'send' category of transactions.\n"
+            "    \"fee\": x.xxx,             (numeric) The amount of the fee in CTEAM. This is negative and only available for the 'send' category of transactions.\n"
             "    \"confirmations\": n,       (numeric) The number of confirmations for the transaction. Available for 'send' and 'receive' category of transactions.\n"
             "    \"bcconfirmations\" : n,             (numeric) DEPRECATED: Will be removed in a future release\n"
             "    \"blockhash\": \"hashvalue\",     (string) The block hash containing the transaction. Available for 'send' and 'receive' category of transactions.\n"
@@ -3366,7 +4100,7 @@ UniValue gettransaction(const JSONRPCRequest& request)
 
             "\nResult:\n"
             "{\n"
-            "  \"amount\" : x.xxx,        (numeric) The transaction amount in PIV\n"
+            "  \"amount\" : x.xxx,        (numeric) The transaction amount in CTEAM\n"
             "  \"confirmations\" : n,     (numeric) The number of confirmations\n"
             "  \"bcconfirmations\" : n,             (numeric) DEPRECATED: Will be removed in a future release\n"
             "  \"blockhash\" : \"hash\",  (string) The block hash\n"
@@ -3377,9 +4111,9 @@ UniValue gettransaction(const JSONRPCRequest& request)
             "  \"timereceived\" : ttt,    (numeric) The time received in seconds since epoch (1 Jan 1970 GMT)\n"
             "  \"details\" : [\n"
             "    {\n"
-            "      \"address\" : \"pivxaddress\",   (string) The pivx address involved in the transaction\n"
+            "      \"address\" : \"olcaddress\",    (string) The CTEAM PQ address involved in the transaction\n"
             "      \"category\" : \"send|receive\",    (string) The category, either 'send' or 'receive'\n"
-            "      \"amount\" : x.xxx                  (numeric) The amount in PIV\n"
+            "      \"amount\" : x.xxx                  (numeric) The amount in CTEAM\n"
             "      \"label\" : \"label\",              (string) A comment for the address/transaction, if any\n"
             "      \"vout\" : n,                       (numeric) the vout value\n"
             "    }\n"
@@ -3413,19 +4147,10 @@ UniValue gettransaction(const JSONRPCRequest& request)
     }
     const CWalletTx& wtx = it->second;
 
-    CAmount nCredit = wtx.GetCredit(filter);
-    CAmount nDebit = wtx.GetDebit(filter);
-    CAmount nNet = nCredit - nDebit;
-
-    if (wtx.IsCoinStake()) {
-        entry.pushKV("amount", ValueFromAmount(nNet));
-    } else {
-        CAmount nFee = (wtx.IsFromMe(filter) ? wtx.tx->GetValueOut() - nDebit : 0);
-        entry.pushKV("amount", ValueFromAmount(nNet - nFee));
-        if (wtx.IsFromMe(filter)) {
-            entry.pushKV("fee", ValueFromAmount(nFee));
-        }
-    }
+    const auto amounts = GetPQAmounts(*pwallet, wtx);
+    entry.pushKV("amount", ValueFromAmount(amounts.credit - amounts.debit - amounts.fee));
+    if (amounts.debit && amounts.allInputsMine && !wtx.IsCoinStake())
+        entry.pushKV("fee", ValueFromAmount(amounts.fee));
 
     WalletTxToJSON(wtx, entry);
 
@@ -3552,11 +4277,14 @@ UniValue keypoolrefill(const JSONRPCRequest& request)
 }
 
 
-static void LockWallet(CWallet* pWallet)
+static void LockWallet(CWallet* pWallet, int64_t deadline)
 {
-    LOCK(pWallet->cs_wallet);
-    pWallet->nRelockTime = 0;
-    pWallet->fWalletUnlockStaking = false;
+    {
+        LOCK(pWallet->cs_wallet);
+        if (!deadline || deadline != pWallet->nRelockTime) return;
+        pWallet->nRelockTime = 0;
+        pWallet->fWalletUnlockStaking = false;
+    }
     pWallet->Lock();
 }
 
@@ -3571,7 +4299,7 @@ UniValue walletpassphrase(const JSONRPCRequest& request)
         throw std::runtime_error(
             "walletpassphrase \"passphrase\" timeout ( staking_only )\n"
             "\nStores the wallet decryption key in memory for 'timeout' seconds.\n"
-            "This is needed prior to performing transactions related to private keys such as sending PIVs\n"
+            "This is needed prior to performing transactions related to private keys such as sending CTEAM\n"
 
             "\nArguments:\n"
             "1. \"passphrase\"     (string, required) The wallet passphrase\n"
@@ -3593,47 +4321,53 @@ UniValue walletpassphrase(const JSONRPCRequest& request)
             HelpExampleRpc("walletpassphrase", "\"my pass phrase\", 60"));
     }
 
-    LOCK2(cs_main, pwallet->cs_wallet);
-
-    if (request.fHelp)
-        return true;
-    if (!pwallet->IsCrypted())
-        throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletpassphrase was called.");
-
-    // Note that the walletpassphrase is stored in params[0] which is not mlock()ed
     SecureString strWalletPass;
-    strWalletPass.reserve(100);
-    // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
-    // Alternately, find a way to make request.params[0] mlock()'d to begin with.
-    strWalletPass = request.params[0].get_str().c_str();
-
     bool stakingOnly = false;
-    if (request.params.size() == 3)
-        stakingOnly = request.params[2].get_bool();
+    int64_t nSleepTime = 0;
+    {
+        LOCK2(cs_main, pwallet->cs_wallet);
 
-    if (!pwallet->IsLocked() && pwallet->fWalletUnlockStaking && stakingOnly)
-        throw JSONRPCError(RPC_WALLET_ALREADY_UNLOCKED, "Error: Wallet is already unlocked.");
+        if (request.fHelp)
+            return true;
+        if (!pwallet->IsCrypted())
+            throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletpassphrase was called.");
 
-    // Get the timeout
-    int64_t nSleepTime = request.params[1].get_int64();
-    // Timeout cannot be negative, otherwise it will relock immediately
-    if (nSleepTime < 0) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Timeout cannot be negative.");
-    }
-    // Clamp timeout
-    constexpr int64_t MAX_SLEEP_TIME = 100000000; // larger values trigger a macos/libevent bug?
-    if (nSleepTime > MAX_SLEEP_TIME) {
-        nSleepTime = MAX_SLEEP_TIME;
+        // Note that the walletpassphrase is stored in params[0] which is not mlock()ed
+        strWalletPass.reserve(100);
+        // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
+        // Alternately, find a way to make request.params[0] mlock()'d to begin with.
+        strWalletPass = request.params[0].get_str().c_str();
+
+        if (request.params.size() == 3)
+            stakingOnly = request.params[2].get_bool();
+
+        if (!pwallet->IsLocked() && pwallet->fWalletUnlockStaking && stakingOnly)
+            throw JSONRPCError(RPC_WALLET_ALREADY_UNLOCKED, "Error: Wallet is already unlocked.");
+
+        // Get the timeout
+        nSleepTime = request.params[1].get_int64();
+        // Timeout cannot be negative, otherwise it will relock immediately
+        if (nSleepTime < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Timeout cannot be negative.");
+        }
+        // Clamp timeout
+        constexpr int64_t MAX_SLEEP_TIME = 100000000; // larger values trigger a macos/libevent bug?
+        if (nSleepTime > MAX_SLEEP_TIME) {
+            nSleepTime = MAX_SLEEP_TIME;
+        }
     }
 
     if (!pwallet->Unlock(strWalletPass, stakingOnly))
         throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
 
-    pwallet->TopUpKeyPool();
+    {
+        LOCK2(cs_main, pwallet->cs_wallet);
+        if (!Params().SupportsPQ()) pwallet->TopUpKeyPool();
 
-    if (nSleepTime > 0) {
-        pwallet->nRelockTime = GetTime () + nSleepTime;
-        RPCRunLater (strprintf("lockwallet(%s)", pwallet->GetName()), std::bind (LockWallet, pwallet), nSleepTime);
+        pwallet->nRelockTime = nSleepTime ? GetTime() + nSleepTime : 0;
+        if (nSleepTime > 0) {
+            RPCRunLater (strprintf("lockwallet(%s)", pwallet->GetName()), std::bind(LockWallet, pwallet, pwallet->nRelockTime), nSleepTime);
+        }
     }
 
     return NullUniValue;
@@ -3660,12 +4394,13 @@ UniValue walletpassphrasechange(const JSONRPCRequest& request)
             HelpExampleCli("walletpassphrasechange", "\"old one\" \"new one\"") + HelpExampleRpc("walletpassphrasechange", "\"old one\", \"new one\""));
     }
 
-    LOCK2(cs_main, pwallet->cs_wallet);
-
     if (request.fHelp)
         return true;
-    if (!pwallet->IsCrypted())
-        throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletpassphrasechange was called.");
+    {
+        LOCK(pwallet->cs_wallet);
+        if (!pwallet->IsCrypted())
+            throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletpassphrasechange was called.");
+    }
 
     // TODO: get rid of these .c_str() calls by implementing SecureString::operator=(std::string)
     // Alternately, find a way to make request.params[0] mlock()'d to begin with.
@@ -3718,15 +4453,17 @@ UniValue walletlock(const JSONRPCRequest& request)
     // the user could have gotten from another RPC command prior to now
     pwallet->BlockUntilSyncedToCurrentChain();
 
-    LOCK2(cs_main, pwallet->cs_wallet);
+    {
+        LOCK2(cs_main, pwallet->cs_wallet);
 
-    if (request.fHelp)
-        return true;
-    if (!pwallet->IsCrypted())
-        throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletlock was called.");
+        if (request.fHelp)
+            return true;
+        if (!pwallet->IsCrypted())
+            throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an unencrypted wallet, but walletlock was called.");
+        pwallet->nRelockTime = 0;
+    }
 
     pwallet->Lock();
-    pwallet->nRelockTime = 0;
 
     return NullUniValue;
 }
@@ -3754,7 +4491,7 @@ UniValue encryptwallet(const JSONRPCRequest& request)
             "\nExamples:\n"
             "\nEncrypt you wallet\n" +
             HelpExampleCli("encryptwallet", "\"my pass phrase\"") +
-            "\nNow set the passphrase to use the wallet, such as for signing or sending PIVs\n" +
+            "\nNow set the passphrase to use the wallet, such as for signing or sending CTEAM\n" +
             HelpExampleCli("walletpassphrase", "\"my pass phrase\"") +
             "\nNow we can so something like sign\n" +
             HelpExampleCli("signmessage", "\"pivxaddress\" \"test message\"") +
@@ -3764,28 +4501,30 @@ UniValue encryptwallet(const JSONRPCRequest& request)
             HelpExampleRpc("encryptwallet", "\"my pass phrase\""));
     }
 
-    LOCK2(cs_main, pwallet->cs_wallet);
-
-    if (request.fHelp)
-        return true;
-    if (pwallet->IsCrypted())
-        throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an encrypted wallet, but encryptwallet was called.");
-
-    // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
-    // Alternately, find a way to make request.params[0] mlock()'d to begin with.
     SecureString strWalletPass;
-    strWalletPass.reserve(100);
-    strWalletPass = request.params[0].get_str().c_str();
+    {
+        LOCK(pwallet->cs_wallet);
 
-    if (strWalletPass.length() < 1)
-        throw std::runtime_error(
-            "encryptwallet <passphrase>\n"
-            "Encrypts the wallet with <passphrase>.");
+        if (request.fHelp)
+            return true;
+        if (pwallet->IsCrypted())
+            throw JSONRPCError(RPC_WALLET_WRONG_ENC_STATE, "Error: running with an encrypted wallet, but encryptwallet was called.");
+
+        // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
+        // Alternately, find a way to make request.params[0] mlock()'d to begin with.
+        strWalletPass.reserve(100);
+        strWalletPass = request.params[0].get_str().c_str();
+
+        if (strWalletPass.length() < 1)
+            throw std::runtime_error(
+                "encryptwallet <passphrase>\n"
+                "Encrypts the wallet with <passphrase>.");
+    }
 
     if (!pwallet->EncryptWallet(strWalletPass))
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, "Error: Failed to encrypt the wallet.");
 
-    return "wallet encrypted; The keypool has been flushed, you need to make a new backup.";
+    return "Wallet encrypted. Create and verify a new encrypted backup. Older plaintext backups still expose private keys. Secure or remove them after verification.";
 }
 
 UniValue listunspent(const JSONRPCRequest& request)
@@ -3833,7 +4572,7 @@ UniValue listunspent(const JSONRPCRequest& request)
                 "    \"label\" : \"label\",      (string) The associated label, or \"\" for the default label\n"
                 "    \"scriptPubKey\" : \"key\", (string) the script key\n"
                 "    \"redeemScript\" : \"key\", (string) the redeemscript key\n"
-                "    \"amount\" : x.xxx,         (numeric) the transaction amount in PIV\n"
+                "    \"amount\" : x.xxx,         (numeric) the transaction amount in CTEAM\n"
                 "    \"confirmations\" : n,      (numeric) The number of confirmations\n"
                 "    \"spendable\" : true|false  (boolean) Whether we have the private keys to spend this output\n"
                 "    \"solvable\" : xxx          (boolean) Whether we know how to spend this output, ignoring the lack of keys\n"
@@ -3996,11 +4735,11 @@ UniValue fundrawtransaction(const JSONRPCRequest& request)
             "     \"changePosition\"    (numeric, optional, default random) The index of the change output\n"
             "     \"includeWatching\"   (boolean, optional, default false) Also select inputs which are watch only\n"
             "     \"lockUnspents\"      (boolean, optional, default false) Lock selected unspent outputs\n"
-            "     \"feeRate\"           (numeric, optional, default 0=estimate) Set a specific feerate (PIV per KB)\n"
+            "     \"feeRate\"           (numeric, optional, default 0=estimate) Set a specific feerate (CTEAM per KB)\n"
             "     \"subtractFeeFromOutputs\" (array, optional) A json array of integers.\n"
             "                              The fee will be equally deducted from the amount of each specified output.\n"
             "                              The outputs are specified by their zero-based index, before any change output is added.\n"
-            "                              Those recipients will receive less PIV than you enter in their corresponding amount field.\n"
+            "                              Those recipients will receive less CTEAM than you enter in their corresponding amount field.\n"
             "                              If no outputs are specified here, the sender pays the fee.\n"
             "                                  [vout_index,...]\n"
             "   }\n"
@@ -4118,218 +4857,53 @@ UniValue fundrawtransaction(const JSONRPCRequest& request)
 
 UniValue lockunspent(const JSONRPCRequest& request)
 {
-    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
-
-    if (!EnsureWalletIsAvailable(pwallet, request.fHelp))
-        return NullUniValue;
-
-    if (request.fHelp || request.params.size() < 2 || request.params.size() > 3)
-        throw std::runtime_error(
-            "lockunspent unlock transparent [{\"txid\":\"txid\",\"vout\":n},...]\n"
-            "\nUpdates list of temporarily unspendable outputs.\n"
-            "Temporarily lock (unlock=false) or unlock (unlock=true) specified transparent (transparent=true) or shielded (transparent=false) transaction outputs.\n"
-            "A locked transaction output will not be chosen by automatic coin selection, when spending PIVs.\n"
-            "Locks are stored in memory only. Nodes start with zero locked outputs, and the locked output list\n"
-            "is always cleared (by virtue of process exit) when a node stops or fails.\n"
-            "Also see the listunspent call\n"
-
-            "\nArguments:\n"
-            "1. unlock            (boolean, required) Whether to unlock (true) or lock (false) the specified transactions\n"
-            "2. transparent       (boolean, required) Whether the given transaction outputs are transparent (true) or shielded (false)\n"
-            "2. \"transactions\"  (string, required) A json array of objects. Each object the txid (string) vout (numeric)\n"
-            "     [           (json array of json objects)\n"
-            "       {\n"
-            "         \"txid\":\"id\",    (string) The transaction id\n"
-            "         \"vout\": n         (numeric) The output number\n"
-            "       }\n"
-            "       ,...\n"
-            "     ]\n"
-
-            "\nResult:\n"
-            "true|false    (boolean) Whether the command was successful or not\n"
-
-            "\nExamples:\n"
-            "\nList the unspent transactions\n" +
-            HelpExampleCli("listunspent", "") +
-            "\nLock an unspent transaction\n" +
-            HelpExampleCli("lockunspent", "false true \"[{\\\"txid\\\":\\\"a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0\\\",\\\"vout\\\":1}]\"") +
-            "\nList the locked transactions\n" +
-            HelpExampleCli("listlockunspent", "") +
-            "\nUnlock the transaction again\n" +
-            HelpExampleCli("lockunspent", "true true \"[{\\\"txid\\\":\\\"a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0\\\",\\\"vout\\\":1}]\"") +
-            "\nAs a json rpc call\n" +
-            HelpExampleRpc("lockunspent", "false false, \"[{\\\"txid\\\":\\\"a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0\\\",\\\"vout\\\":1}]\""));
-
-    // Make sure the results are valid at least up to the most recent block
-    // the user could have gotten from another RPC command prior to now
-    pwallet->BlockUntilSyncedToCurrentChain();
-
-    LOCK2(cs_main, pwallet->cs_wallet);
-
-    if (request.params.size() == 2)
-        RPCTypeCheck(request.params, {UniValue::VBOOL, UniValue::VBOOL});
-    else
-        RPCTypeCheck(request.params, {UniValue::VBOOL, UniValue::VBOOL, UniValue::VARR});
-
-    bool fUnlock = request.params[0].get_bool();
-    bool transparent = request.params[1].get_bool();
-
-    if (request.params.size() == 2) {
-        if (fUnlock) transparent ? pwallet->UnlockAllCoins() : pwallet->UnlockAllNotes();
+    CWallet* wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.empty() || request.params.size() > 2)
+        throw std::runtime_error("lockunspent unlock ( [{\"txid\":\"hex\",\"vout\":n},...] )\n"
+                                 "Temporarily exclude PQ outputs from spending. Use true without outputs to unlock all.");
+    wallet->BlockUntilSyncedToCurrentChain();
+    LOCK2(cs_main, wallet->cs_wallet);
+    const bool unlock = request.params[0].get_bool();
+    if (request.params.size() == 1) {
+        if (!unlock) throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify outputs to lock");
+        wallet->UnlockAllCoins();
         return true;
     }
-
-    UniValue output_request = request.params[2].get_array();
-
-    // Create and validate the COutPoints first.
-    std::vector<COutPoint> outputs;
-    std::vector<SaplingOutPoint> saplingOutputs;
-    transparent ? outputs.reserve(output_request.size()) : saplingOutputs.reserve(output_request.size());
-
-    for (unsigned int idx = 0; idx < output_request.size(); idx++) {
-        const UniValue& output = output_request[idx];
-        if (!output.isObject())
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected object");
-        const UniValue& o = output.get_obj();
-
-        RPCTypeCheckObj(o,
-            {
-                {"txid", UniValueType(UniValue::VSTR)},
-                {"vout", UniValueType(UniValue::VNUM)},
-            });
-
-        const uint256 txid(ParseHashO(o, "txid"));
-
-        const int nOutput = find_value(o, "vout").get_int();
-        if (nOutput < 0) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout must be positive");
-        }
-
-        bool is_locked = false;
-
-        const auto it = pwallet->mapWallet.find(txid);
-        if (it == pwallet->mapWallet.end()) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, unknown transaction");
-        }
-
-        const CWalletTx& wtx = it->second;
-        if (transparent) {
-            const COutPoint outpt(txid, nOutput);
-            if (outpt.n >= wtx.tx->vout.size()) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout index out of bounds");
-            }
-
-            if (pwallet->IsSpent(outpt.hash, outpt.n)) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected unspent output");
-            }
-            is_locked = pwallet->IsLockedCoin(outpt.hash, outpt.n);
-        } else {
-            const SaplingOutPoint op(txid, nOutput);
-            if (op.n >= wtx.tx->sapData->vShieldedOutput.size()) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, vout index out of bounds");
-            }
-            if (pwallet->IsSaplingSpent(op)) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected unspent output");
-            }
-            is_locked = pwallet->IsLockedNote(op);
-        }
-
-        if (fUnlock && !is_locked) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, expected locked output");
-        }
-
-        if (!fUnlock && is_locked) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, output already locked");
-        }
-
-        transparent ? outputs.push_back(COutPoint(txid, nOutput)) : saplingOutputs.push_back(SaplingOutPoint(txid, nOutput));
+    std::set<COutPoint> outputs;
+    const auto& requested = request.params[1].get_array();
+    for (const auto& output : requested.getValues()) {
+        const auto txid = ParseHashO(output, "txid");
+        const int n = find_value(output, "vout").get_int();
+        const auto it = wallet->mapWallet.find(txid);
+        const COutPoint out(txid, n);
+        if (it == wallet->mapWallet.end() || n < 0 || out.n >= it->second.tx->vout.size() ||
+            !wallet->IsPQMine(it->second.tx->vout[n]) || (!unlock && wallet->IsSpent(out)) ||
+            wallet->IsLockedCoin(txid, n) != unlock || !outputs.insert(out).second)
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid PQ output or lock state");
     }
-
-    // Atomically set (un)locked status for the outputs.
-    for (const COutPoint& outpt : outputs) {
-        if (fUnlock) pwallet->UnlockCoin(outpt);
-        else pwallet->LockCoin(outpt);
+    for (const auto& out : outputs) {
+        if (unlock) wallet->UnlockCoin(out);
+        else wallet->LockCoin(out);
     }
-
-    for (const SaplingOutPoint& op : saplingOutputs) {
-        if (fUnlock) pwallet->UnlockNote(op);
-        else
-            pwallet->LockNote(op);
-    }
-
     return true;
 }
 
 UniValue listlockunspent(const JSONRPCRequest& request)
 {
-    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
-
-    if (!EnsureWalletIsAvailable(pwallet, request.fHelp))
-        return NullUniValue;
-
-    if (request.fHelp || request.params.size() > 0)
-        throw std::runtime_error(
-            "listlockunspent\n"
-            "\nReturns list of temporarily unspendable outputs.\n"
-            "See the lockunspent call to lock and unlock transactions for spending.\n"
-
-            "\nResult:\n"
-            "{\n"
-            "  \"transparent\": [                 (array of json objects)\n"
-            "     {\n"
-            "       \"txid\": \"transactionid\"     (string) The transaction id locked\n"
-            "       \"vout\": n                   (numeric) The vout value\n"
-            "     },\n"
-            "     ...\n"
-            "   ],\n"
-            "  \"shielded\": [                    (array of json objects)\n"
-            "     {\n"
-            "       \"txid\": \"transactionid\"     (string) The transaction id locked\n"
-            "       \"vShieldedOutput\": n        (numeric) The vout value\n"
-            "     },\n"
-            "     ...\n"
-            "   ],\n"
-            "}\n"
-
-            "\nExamples:\n"
-            "\nList the unspent transactions\n" +
-            HelpExampleCli("listunspent", "") +
-            "\nLock an unspent transaction\n" +
-            HelpExampleCli("lockunspent", "false true \"[{\\\"txid\\\":\\\"a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0\\\",\\\"vout\\\":1}]\"") +
-            "\nList the locked transactions\n" +
-            HelpExampleCli("listlockunspent", "") +
-            "\nUnlock the transaction again\n" +
-            HelpExampleCli("lockunspent", "true true \"[{\\\"txid\\\":\\\"a08e6907dbbd3d809776dbfc5d82e371b764ed838b5655e72f463568df1aadf0\\\",\\\"vout\\\":1}]\"") +
-            "\nAs a json rpc call\n" +
-            HelpExampleRpc("listlockunspent", ""));
-
-    LOCK2(cs_main, pwallet->cs_wallet);
-
-
-    UniValue ret(UniValue::VOBJ);
-    UniValue transparent(UniValue::VARR);
-    UniValue shielded(UniValue::VARR);
-
-    std::set<COutPoint> vOutpts = pwallet->ListLockedCoins();
-    for (const COutPoint& outpt : vOutpts) {
-        UniValue o(UniValue::VOBJ);
-
-        o.pushKV("txid", outpt.hash.GetHex());
-        o.pushKV("vout", (int)outpt.n);
-        transparent.push_back(o);
+    CWallet* wallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(wallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("listlockunspent\nList manually locked PQ outputs.");
+    LOCK(wallet->cs_wallet);
+    UniValue result(UniValue::VARR);
+    for (const auto& out : wallet->ListLockedCoins()) {
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("txid", out.hash.GetHex());
+        entry.pushKV("vout", int(out.n));
+        result.push_back(entry);
     }
-
-    std::set<SaplingOutPoint> sOps = pwallet->ListLockedNotes();
-    for (const SaplingOutPoint& op : sOps) {
-        UniValue o(UniValue::VOBJ);
-
-        o.pushKV("txid", op.hash.GetHex());
-        o.pushKV("vShieldedOutput", (int)op.n);
-        shielded.push_back(o);
-    }
-    ret.pushKV("transparent", transparent);
-    ret.pushKV("shielded", shielded);
-    return ret;
+    return result;
 }
 
 UniValue settxfee(const JSONRPCRequest& request)
@@ -4345,7 +4919,7 @@ UniValue settxfee(const JSONRPCRequest& request)
             "\nSet the transaction fee per kB.\n"
 
             "\nArguments:\n"
-            "1. amount         (numeric, required) The transaction fee in PIV/kB rounded to the nearest 0.00000001\n"
+            "1. amount         (numeric, required) The transaction fee in CTEAM/kB rounded to the nearest 0.00000001\n"
 
             "\nResult\n"
             "true|false        (boolean) Returns true if successful\n"
@@ -4379,22 +4953,18 @@ UniValue getwalletinfo(const JSONRPCRequest& request)
             "{\n"
             "  \"walletname\": xxxxx,                     (string) the wallet name\n"
             "  \"walletversion\": xxxxx,                  (numeric) the wallet version\n"
-            "  \"balance\": xxxxxxx,                      (numeric) the total PIV balance of the wallet (cold balance excluded)\n"
-            "  \"delegated_balance\": xxxxx,              (numeric) the PIV balance held in P2CS (cold staking) contracts\n"
-            "  \"cold_staking_balance\": xx,              (numeric) the PIV balance held in cold staking addresses\n"
-            "  \"unconfirmed_balance\": xxx,              (numeric) the total unconfirmed balance of the wallet in PIV\n"
-            "  \"immature_delegated_balance\": xxxxxx,    (numeric) the delegated immature balance of the wallet in PIV\n"
-            "  \"immature_cold_staking_balance\": xxxxxx, (numeric) the cold-staking immature balance of the wallet in PIV\n"
-            "  \"immature_balance\": xxxxxx,              (numeric) the total immature balance of the wallet in PIV\n"
+            "  \"balance\": xxxxxxx,                      (numeric) the total CTEAM balance of the wallet (cold balance excluded)\n"
+            "  \"unconfirmed_balance\": xxx,              (numeric) the total unconfirmed balance of the wallet in CTEAM\n"
+            "  \"immature_balance\": xxxxxx,              (numeric) the total immature balance of the wallet in CTEAM\n"
             "  \"txcount\": xxxxxxx,                      (numeric) the total number of transactions in the wallet\n"
             "  \"autocombine_enabled\": true|false,       (boolean) true if autocombine is enabled, otherwise false\n"
-            "  \"autocombine_threshold\": x.xxx,          (numeric) the current autocombine threshold in PIV\n"
+            "  \"autocombine_threshold\": x.xxx,          (numeric) the current autocombine threshold in CTEAM\n"
             "  \"keypoololdest\": xxxxxx,                 (numeric) the timestamp (seconds since GMT epoch) of the oldest pre-generated key in the key pool\n"
             "  \"keypoolsize\": xxxx,                     (numeric) how many new keys are pre-generated (only counts external keys)\n"
             "  \"keypoolsize_hd_internal\": xxxx,         (numeric) how many new keys are pre-generated for internal use (used for change outputs, only appears if the wallet is using this feature, otherwise external keys are used)\n"
             "  \"keypoolsize_hd_staking\": xxxx,          (numeric) how many new keys are pre-generated for staking use (used for staking contracts, only appears if the wallet is using this feature)\n"
             "  \"unlocked_until\": ttt,                   (numeric) the timestamp in seconds since epoch (midnight Jan 1 1970 GMT) that the wallet is unlocked for transfers, or 0 if the wallet is locked\n"
-            "  \"paytxfee\": x.xxxx                       (numeric) the transaction fee configuration, set in PIV/kB\n"
+            "  \"paytxfee\": x.xxxx                       (numeric) the transaction fee configuration, set in CTEAM/kB\n"
             "  \"hdseedid\": \"<hash160>\"                (string, optional) the Hash160 of the HD seed (only present when HD is enabled)\n"
             "  \"last_processed_block\": xxxxx,          (numeric) the last block processed block height\n"
             "}\n"
@@ -4411,15 +4981,14 @@ UniValue getwalletinfo(const JSONRPCRequest& request)
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("walletname", pwallet->GetName());
     obj.pushKV("walletversion", pwallet->GetVersion());
-    obj.pushKV("balance", ValueFromAmount(pwallet->GetAvailableBalance()));
-    obj.pushKV("delegated_balance", ValueFromAmount(pwallet->GetDelegatedBalance()));
-    obj.pushKV("cold_staking_balance", ValueFromAmount(pwallet->GetColdStakingBalance()));
-    obj.pushKV("unconfirmed_balance", ValueFromAmount(pwallet->GetUnconfirmedBalance()));
-    obj.pushKV("immature_balance",    ValueFromAmount(pwallet->GetImmatureBalance()));
-    obj.pushKV("immature_delegated_balance",    ValueFromAmount(pwallet->GetImmatureDelegatedBalance()));
-    obj.pushKV("immature_cold_staking_balance",    ValueFromAmount(pwallet->GetImmatureColdStakingBalance()));
+    obj.pushKV("pqhd", pwallet->HasPQHD());
+    const auto pq_balance = Params().SupportsPQ() ? pwallet->GetPQBalance() : CWallet::Balance{};
+    obj.pushKV("balance", ValueFromAmount(Params().SupportsPQ() ? pq_balance.m_mine_trusted : pwallet->GetAvailableBalance()));
+    obj.pushKV("unconfirmed_balance", ValueFromAmount(Params().SupportsPQ() ? pq_balance.m_mine_untrusted_pending : pwallet->GetUnconfirmedBalance()));
+    obj.pushKV("immature_balance", ValueFromAmount(Params().SupportsPQ() ? pq_balance.m_mine_immature : pwallet->GetImmatureBalance()));
     obj.pushKV("txcount", (int)pwallet->mapWallet.size());
 
+    obj.pushKV("locked_balance", ValueFromAmount(pq_balance.m_pq_locked));
     // Autocombine settings
     obj.pushKV("autocombine_enabled", pwallet->fCombineDust);
     obj.pushKV("autocombine_threshold", ValueFromAmount(pwallet->nAutoCombineThreshold));
@@ -4495,13 +5064,13 @@ UniValue getstakingstatus(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"staking_status\": true|false,      (boolean) whether the wallet is staking or not\n"
-            "  \"staking_enabled\": true|false,     (boolean) whether staking is enabled/disabled in pivx.conf\n"
-            "  \"coldstaking_enabled\": true|false, (boolean) whether cold-staking is enabled/disabled in pivx.conf\n"
+            "  \"staking_state\": state,           (string) active, waiting or the current reason staking is paused\n"
+            "  \"staking_enabled\": true|false,     (boolean) whether staking is enabled/disabled in cteamcoin.conf\n"
             "  \"haveconnections\": true|false,     (boolean) whether network connections are present\n"
-            "  \"mnsync\": true|false,              (boolean) whether the required masternode/spork data is synced\n"
+            "  \"mnsync\": true|false,              (boolean) whether required masternode payment data is available\n"
             "  \"walletunlocked\": true|false,      (boolean) whether the wallet is unlocked\n"
             "  \"stakeablecoins\": n                (numeric) number of stakeable UTXOs\n"
-            "  \"stakingbalance\": d                (numeric) PIV value of the stakeable coins (minus reserve balance, if any)\n"
+            "  \"stakingbalance\": d                (numeric) CTEAM value of the stakeable coins (minus reserve balance, if any)\n"
             "  \"stakesplitthreshold\": d           (numeric) value of the current threshold for stake split\n"
             "  \"lastattempt_age\": n               (numeric) seconds since last stake attempt\n"
             "  \"lastattempt_depth\": n             (numeric) depth of the block on top of which the last stake attempt was made\n"
@@ -4518,15 +5087,16 @@ UniValue getstakingstatus(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_IN_WARMUP, "Try again after active chain is loaded");
 
     const bool fHaveConnections = HasUsableStakingPeerConnection();
-    const bool fPaymentDataReady = HasRequiredStakingPaymentData();
+    const std::string state = GetStakingState(pwallet);
+    const bool fPaymentDataReady = CanBuildRequiredMasternodePayment(WITH_LOCK(cs_main, return chainActive.Tip();));
     {
         LOCK2(cs_main, &pwallet->cs_wallet);
         UniValue obj(UniValue::VOBJ);
-        const bool fStakingEnabled = gArgs.GetBoolArg("-staking", DEFAULT_STAKING);
-        obj.pushKV("staking_status", fStakingEnabled && fHaveConnections && fPaymentDataReady && !pwallet->IsLocked() && pwallet->pStakerStatus->IsActive());
+        const bool fStakingEnabled = gArgs.GetBoolArg("-staking", !Params().IsRegTestNet() && DEFAULT_STAKING);
+        obj.pushKV("staking_status", state == "active");
+        obj.pushKV("staking_state", state);
         obj.pushKV("staking_enabled", fStakingEnabled);
-        bool fColdStaking = gArgs.GetBoolArg("-coldstaking", true);
-        obj.pushKV("coldstaking_enabled", fColdStaking);
+        constexpr bool fColdStaking = false;
         obj.pushKV("haveconnections", fHaveConnections);
         obj.pushKV("mnsync", fPaymentDataReady);
         obj.pushKV("walletunlocked", !pwallet->IsLocked());
@@ -4558,14 +5128,12 @@ UniValue setstakesplitthreshold(const JSONRPCRequest& request)
         throw std::runtime_error(
             "setstakesplitthreshold value\n\n"
             "This will set the stake-split threshold value.\n"
-            "Whenever a successful stake is found, the stake amount is split across as many outputs (each with a value\n"
-            "higher than the threshold) as possible.\n"
-            "E.g. If the coinstake input + the block reward is 2000, and the split threshold is 499, the corresponding\n"
-            "coinstake transaction will have 4 outputs (of 500 PIV each)."
+            "Whenever a successful stake is found, the stake amount is split into two outputs if each half\n"
+            "is higher than the threshold. PQ coinstakes allow at most two payment outputs.\n"
             + HelpRequiringPassphrase(pwallet) + "\n"
 
             "\nArguments:\n"
-            "1. value                   (numeric, required) Threshold value (in PIV).\n"
+            "1. value                   (numeric, required) Threshold value (in CTEAM).\n"
             "                                     Set to 0 to disable stake-splitting\n"
             "                                     If > 0, it must be >= " + FormatMoney(CWallet::minStakeSplitThreshold) + "\n"
 
@@ -4632,7 +5200,7 @@ UniValue setautocombinethreshold(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"enabled\": true|false,      (boolean) true if auto-combine is enabled, otherwise false\n"
-            "  \"threshold\": n.nnn,         (numeric) auto-combine threshold in PIV\n"
+            "  \"threshold\": n.nnn,         (numeric) auto-combine threshold in CTEAM\n"
             "  \"frequency\": n.nnn,         (numeric) auto-combine frequency in blocks\n"
             "  \"saved\": true|false         (boolean) true if setting was saved to the database, otherwise false\n"
             "}\n"
@@ -4698,7 +5266,7 @@ UniValue getautocombinethreshold(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"enabled\": true|false,        (boolean) true if auto-combine is enabled, otherwise false\n"
-            "  \"threshold\": n.nnn            (numeric) the auto-combine threshold amount in PIV\n"
+            "  \"threshold\": n.nnn            (numeric) the auto-combine threshold amount in CTEAM\n"
             "  \"frequency\": n.nnn            (numeric) the auto-combine frequency in blocks\n"
             "}\n"
 
@@ -4830,7 +5398,30 @@ UniValue rescanblockchain(const JSONRPCRequest& request)
     return response;
 }
 
-extern UniValue abortrescan(const JSONRPCRequest& request); // in rpcdump.cpp
+UniValue abortrescan(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp))
+        return NullUniValue;
+
+    if (request.fHelp || request.params.size() > 0)
+        throw std::runtime_error(
+                "abortrescan\n"
+                "\nStops current wallet rescan triggered e.g. by an importprivkey call.\n"
+                "\nExamples:\n"
+                "\nImport a private key\n"
+                + HelpExampleCli("importprivkey", "\"mykey\"") +
+                "\nAbort the running wallet rescan\n"
+                + HelpExampleCli("abortrescan", "") +
+                "\nAs a JSON-RPC call\n"
+                + HelpExampleRpc("abortrescan", "")
+        );
+
+    if (!pwallet->IsScanning() || pwallet->IsAbortingRescan()) return false;
+    pwallet->AbortRescan();
+    return true;
+}
 extern UniValue dumpprivkey(const JSONRPCRequest& request); // in rpcdump.cpp
 extern UniValue importprivkey(const JSONRPCRequest& request);
 extern UniValue importaddress(const JSONRPCRequest& request);
@@ -4850,85 +5441,45 @@ extern UniValue exportsaplingviewingkey(const JSONRPCRequest& request);
 static const CRPCCommand commands[] =
 { //  category              name                        actor (function)           okSafe argNames
   //  --------------------- ------------------------    -----------------------    ------ --------
-    { "wallet",             "getaddressinfo",           &getaddressinfo,           true,  {"address"} },
-    { "wallet",             "setautocombinethreshold",  &setautocombinethreshold,  false, {"enable","threshold"} },
-    { "wallet",             "getautocombinethreshold",  &getautocombinethreshold,  false, {} },
     { "wallet",             "abandontransaction",       &abandontransaction,       false, {"txid"} },
     { "wallet",             "abortrescan",              &abortrescan,              false, {} },
-    { "wallet",             "addmultisigaddress",       &addmultisigaddress,       true,  {"nrequired","keys","label"} },
     { "wallet",             "backupwallet",             &backupwallet,             true,  {"destination"} },
-    { "wallet",             "delegatestake",            &delegatestake,            false, {"staking_addr","amount","owner_addr","ext_owner","include_delegated","from_shield","force"} },
-    { "wallet",             "dumpprivkey",              &dumpprivkey,              true,  {"address"} },
-    { "wallet",             "dumpwallet",               &dumpwallet,               true,  {"filename"} },
     { "wallet",             "encryptwallet",            &encryptwallet,            true,  {"passphrase"} },
-    { "wallet",             "fundrawtransaction",       &fundrawtransaction,       false, {"hexstring","options"} },
     { "wallet",             "getbalance",               &getbalance,               false, {"minconf","include_watchonly","include_delegated","include_shield"} },
-    { "wallet",             "getcoldstakingbalance",    &getcoldstakingbalance,    false, {} },
-    { "wallet",             "getdelegatedbalance",      &getdelegatedbalance,      false, {} },
-    { "wallet",             "upgradewallet",            &upgradewallet,            true,  {} },
-    { "wallet",             "sethdseed",                &sethdseed,                true,  {"newkeypool","seed"} },
-    { "wallet",             "getnewaddress",            &getnewaddress,            true,  {"label"} },
-    { "wallet",             "getnewexchangeaddress",    &getnewexchangeaddress,    true,  {"label"} },
-    { "wallet",             "getnewstakingaddress",     &getnewstakingaddress,     true,  {"label"}  },
-    { "wallet",             "getrawchangeaddress",      &getrawchangeaddress,      true,  {} },
-    { "wallet",             "getreceivedbyaddress",     &getreceivedbyaddress,     false, {"address","minconf"} },
+    { "wallet",             "setuppqhd",              &setuppqhd,              true,  {"action", "phrase_file", "gap"} },
+    { "wallet",             "getnewpqaddress",          &getnewpqaddress,          true,  {"backup_destination"} },
+    { "wallet",             "createpqoperator",         &createpqoperator,         true,  {"backup_destination"} },
+    { "wallet",             "listpqoperators",          &listpqoperators,          true,  {} },
+    { "wallet",             "exportpqoperator",         &exportpqoperator,         true,  {"publickey", "credential_directory"} },
+    { "wallet",             "sendpqmasternode",         &sendpqmasternode,         true,  {"action", "options", "backup_destination"} },
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    { "hidden",             "walletshieldedexperiment", &walletshieldedexperiment, true, {"action", "options"} },
+    { "hidden",             "signshieldedexperiment",   &signshieldedexperiment,   true, {"hexstring"} },
+#endif
+    { "wallet",             "listpqaddresses",          &listpqaddresses,          true,  {} },
+    { "wallet",             "consolidatepqutxos",       &consolidatepqutxos,       true,  {} },
+    { "wallet",             "listpqunspent",             &listpqunspent,             true,  {} },
+    { "wallet",             "sendpqmany",                &SendPQPayment,             false, {"amounts", "backup_destination", "selected_inputs"} },
+    { "wallet",             "sendpqtoaddress",           &sendpqtoaddress,           false, {"address", "amount", "backup_destination", "selected_inputs"} },
     { "wallet",             "gettransaction",           &gettransaction,           false, {"txid","include_watchonly"} },
     { "wallet",             "getstakesplitthreshold",   &getstakesplitthreshold,   false, {} },
     { "wallet",             "getunconfirmedbalance",    &getunconfirmedbalance,    false, {} },
     { "wallet",             "getwalletinfo",            &getwalletinfo,            false, {} },
     { "wallet",             "getstakingstatus",         &getstakingstatus,         false, {} },
-    { "wallet",             "importprivkey",            &importprivkey,            true,  {"privkey","label","rescan","is_staking_address"} },
-    { "wallet",             "importwallet",             &importwallet,             true,  {"filename"} },
-    { "wallet",             "importaddress",            &importaddress,            true,  {"address","label","rescan","p2sh"} },
-    { "wallet",             "importpubkey",             &importpubkey,             true,  {"pubkey","label","rescan"} },
-    { "wallet",             "importmulti",              &importmulti,              true,  {"requests","options"} },
-    { "wallet",             "keypoolrefill",            &keypoolrefill,            true,  {"newsize"} },
-    { "wallet",             "listaddressgroupings",     &listaddressgroupings,     false, {} },
-    { "wallet",             "listdelegators",           &listdelegators,           false, {"blacklist"} },
-    { "wallet",             "liststakingaddresses",     &liststakingaddresses,     false, {} },
-    { "wallet",             "listcoldutxos",            &listcoldutxos,            false, {"not_whitelisted"} },
     { "wallet",             "listlockunspent",          &listlockunspent,          false, {} },
-    { "wallet",             "listreceivedbyaddress",    &listreceivedbyaddress,    false, {"minconf","include_empty","include_watchonly","filter"} },
     { "wallet",             "listsinceblock",           &listsinceblock,           false, {"blockhash","target_confirmations","include_watchonly"} },
     { "wallet",             "listtransactions",         &listtransactions,         false, {"dummy","count","from","include_watchonly","include_delegated","include_cold"} },
-    { "wallet",             "listunspent",              &listunspent,              false, {"minconf","maxconf","addresses","watchonly_config","query_options","include_unsafe" } },
     { "wallet",             "listwallets",              &listwallets,              true,  {} },
-    { "wallet",             "lockunspent",              &lockunspent,              true,  {"unlock", "transparent", "transactions"} },
-    { "wallet",             "rawdelegatestake",         &rawdelegatestake,         false, {"staking_addr","amount","owner_addr","ext_owner","include_delegated","from_shield","force"} },
-    { "wallet",             "sendmany",                 &sendmany,                 false, {"dummy","amounts","minconf","comment","include_delegated","subtract_fee_from"} },
-    { "wallet",             "sendtoaddress",            &sendtoaddress,            false, {"address","amount","comment","comment-to","subtract_fee"} },
-    { "wallet",             "settxfee",                 &settxfee,                 true,  {"amount"} },
+    { "wallet",             "lockunspent",              &lockunspent,              true,  {"unlock", "transactions"} },
     { "wallet",             "setstakesplitthreshold",   &setstakesplitthreshold,   false, {"value"} },
-    { "wallet",             "signmessage",              &signmessage,              true,  {"address","message"} },
     { "wallet",             "walletlock",               &walletlock,               true,  {} },
     { "wallet",             "walletpassphrasechange",   &walletpassphrasechange,   true,  {"oldpassphrase","newpassphrase"} },
     { "wallet",             "walletpassphrase",         &walletpassphrase,         true,  {"passphrase","timeout","staking_only"} },
     { "wallet",             "rescanblockchain",         &rescanblockchain,         true,  {"start_height","stop_height"} },
-    { "wallet",             "delegatoradd",             &delegatoradd,             true,  {"address","label"} },
-    { "wallet",             "delegatorremove",          &delegatorremove,          true,  {"address"} },
-    { "wallet",             "bip38encrypt",             &bip38encrypt,             true,  {"address","passphrase"} },
-    { "wallet",             "bip38decrypt",             &bip38decrypt,             true,  {"encrypted_key","passphrase"} },
 
     /** Sapling functions */
-    { "wallet",             "getnewshieldaddress",           &getnewshieldaddress,            true,  {"label"} },
-    { "wallet",             "listshieldaddresses",           &listshieldaddresses,            false, {"include_watchonly"} },
-    { "wallet",             "exportsaplingkey",              &exportsaplingkey,               true,  {"shield_addr"} },
-    { "wallet",             "importsaplingkey",              &importsaplingkey,               true,  {"key","rescan","height"} },
-    { "wallet",             "importsaplingviewingkey",       &importsaplingviewingkey,        true,  {"vkey","rescan","height"}  },
-    { "wallet",             "exportsaplingviewingkey",       &exportsaplingviewingkey,        true,  {"shield_addr"} },
-    { "wallet",             "getshieldbalance",              &getshieldbalance,               false, {"address","minconf","include_watchonly"} },
-    { "wallet",             "listshieldunspent",             &listshieldunspent,              false, {"minconf","maxconf","include_watchonly","addresses"} },
-    { "wallet",             "rawshieldsendmany",             &rawshieldsendmany,              false, {"fromaddress","amounts","minconf","fee"} },
-    { "wallet",             "shieldsendmany",                &shieldsendmany,                 false, {"fromaddress","amounts","minconf","fee","subtract_fee_from"} },
-    { "wallet",             "listreceivedbyshieldaddress",   &listreceivedbyshieldaddress,    false, {"address","minconf"} },
-    { "wallet",             "viewshieldtransaction",         &viewshieldtransaction,          false, {"txid"} },
-    { "wallet",             "getsaplingnotescount",          &getsaplingnotescount,           false, {"minconf"} },
 
     /** Label functions (to replace non-balance account functions) */
-    { "wallet",             "getaddressesbylabel",      &getaddressesbylabel,      true,  {"label"} },
-    { "wallet",             "getreceivedbylabel",       &getreceivedbylabel,       false, {"label","minconf"} },
-    { "wallet",             "listlabels",               &listlabels,               false, {"purpose"} },
-    { "wallet",             "listreceivedbylabel",      &listreceivedbylabel,      false, {"minconf","include_empty","include_watchonly"} },
     { "wallet",             "setlabel",                 &setlabel,                 true,  {"address","label"} },
 };
 // clang-format on
@@ -4938,7 +5489,22 @@ void RegisterWalletRPCCommands(CRPCTable &tableRPC)
     if (gArgs.GetBoolArg("-disablewallet", false)) {
         return;
     }
+    static const std::set<std::string> pqOnlyCommands{
+        "abandontransaction", "abortrescan", "backupwallet", "encryptwallet",
+        "setuppqhd", "getnewpqaddress", "createpqoperator", "listpqoperators", "exportpqoperator", "sendpqmasternode", "getstakingstatus", "gettransaction", "getwalletinfo",
+        "getbalance", "getunconfirmedbalance", "getstakesplitthreshold", "setstakesplitthreshold",
+        "listtransactions", "listsinceblock", "lockunspent", "listlockunspent",
+        "setlabel", "listpqaddresses", "listpqunspent", "consolidatepqutxos", "listwallets", "rescanblockchain",
+        "sendpqtoaddress", "sendpqmany", "walletlock", "walletpassphrase", "walletpassphrasechange"
+    };
     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++) {
+        if (!pqOnlyCommands.count(commands[vcidx].name)) continue;
         tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
     }
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (pqshwallet::Available()) {
+        for (const auto& command : commands)
+            if (command.name == "signshieldedexperiment" || command.name == "walletshieldedexperiment") tableRPC.appendCommand(command.name, &command);
+    }
+#endif
 }

@@ -90,6 +90,7 @@ class PivxTestFramework():
     def __init__(self):
         """Sets test framework defaults. Do not override this method. Instead, override the set_test_params() method"""
         self.setup_clean_chain = False
+        self.chain = "regtest"
         self.nodes = []
         self.network_thread = None
         self.mocktime = 0
@@ -105,11 +106,11 @@ class PivxTestFramework():
 
         parser = optparse.OptionParser(usage="%prog [options]")
         parser.add_option("--nocleanup", dest="nocleanup", default=False, action="store_true",
-                          help="Leave pivxds and test.* datadir on exit or error")
+                          help="Leave organiclifeds and test.* datadir on exit or error")
         parser.add_option("--noshutdown", dest="noshutdown", default=False, action="store_true",
-                          help="Don't stop pivxds after the test execution")
+                          help="Don't stop organiclifeds after the test execution")
         parser.add_option("--srcdir", dest="srcdir", default=os.path.normpath(os.path.dirname(os.path.realpath(__file__))+"/../../../src"),
-                          help="Source directory containing pivxd/pivx-cli (default: %default)")
+                          help="Source directory containing cteamd/cteam-cli (default: %default)")
         parser.add_option("--cachedir", dest="cachedir", default=os.path.normpath(os.path.dirname(os.path.realpath(__file__)) + "/../../cache"),
                           help="Directory for caching pregenerated datadirs")
         parser.add_option("--tmpdir", dest="tmpdir", help="Root directory for datadirs")
@@ -132,7 +133,7 @@ class PivxTestFramework():
         parser.add_option("--pdbonfailure", dest="pdbonfailure", default=False, action="store_true",
                           help="Attach a python debugger if test fails")
         parser.add_option("--usecli", dest="usecli", default=False, action="store_true",
-                          help="use pivx-cli instead of RPC for all commands")
+                          help="use cteam-cli instead of RPC for all commands")
         self.add_options(parser)
         (self.options, self.args) = parser.parse_args()
 
@@ -192,10 +193,15 @@ class PivxTestFramework():
         else:
             for node in self.nodes:
                 node.cleanup_on_exit = False
-            self.log.info("Note: pivxds were not stopped and may still be running")
+            self.log.info("Note: organiclifeds were not stopped and may still be running")
 
         if not self.options.nocleanup and not self.options.noshutdown and success != TestStatus.FAILED:
             self.log.info("Cleaning up")
+            # Windows cannot remove an open log; keep only console reporting.
+            for handler in self.log.handlers[:]:
+                if isinstance(handler, logging.FileHandler):
+                    self.log.removeHandler(handler)
+                    handler.close()
             shutil.rmtree(self.options.tmpdir)
         else:
             self.log.warning("Not cleaning up dir %s" % self.options.tmpdir)
@@ -228,6 +234,7 @@ class PivxTestFramework():
         if self.setup_clean_chain:
             self._initialize_chain_clean()
         else:
+            assert_equal(self.chain, "regtest")  # Cached chains are regtest-only.
             self._initialize_chain()
 
     def setup_network(self):
@@ -284,10 +291,10 @@ class PivxTestFramework():
         assert_equal(len(extra_args), num_nodes)
         assert_equal(len(binary), num_nodes)
         for i in range(num_nodes):
-            self.nodes.append(TestNode(i, self.options.tmpdir, rpchost=rpchost, timewait=self.rpc_timewait, binary=binary[i], stderr=None, mocktime=self.mocktime, coverage_dir=self.options.coveragedir, extra_conf=extra_confs[i], extra_args=extra_args[i], use_cli=self.options.usecli))
+            self.nodes.append(TestNode(i, self.options.tmpdir, rpchost=rpchost, timewait=self.rpc_timewait, binary=binary[i], stderr=None, mocktime=self.mocktime, coverage_dir=self.options.coveragedir, extra_conf=extra_confs[i], extra_args=extra_args[i], use_cli=self.options.usecli, chain=self.chain))
 
     def start_node(self, i, *args, **kwargs):
-        """Start a pivxd"""
+        """Start a cteamd"""
 
         node = self.nodes[i]
 
@@ -298,7 +305,7 @@ class PivxTestFramework():
             coverage.write_all_rpc_commands(self.options.coveragedir, node.rpc)
 
     def start_nodes(self, extra_args=None, *args, **kwargs):
-        """Start multiple pivxds"""
+        """Start multiple organiclifeds"""
 
         if extra_args is None:
             extra_args = [None] * self.num_nodes
@@ -318,12 +325,12 @@ class PivxTestFramework():
                 coverage.write_all_rpc_commands(self.options.coveragedir, node.rpc)
 
     def stop_node(self, i, wait=0):
-        """Stop a pivxd test node"""
+        """Stop a cteamd test node"""
         self.nodes[i].stop_node(wait=wait)
         self.nodes[i].wait_until_stopped()
 
     def stop_nodes(self, wait=0):
-        """Stop multiple pivxd test nodes"""
+        """Stop multiple cteamd test nodes"""
         for node in self.nodes:
             # Issue RPC to stop nodes
             node.stop_node(wait=wait)
@@ -356,11 +363,23 @@ class PivxTestFramework():
         def find_conn(node, peer_subversion, inbound):
             return next(filter(lambda peer: peer['subver'] == peer_subversion and peer['inbound'] == inbound, node.getpeerinfo()), None)
 
-        wait_until(lambda: find_conn(from_connection, to_connection_subver, inbound=False) is not None)
+        def connect():
+            # "onetry" connections are not retried by the node: if the first
+            # attempt raced a node that was still starting up, the socket dies
+            # and the peer never connects. Re-issue the attempt until it sticks.
+            if find_conn(from_connection, to_connection_subver, inbound=False) is None:
+                from_connection.addnode(ip_port, "onetry")
+            return find_conn(from_connection, to_connection_subver, inbound=False) is not None
+
+        wait_until(connect)
         wait_until(lambda: find_conn(to_connection, from_connection_subver, inbound=True) is not None)
 
         def check_bytesrecv(peer, msg_type, min_bytes_recv):
             assert peer is not None, "Error: peer disconnected"
+            # Encrypted frames hide their inner command from wire counters.
+            # pq_encrypted is true only after successful VERSION/VERACK.
+            if peer.get("pq_encrypted") and msg_type == "pong":
+                return True
             return peer['bytesrecv_per_msg'].pop(msg_type, 0) >= min_bytes_recv
 
         # Poll until version handshake (fSuccessfullyConnected) is complete to
@@ -469,7 +488,8 @@ class PivxTestFramework():
         block time, keeping deterministic test behavior while avoiding
         "block appears to be from the future" startup failures.
         """
-        self.mocktime = 1770000000
+        # Fixed regtest fixture: update this and the cache version if genesis changes.
+        self.mocktime = 1798098402
 
     def disable_mocktime(self):
         self.mocktime = 0
@@ -488,7 +508,7 @@ class PivxTestFramework():
         # User can provide log level as a number or string (eg DEBUG). loglevel was caught as a string, so try to convert it to an int
         ll = int(self.options.loglevel) if self.options.loglevel.isdigit() else self.options.loglevel.upper()
         ch.setLevel(ll)
-        # Format logs the same as pivxd's debug.log with microprecision (so log files can be concatenated and sorted)
+        # Format logs the same as cteamd's debug.log with microprecision (so log files can be concatenated and sorted)
         formatter = logging.Formatter(fmt='%(asctime)s.%(msecs)03d000Z %(name)s (%(levelname)s): %(message)s', datefmt='%Y-%m-%dT%H:%M:%S')
         formatter.converter = time.gmtime
         fh.setFormatter(formatter)
@@ -529,7 +549,7 @@ class PivxTestFramework():
             node_0_datadir = os.path.join(get_datadir_path(cachedir, 0), "regtest")
             for i in range(from_num, MAX_NODES):
                 node_i_datadir = os.path.join(get_datadir_path(cachedir, i), "regtest")
-                for subdir in ["blocks", "chainstate", "evodb", "sporks", "zerocoin"]:
+                for subdir in ["blocks", "chainstate", "evodb"]:
                     copy_and_overwrite(os.path.join(node_0_datadir, subdir),
                                     os.path.join(node_i_datadir, subdir))
                 initialize_datadir(cachedir, i)  # Overwrite port/rpcport in pivx.conf
@@ -542,34 +562,14 @@ class PivxTestFramework():
             return (not os.path.exists(os.path.join(get_datadir_path(cachedir, 0), ".incomplete")))
 
         def clean_cache_subdir(cachedir):
-            os.remove(os.path.join(get_datadir_path(cachedir, 0), ".incomplete"))
-
             def cache_path(n, *paths):
                 return os.path.join(get_datadir_path(cachedir, n), "regtest", *paths)
 
             for i in range(MAX_NODES):
                 for entry in os.listdir(cache_path(i)):
-                    if entry not in ['wallet.dat', 'chainstate', 'blocks', 'sporks', 'evodb', 'zerocoin', 'backups', "wallets", "llmq"]:
+                    if entry not in ['wallet.dat', 'chainstate', 'blocks', 'sporks', 'evodb', 'backups', "wallets", "llmq", "pqanchors"]:
                         os.remove(cache_path(i, entry))
-
-        def clean_cache_dir():
-            if os.path.isdir(self.options.cachedir):
-                # migrate old cache dir
-                if cachedir_valid(self.options.cachedir):
-                    powcachedir = os.path.join(self.options.cachedir, "pow")
-                    self.log.info("Found old cachedir. Migrating to %s" % str(powcachedir))
-                    copy_cachedir(self.options.cachedir, powcachedir)
-                # remove everything except pow subdir
-                for entry in os.listdir(self.options.cachedir):
-                    if entry != 'pow':
-                        entry_path = os.path.join(self.options.cachedir, entry)
-                        if os.path.isfile(entry_path):
-                            os.remove(entry_path)
-                        elif os.path.isdir(entry_path):
-                            shutil.rmtree(entry_path)
-            # no cachedir found
-            else:
-                os.makedirs(self.options.cachedir)
+            os.remove(os.path.join(get_datadir_path(cachedir, 0), ".incomplete"))
 
         def start_nodes_from_dir(ddir, num_nodes=MAX_NODES):
             self.log.info("Starting %d nodes..." % num_nodes)
@@ -579,8 +579,9 @@ class PivxTestFramework():
                     # Add .incomplete flagfile
                     # (removed at the end during clean_cache_subdir)
                     open(os.path.join(datadir, ".incomplete"), 'a', encoding="utf8").close()
-                args = [os.getenv("BITCOIND", "pivxd"), "-spendzeroconfchange=1", "-server", "-keypool=1",
-                        "-datadir=" + datadir, "-conf=pivx.conf", "-discover=0"]
+                args = [os.getenv("BITCOIND", "cteamd"), "-spendzeroconfchange=1", "-server", "-keypool=1",
+                        "-datadir=" + datadir, "-conf=pivx.conf", "-discover=0", "-dnsseed=0",
+                        "-connect=0", "-staking=0", "-createwalletbackups=0"]
                 self.nodes.append(
                     TestNode(i, ddir, extra_conf=["bind=127.0.0.1"], extra_args=[], rpchost=None, timewait=self.rpc_timewait, binary=None, stderr=None,
                              mocktime=self.mocktime, coverage_dir=None))
@@ -613,20 +614,31 @@ class PivxTestFramework():
             # blocks are created with timestamps 1 minutes apart
             # starting from 331 minutes in the past
 
-            # Create cache directories, run pivxds:
+            # Create cache directories, run organiclifeds:
             create_cachedir(powcachedir)
             self.log.info("Creating 'PoW-chain': 200 blocks")
             start_nodes_from_dir(powcachedir, 4)
+            addresses = []
+            for node in self.nodes:
+                # Public test-only passphrase. Cached wallets remain encrypted
+                # and locked on restart; consumers must explicitly unlock them.
+                node.encryptwallet("public-pq-cache-passphrase")
+                node.walletpassphrase("public-pq-cache-passphrase", 0)
+                backup = os.path.join(node.datadir, "pq-cache-backup.dat")
+                addresses.append(node.getnewpqaddress(backup)["address"])
+                assert os.path.isfile(backup)
 
             # Mine the blocks
             self.log.info("Mining 200 blocks")
+            original_mocktime = self.mocktime
             self.enable_mocktime()
             block_time = self.mocktime - (331 * 60)
+            assert block_time > self.nodes[0].getblock(self.nodes[0].getblockhash(0))["time"]
             for i in range(2):
                 for peer in range(4):
                     for j in range(25):
                         set_node_times(self.nodes, block_time)
-                        self.nodes[peer].generate(1)
+                        self.nodes[peer].generatetoaddress(1, addresses[peer])
                         block_time += 60
                     # Must sync before next peer starts generating blocks
                     self.sync_blocks()
@@ -635,13 +647,14 @@ class PivxTestFramework():
             self.log.info("Stopping nodes")
             stop_and_clean_cache_dir(powcachedir)
             self.log.info("---> pow cache created")
-            self.disable_mocktime()
+            self.mocktime = original_mocktime
 
 
         assert self.num_nodes <= MAX_NODES
 
-        clean_cache_dir()
-        powcachedir = os.path.join(self.options.cachedir, "pow")
+        # Do not reuse classical-wallet caches or remove unrelated sibling data.
+        os.makedirs(self.options.cachedir, exist_ok=True)
+        powcachedir = os.path.join(self.options.cachedir, "pq-pow-v1")
         is_powcache_valid = cachedir_valid(powcachedir)
 
         if not is_powcache_valid:
@@ -663,7 +676,7 @@ class PivxTestFramework():
         Create an empty blockchain and num_nodes wallets.
         Useful if a test case wants complete control over initialization."""
         for i in range(self.num_nodes):
-            initialize_datadir(self.options.tmpdir, i)
+            initialize_datadir(self.options.tmpdir, i, self.chain)
 
     # PIVX Specific TestFramework
     def init_dummy_key(self):
@@ -1702,16 +1715,16 @@ class PivxTier2TestFramework(PivxTestFramework):
         self.minerPos = 4
         self.remoteDMN1Pos = 5
 
-        self.extra_args = [["-nuparams=v5_shield:249", "-nuparams=PIVX_v5.5:250", "-nuparams=v6_evo:250", "-whitelist=127.0.0.1"]] * self.num_nodes
+        self.extra_args = [["-nuparams=v5_shield:249", "-nuparams=OLC_v5.5:250", "-nuparams=v6_evo:250", "-whitelist=127.0.0.1"]] * self.num_nodes
         for i in [self.remoteOnePos, self.remoteTwoPos, self.remoteDMN1Pos]:
             self.extra_args[i] += ["-listen", "-externalip=127.0.0.1"]
-        self.extra_args[self.minerPos].append("-sporkkey=7C7LXuERaWY3cnfKZn345cAQnz7BqT5FStjid79GXPU3r3sMhRM")
+        self.extra_args[self.minerPos].append("-sporkkey=932HEevBSujW2ud7RfB1YF91AFygbBRQj3de3LyaCRqNzKKgWXi")
 
         self.masternodeOneAlias = "mnOne"
         self.masternodeTwoAlias = "mntwo"
 
-        self.mnOnePrivkey = "7B9B1SPPxQNKR4b6Hq5jhJEzPq3egHWLoNkqK6SfijrNi3jtdRh"
-        self.mnTwoPrivkey = "7BNowr8HYtRmJWJmFHHiyRqGb2HnDX8DwNUvUdia3uLTs1HvmPN"
+        self.mnOnePrivkey = "cNB3ufZSBWHJhrkqQJgg6ECJ2LzmK8ufcfb6aVKeA5oAjNdXScjh"
+        self.mnTwoPrivkey = "cNkMbZ8f8SSMrNLzVAtB9JZEVW5rDYNdx9YF68pdKKDx3MybLZDX"
 
         # Updated in setup_3_masternodes_network() to be called at the start of run_test
         self.ownerOne = None        # self.nodes[self.ownerOnePos]

@@ -1,10 +1,11 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "qtutils.h"
 
+#include "addresstablemodel.h"
 #include "guiconstants.h"
 #include "logging.h"
 #include "qrencode.h"
@@ -20,6 +21,7 @@
 #include <QGuiApplication>
 #include <QGraphicsDropShadowEffect>
 #include <QListView>
+#include <QMessageBox>
 #include <QMetaObject>
 #include <QParallelAnimationGroup>
 #include <QPainter>
@@ -27,6 +29,17 @@
 #include <QScreen>
 #include <algorithm>
 #include <memory>
+
+bool confirmBlockchainResync(QWidget* parent)
+{
+    const auto message = QObject::tr(
+        "The wallet will restart and rebuild its blockchain databases. "
+        "If a finalized checkpoint exists, the wallet will replay local blocks to verify it. "
+        "Otherwise it will delete local blocks and download them again.\n\n"
+        "Balances and transactions may be incomplete while syncing. Continue?");
+    return QMessageBox::question(parent, QObject::tr("Resync blockchain"), message,
+                                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
+}
 
 Qt::Modifier SHORT_KEY
 #ifdef Q_OS_MAC
@@ -136,12 +149,32 @@ public:
     qreal scale() const { return m_scale; }
     qreal opacity() const { return m_opacity; }
 
+    void stopAnimation()
+    {
+        if (m_animation) m_animation->stop();
+        m_animation.clear();
+    }
+
+    void startAnimation(QParallelAnimationGroup* animation)
+    {
+        m_animation = animation;
+        setEnabled(true);
+        animation->start(QAbstractAnimation::DeleteWhenStopped);
+    }
+
+    void reset()
+    {
+        setEnabled(false);
+        m_scale = m_opacity = 1.0;
+    }
+
     void setScale(qreal value)
     {
         value = std::clamp(value, 0.5, 2.0);
         if (qFuzzyCompare(m_scale, value)) return;
+        const bool boundsChanged = m_scale > 1.0 || value > 1.0;
         m_scale = value;
-        updateBoundingRect();
+        if (boundsChanged) updateBoundingRect();
         update();
     }
 
@@ -164,7 +197,11 @@ protected:
 
     void draw(QPainter* painter) override
     {
-        if (!painter) return;
+        if (!painter || m_opacity <= 0.0) return;
+        if (qFuzzyCompare(m_scale, 1.0) && qFuzzyCompare(m_opacity, 1.0)) {
+            drawSource(painter);
+            return;
+        }
 
         QPoint offset;
         const QPixmap source = sourcePixmap(Qt::LogicalCoordinates, &offset, QGraphicsEffect::NoPad);
@@ -174,7 +211,9 @@ protected:
         painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
         painter->setOpacity(m_opacity);
 
-        const QRectF sourceRect(QPointF(0, 0), QSizeF(source.width(), source.height()));
+        // sourcePixmap has physical pixels, but the painter and offset are
+        // in logical coordinates. Keep the pivot centered at every DPR.
+        const QRectF sourceRect(QPointF(0, 0), QSizeF(source.size()) / source.devicePixelRatio());
         const QPointF center = QPointF(offset.x(), offset.y()) + sourceRect.center();
         painter->translate(center);
         painter->scale(m_scale, m_scale);
@@ -184,6 +223,7 @@ protected:
     }
 
 private:
+    QPointer<QParallelAnimationGroup> m_animation;
     qreal m_scale{1.0};
     qreal m_opacity{1.0};
 };
@@ -196,8 +236,8 @@ struct DialogAnimationTiming
 };
 
 const DialogAnimationTiming kDefaultDialogAnimationTiming[] = {
-    {370, 300, 0.75},
-    {440, 340, 0.75},
+    {144, 96, 0.0},
+    {220, 160, 0.35},
 };
 
 DialogAnimationTiming dialogAnimationTiming(bool performanceMode)
@@ -345,7 +385,9 @@ void runDialogPopAnimation(QDialog* dialog, QWidget* fallbackTarget)
     const auto timing = dialogAnimationTiming(performanceMode);
     DialogScaleFadeEffect* effect = ensureDialogScaleFadeEffect(target);
     if (!effect) return;
-    constexpr qreal kStartScale = 0.965;
+    effect->stopAnimation();
+    const qreal startScale = performanceMode ? 0.986 : 0.975;
+    const qreal startOpacity = performanceMode ? 0.55 : 0.25;
 
     struct DialogAnimationStats
     {
@@ -398,14 +440,14 @@ void runDialogPopAnimation(QDialog* dialog, QWidget* fallbackTarget)
                                   .arg(animationStats->timer.elapsed());
     };
     dialog->setProperty(kDialogPopAnimationRunningProperty, true);
-    effect->setScale(kStartScale);
-    effect->setOpacity(0.0);
+    effect->setScale(startScale);
+    effect->setOpacity(startOpacity);
     const QPoint targetCenter = dialog->geometry().center();
     traceDialogPositionCheckpointImpl(dialog, "anim_start", &targetCenter);
 
     auto* scaleAnimation = new QVariantAnimation(dialog);
     scaleAnimation->setDuration(timing.scaleMs);
-    scaleAnimation->setStartValue(kStartScale);
+    scaleAnimation->setStartValue(startScale);
     scaleAnimation->setEndValue(1.0);
     QEasingCurve popCurve(QEasingCurve::OutBack);
     popCurve.setOvershoot(timing.overshoot);
@@ -418,7 +460,7 @@ void runDialogPopAnimation(QDialog* dialog, QWidget* fallbackTarget)
 
     auto* opacityAnimation = new QVariantAnimation(dialog);
     opacityAnimation->setDuration(timing.opacityMs);
-    opacityAnimation->setStartValue(0.0);
+    opacityAnimation->setStartValue(startOpacity);
     opacityAnimation->setEndValue(1.0);
     opacityAnimation->setEasingCurve(QEasingCurve::OutCubic);
     QObject::connect(opacityAnimation, &QVariantAnimation::valueChanged, dialog, [effect = QPointer<DialogScaleFadeEffect>(effect)](const QVariant& value) {
@@ -433,22 +475,19 @@ void runDialogPopAnimation(QDialog* dialog, QWidget* fallbackTarget)
                                                                          effect = QPointer<DialogScaleFadeEffect>(effect),
                                                                          emitAnimationSummary,
                                                                          targetCenter]() {
-        if (effect) {
-            effect->setScale(1.0);
-            effect->setOpacity(1.0);
-        }
+        if (effect) effect->reset();
         if (dialog) {
             dialog->setProperty(kDialogPopAnimationRunningProperty, false);
             traceDialogPositionCheckpointImpl(dialog, "anim_end", &targetCenter);
         }
         emitAnimationSummary();
     });
-    group->start(QAbstractAnimation::DeleteWhenStopped);
+    effect->startAnimation(group);
 }
 
 bool runDialogCloseAnimation(QDialog* dialog, QWidget* fallbackTarget)
 {
-    if (!dialog || dialog->property(kDialogCloseAnimationRunningProperty).toBool()) return false;
+    if (!dialog || !dialogPopAnimationEnabled(dialog) || dialog->property(kDialogCloseAnimationRunningProperty).toBool()) return false;
 
     const QString platformName = QGuiApplication::platformName();
     if (platformName.contains("offscreen", Qt::CaseInsensitive)) return false;
@@ -460,19 +499,20 @@ bool runDialogCloseAnimation(QDialog* dialog, QWidget* fallbackTarget)
     const auto timing = dialogAnimationTiming(performanceMode);
     DialogScaleFadeEffect* effect = ensureDialogScaleFadeEffect(target);
     if (!effect) return false;
-    constexpr qreal kEndScale = 0.965;
+    // A quick dismissal can interrupt the opening animation. Continue
+    // from the visible frame instead of letting two groups fight over it.
+    effect->stopAnimation();
+    const qreal endScale = performanceMode ? 0.986 : 0.975;
 
     dialog->setProperty(kDialogCloseAnimationRunningProperty, true);
     dialog->setProperty(kDialogPopAnimationRunningProperty, true);
-    effect->setScale(1.0);
-    effect->setOpacity(1.0);
     const QPoint targetCenter = dialog->geometry().center();
     traceDialogPositionCheckpointImpl(dialog, "anim_start", &targetCenter);
 
     auto* scaleAnimation = new QVariantAnimation(dialog);
-    scaleAnimation->setDuration(timing.scaleMs);
-    scaleAnimation->setStartValue(1.0);
-    scaleAnimation->setEndValue(kEndScale);
+    scaleAnimation->setDuration(timing.opacityMs);
+    scaleAnimation->setStartValue(effect->scale());
+    scaleAnimation->setEndValue(endScale);
     QEasingCurve closeCurve(QEasingCurve::InBack);
     closeCurve.setOvershoot(timing.overshoot);
     scaleAnimation->setEasingCurve(closeCurve);
@@ -483,7 +523,7 @@ bool runDialogCloseAnimation(QDialog* dialog, QWidget* fallbackTarget)
 
     auto* opacityAnimation = new QVariantAnimation(dialog);
     opacityAnimation->setDuration(timing.opacityMs);
-    opacityAnimation->setStartValue(1.0);
+    opacityAnimation->setStartValue(effect->opacity());
     opacityAnimation->setEndValue(0.0);
     opacityAnimation->setEasingCurve(QEasingCurve::InCubic);
     QObject::connect(opacityAnimation, &QVariantAnimation::valueChanged, dialog, [effect = QPointer<DialogScaleFadeEffect>(effect)](const QVariant& value) {
@@ -499,10 +539,7 @@ bool runDialogCloseAnimation(QDialog* dialog, QWidget* fallbackTarget)
                                                                          effect = QPointer<DialogScaleFadeEffect>(effect),
                                                                          targetCenter]() {
         if (!dialog) return;
-        if (effect) {
-            effect->setScale(1.0);
-            effect->setOpacity(1.0);
-        }
+        if (effect) effect->reset();
 
         dialog->setProperty(kDialogCloseAnimationRunningProperty, false);
         dialog->setProperty(kDialogPopAnimationRunningProperty, false);
@@ -513,7 +550,7 @@ bool runDialogCloseAnimation(QDialog* dialog, QWidget* fallbackTarget)
         dialog->done(pendingResult);
         dialog->setProperty(kDialogCloseAnimationBypassProperty, false);
     });
-    group->start(QAbstractAnimation::DeleteWhenStopped);
+    effect->startAnimation(group);
     return true;
 }
 
@@ -618,7 +655,7 @@ bool openDialog(QDialog* widget, QWidget* gui)
     return widget->exec();
 }
 
-void closeDialog(QDialog* widget, PIVXGUI* gui)
+void closeDialog(QDialog* widget, OrganicLifeGUI* gui)
 {
     prepareDialogBeforeShow(widget);
     QPropertyAnimation* animation = new QPropertyAnimation(widget, "pos");
@@ -638,7 +675,7 @@ void openDialogFullScreen(QWidget* parent, QWidget* dialog)
     dialog->resize(parent->width(), parent->height());
 }
 
-bool openDialogWithOpaqueBackgroundY(QDialog* widget, PIVXGUI* gui, double posX, int posY, bool hideOpaqueBackground)
+bool openDialogWithOpaqueBackgroundY(QDialog* widget, OrganicLifeGUI* gui, double posX, int posY, bool hideOpaqueBackground)
 {
     if (!widget || !gui) return false;
 
@@ -661,7 +698,8 @@ bool openDialogWithOpaqueBackgroundY(QDialog* widget, PIVXGUI* gui, double posX,
     if (dialogOwnsOpenPosition(widget)) {
         const QRect anchorRect = resolveCenterTarget();
         if (!anchorRect.isNull()) {
-            widget->move(anchorRect.center() - QPoint(widget->width() / 2, widget->height() / 2));
+            // Center the client area; move() positions the native window frame.
+            widget->setGeometry(QRect(anchorRect.center() - widget->rect().center(), widget->size()));
             const QPoint targetCenter = anchorRect.center();
             traceDialogPositionCheckpointImpl(widget, "open_helper_move", &targetCenter);
         } else {
@@ -701,12 +739,12 @@ bool openDialogWithOpaqueBackgroundY(QDialog* widget, PIVXGUI* gui, double posX,
     return res;
 }
 
-bool openDialogWithOpaqueBackground(QDialog* widget, PIVXGUI* gui, double posX)
+bool openDialogWithOpaqueBackground(QDialog* widget, OrganicLifeGUI* gui, double posX)
 {
     return openDialogWithOpaqueBackgroundY(widget, gui, posX, 5);
 }
 
-bool openDialogWithOpaqueBackgroundFullScreen(QDialog* widget, PIVXGUI* gui)
+bool openDialogWithOpaqueBackgroundFullScreen(QDialog* widget, OrganicLifeGUI* gui)
 {
     prepareDialogBeforeShow(widget);
 
@@ -719,7 +757,7 @@ bool openDialogWithOpaqueBackgroundFullScreen(QDialog* widget, PIVXGUI* gui)
     return res;
 }
 
-bool openDialogCentered(QDialog* widget, PIVXGUI* gui, int width, int height)
+bool openDialogCentered(QDialog* widget, OrganicLifeGUI* gui, int width, int height)
 {
     widget->setWindowFlags(Qt::CustomizeWindowHint | Qt::FramelessWindowHint);
     widget->setAttribute(Qt::WA_TranslucentBackground, true);
@@ -793,10 +831,15 @@ public:
             return QObject::eventFilter(watched, event);
         }
 
+        // The content frame is shown before the native dialog is positioned.
+        // Track its mask changes, but only animate the dialog's own lifecycle.
+        if (watched != m_dialog && event->type() != QEvent::Resize && event->type() != QEvent::PolishRequest)
+            return QObject::eventFilter(watched, event);
+
         switch (event->type()) {
         case QEvent::Show:
             traceDialogPositionCheckpointImpl(m_dialog, "binder_show_before_fit", nullptr);
-            fitDialogToContents(m_dialog);
+            if (!dialogOwnsOpenPosition(m_dialog)) fitDialogToContents(m_dialog);
             traceDialogPositionCheckpointImpl(m_dialog, "binder_show_after_fit", nullptr);
             applyRoundedDialogMask(m_dialog, m_contentFrame, m_radiusPx);
             runDialogPopAnimation(m_dialog, m_contentFrame);
@@ -810,8 +853,8 @@ public:
             m_dialog->setProperty(kDialogCloseAnimationRunningProperty, false);
             if (QWidget* target = resolveDialogPopTarget(m_dialog, m_contentFrame)) {
                 if (auto* scaleEffect = dynamic_cast<DialogScaleFadeEffect*>(target->graphicsEffect())) {
-                    scaleEffect->setScale(1.0);
-                    scaleEffect->setOpacity(1.0);
+                    scaleEffect->stopAnimation();
+                    scaleEffect->reset();
                 }
             }
             break;
@@ -854,6 +897,13 @@ private:
     int m_radiusPx{16};
 };
 } // namespace
+
+void fitRoundedDialogBeforeShow(QDialog* dialog)
+{
+    if (!isRoundedDialogManaged(dialog)) return;
+    dialog->ensurePolished();
+    fitDialogToContents(dialog);
+}
 
 void applyRoundedDialogMask(QDialog* dialog, QWidget* contentFrame, int radiusPx)
 {
@@ -978,12 +1028,18 @@ QPixmap encodeToQrModern(const QString& str,
         return QPixmap();
     }
 
-    if (str.length() > MAX_URI_LENGTH) {
+    bool largeReceiver = false;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    // ML-KEM public receiver tuples exceed the byte capacity of level H.
+    largeReceiver = (str.startsWith("cteamshreg1") || str.startsWith("cteamshtest1") ||
+                     str.startsWith("cteamsh1")) && str.length() <= 1720;
+#endif
+    if (!largeReceiver && str.length() > MAX_URI_LENGTH) {
         errorStr = "Resulting URI too long, try to reduce the text for label / message.";
         return QPixmap();
     }
 
-    QRcode* code = QRcode_encodeString(str.toUtf8().constData(), 0, QR_ECLEVEL_H, QR_MODE_8, 1);
+    QRcode* code = QRcode_encodeString(str.toUtf8().constData(), 0, largeReceiver ? QR_ECLEVEL_M : QR_ECLEVEL_H, QR_MODE_8, 1);
     if (!code) {
         errorStr = "Error encoding URI into QR Code.";
         return QPixmap();
@@ -1009,7 +1065,7 @@ QPixmap encodeToQrModern(const QString& str,
 
     // Classic square QR modules with slight gap for clean look
     // Using 92% fill for better visibility
-    qreal dotSize = scale * 0.92;
+    qreal dotSize = largeReceiver ? scale : scale * 0.92;
     qreal dotOffset = (scale - dotSize) / 2.0;
 
     unsigned char* p = code->data;
@@ -1299,4 +1355,16 @@ void forceUpdateStyle(std::initializer_list<QWidget*> args)
     for (QWidget* w : args) {
         forceUpdateStyle(w, true);
     }
+}
+
+// Tint the same vector artwork for the rail and dashboard actions.
+QIcon walletIcon(const QString& name, const QColor& color)
+{
+    QPixmap icon(QStringLiteral(":/icons/wallet-") + name);
+    if (icon.isNull()) return {};
+    QPainter painter(&icon);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(icon.rect(), color);
+    painter.end();
+    return QIcon(icon);
 }

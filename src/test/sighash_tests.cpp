@@ -3,7 +3,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include "test/data/sighash.json.h"
 
@@ -226,8 +226,14 @@ BOOST_AUTO_TEST_CASE(sighash_from_data)
           stream >> tx;
 
           CValidationState state;
-          BOOST_CHECK_MESSAGE(CheckTransaction(*tx, state, false), strTest);
-          BOOST_CHECK(state.IsValid());
+          // Preserve the historic signature vectors, but legacy spends are
+          // rejected before script verification on the PQ-only network.
+          if (tx->IsCoinBase()) {
+              BOOST_CHECK_MESSAGE(CheckTransaction(*tx, state, false), strTest);
+          } else {
+              BOOST_CHECK(!CheckTransaction(*tx, state, false));
+              BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-pq-only-transaction");
+          }
 
           std::vector<unsigned char> raw = ParseHex(raw_script);
           scriptCode.insert(scriptCode.end(), raw.begin(), raw.end());

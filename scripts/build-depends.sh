@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# CTEAM Build Script using Depends System
-# Builds CTEAM with static dependencies for release-quality binaries
+# OrganicLife Build Script using Depends System
+# Builds OrganicLife with static dependencies for release-quality binaries
 #
 # Usage: ./build-depends.sh [options]
 #
@@ -14,6 +14,7 @@
 #   --no-config-site  Do not use depends config.site (CONFIG_SITE)
 #   --debug           Build with debug symbols
 #   --clean           Clean build before building
+#   --skip-depends    Reuse an existing depends/$HOST prefix
 #   --force-autogen   Force running autogen.sh
 #   --jobs N          Number of parallel build jobs (default: auto)
 #   --help            Show this help message
@@ -47,6 +48,7 @@ ENABLE_ZMQ=false
 ENABLE_UPNP=false
 DEBUG_BUILD=false
 CLEAN_BUILD=false
+SKIP_DEPENDS_BUILD=false
 FORCE_AUTOGEN=false
 INSTALL_DEPS_ONLY=false
 JOBS=""
@@ -162,6 +164,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --clean)
             CLEAN_BUILD=true
+            shift
+            ;;
+        --skip-depends)
+            SKIP_DEPENDS_BUILD=true
             shift
             ;;
         --force-autogen)
@@ -781,8 +787,8 @@ build_depends() {
         make_opts="$make_opts NO_UPNP=1"
     fi
 
-    print_info "Running: make HOST=$HOST CARGO_MANIFEST=$REPO_ROOT/Cargo.toml $make_opts"
-    make HOST="$HOST" "CARGO_MANIFEST=$REPO_ROOT/Cargo.toml" $make_opts
+    print_info "Running: make HOST=$HOST $make_opts"
+    make HOST="$HOST" $make_opts
 
     print_success "Dependencies built successfully"
 }
@@ -940,6 +946,11 @@ configure_build() {
 
     cd "$REPO_ROOT"
 
+    # Resolve Rust before Qt and config.site prepend a cached native/bin.
+    # Older depends prefixes can contain Cargo without lockfile v4 support.
+    export RUSTC="${RUSTC:-$(command -v rustc)}"
+    export CARGO="${CARGO:-$(command -v cargo)}"
+
     # Clean if requested
     if [ "$CLEAN_BUILD" = true ]; then
         if [ -f Makefile ]; then
@@ -1010,7 +1021,7 @@ configure_build() {
     # If GUI was requested, ensure configure actually enabled it.
     if [ "$BUILD_GUI" = true ] && [ -f "$REPO_ROOT/config.log" ]; then
         local gui_line
-        gui_line="$(grep -A1 "checking whether to build CTEAM GUI" "$REPO_ROOT/config.log" | tail -n 1 || true)"
+        gui_line="$(grep -A1 "checking whether to build OrganicLife GUI" "$REPO_ROOT/config.log" | tail -n 1 || true)"
         if echo "$gui_line" | grep -q "result: no"; then
             print_error "Qt GUI was requested but configure disabled it ($gui_line)."
             print_error "Try: ./build-depends.sh --clean --jobs ${JOBS:-<n>} (or pass --no-gui for daemon-only)."
@@ -1021,9 +1032,9 @@ configure_build() {
     print_success "Configuration complete"
 }
 
-# Build CTEAM
+# Build OrganicLife
 build_pivx() {
-    print_info "Building CTEAM..."
+    print_info "Building OrganicLife..."
 
     cd "$REPO_ROOT"
 
@@ -1088,16 +1099,16 @@ print_summary() {
     echo ""
 
     if [ -f "$REPO_ROOT/src/cteamd" ]; then
-        echo "  src/cteamd        - CTEAM daemon"
+        echo "  src/cteamd        - OrganicLife daemon"
     fi
     if [ -f "$REPO_ROOT/src/cteam-cli" ]; then
-        echo "  src/cteam-cli     - CTEAM command-line client"
+        echo "  src/cteam-cli     - OrganicLife command-line client"
     fi
     if [ -f "$REPO_ROOT/src/cteam-tx" ]; then
-        echo "  src/cteam-tx      - CTEAM transaction tool"
+        echo "  src/cteam-tx      - OrganicLife transaction tool"
     fi
     if [ -f "$REPO_ROOT/src/qt/cteam-qt" ]; then
-        echo "  src/qt/cteam-qt   - CTEAM Qt GUI wallet"
+        echo "  src/qt/cteam-qt   - OrganicLife Qt GUI wallet"
     fi
     echo ""
     echo "To install system-wide, run: sudo make install"
@@ -1106,7 +1117,7 @@ print_summary() {
     if [ "$OS" = "macOS" ] && [ "$BUILD_GUI" = true ]; then
         echo "macOS .app/.dmg packaging:"
         echo "  make deploy"
-        echo "  (This produces CTEAM.app and a .dmg; double-clicking the raw src/qt/cteam-qt binary will open Terminal.)"
+        echo "  (This produces OrganicLife.app and a .dmg; double-clicking the raw src/qt/cteam-qt binary will open Terminal.)"
         echo ""
     fi
 }
@@ -1114,7 +1125,7 @@ print_summary() {
 # Main
 main() {
     echo ""
-    print_info "=== CTEAM Build Script (depends system) ==="
+    print_info "=== OrganicLife Build Script (depends system) ==="
     echo ""
 
     cd "$REPO_ROOT"
@@ -1134,13 +1145,17 @@ main() {
         exit 0
     fi
 
-    print_info "This script builds CTEAM with static dependencies."
+    print_info "This script builds OrganicLife with static dependencies."
     print_info "First build will take longer as dependencies are compiled."
     echo ""
 
     check_requirements
     check_gui_dependencies
-    build_depends
+    if [ "$SKIP_DEPENDS_BUILD" = true ]; then
+        print_info "Reusing existing dependencies in $DEPENDS_DIR/$HOST"
+    else
+        build_depends
+    fi
     distclean_tree
     run_autogen
     configure_build

@@ -1,31 +1,34 @@
 // Copyright (c) 2012-2014 The Bitcoin Core developers
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <compat.h>
 #include "wallet/test/wallet_test_fixture.h"
 
+#include "blockassembler.h"
 #include "consensus/merkle.h"
+#include "pqtransaction.h"
 #include "rpc/server.h"
 #include "util/system.h"
 #include "txmempool.h"
 #include "validation.h"
 #include "wallet/db.h"
+#include "wallet/rpcwallet.h"
 #include "wallet/wallet.h"
 #include "wallet/walletutil.h"
 
 #include <fstream>
+#ifndef WIN32
+#include <fcntl.h>
+#endif
 #include <set>
 #include <utility>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
 #include <univalue.h>
-
-extern UniValue importmulti(const JSONRPCRequest& request);
-extern UniValue dumpwallet(const JSONRPCRequest& request);
-extern UniValue importwallet(const JSONRPCRequest& request);
 
 // how many times to run all the tests to have a chance to catch errors that only show up with particular random shuffles
 #define RUN_TESTS 100
@@ -94,6 +97,418 @@ static std::string ReadFileContents(const fs::path& path)
 {
     std::ifstream stream(path.string(), std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+namespace {
+// Exercise the real Berkeley write-error path without a production test hook.
+decltype(DB::put) saved_wallet_put;
+unsigned wallet_writes_before_failure;
+struct FailWalletTxWrites {
+    DB* db;
+    explicit FailWalletTxWrites(CWallet& wallet, unsigned allow_writes = 0)
+    {
+        std::string file;
+        auto* env = GetWalletEnv(wallet.GetDBHandle().GetPathToFile(), file);
+        db = env->mapDb.at(file)->get_DB();
+        saved_wallet_put = db->put;
+        wallet_writes_before_failure = allow_writes;
+        db->put = [](DB* handle, DB_TXN* txn, DBT* key, DBT* value, u_int32_t flags) {
+            const auto* data = static_cast<const char*>(key->data);
+            CDataStream stream(data, data + key->size, SER_DISK, CLIENT_VERSION);
+            std::string type;
+            stream >> type;
+            if (type == "tx") {
+                if (!wallet_writes_before_failure) return EIO;
+                --wallet_writes_before_failure;
+            }
+            return saved_wallet_put(handle, txn, key, value, flags);
+        };
+    }
+    ~FailWalletTxWrites() { db->put = saved_wallet_put; }
+};
+
+decltype(DB_ENV::txn_begin) saved_wallet_txn_begin;
+bool fail_wallet_txn_begin;
+unsigned failed_wallet_commits;
+struct FailWalletTransaction {
+    DB_ENV* env;
+    explicit FailWalletTransaction(CWallet& wallet, bool fail_begin)
+    {
+        std::string file;
+        env = GetWalletEnv(wallet.GetDBHandle().GetPathToFile(), file)->dbenv->get_DB_ENV();
+        saved_wallet_txn_begin = env->txn_begin;
+        fail_wallet_txn_begin = fail_begin;
+        failed_wallet_commits = 0;
+        env->txn_begin = [](DB_ENV* handle, DB_TXN* parent, DB_TXN** txn, u_int32_t flags) {
+            if (fail_wallet_txn_begin) return EIO;
+            const int result = saved_wallet_txn_begin(handle, parent, txn, flags);
+            if (!result) {
+                (*txn)->commit = [](DB_TXN* transaction, u_int32_t) {
+                    // Berkeley commit failure consumes and aborts its handle.
+                    ++failed_wallet_commits;
+                    const int aborted = transaction->abort(transaction);
+                    return aborted ? aborted : EIO;
+                };
+            }
+            return result;
+        };
+    }
+    ~FailWalletTransaction() { env->txn_begin = saved_wallet_txn_begin; }
+};
+
+void CheckMetadata(const CWalletTx& actual, const CWalletTx& expected)
+{
+    BOOST_CHECK(actual.mapValue == expected.mapValue);
+    BOOST_CHECK(actual.vOrderForm == expected.vOrderForm);
+    BOOST_CHECK_EQUAL(actual.nTimeSmart, expected.nTimeSmart);
+    BOOST_CHECK_EQUAL(actual.fFromMe, expected.fFromMe);
+}
+
+void CheckConflictMetadataPersistence(CWallet& wallet, bool sapling)
+{
+    LOCK2(cs_main, wallet.cs_wallet);
+    if (sapling) {
+        wallet.SetMinVersion(FEATURE_SAPLING);
+        wallet.SetupSPKM(false);
+    }
+    auto make_tx = [&](unsigned id, std::initializer_list<unsigned> inputs) {
+        CMutableTransaction tx;
+        tx.nLockTime = id;
+        tx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+        for (const auto input : inputs) {
+            const auto hash = ArithToUint256(arith_uint256(input));
+            if (sapling) {
+                tx.nVersion = CTransaction::TxVersion::SAPLING;
+                SpendDescription spend;
+                spend.nullifier = hash;
+                tx.sapData->vShieldedSpend.push_back(spend);
+            } else {
+                tx.vin.emplace_back(hash, 0);
+            }
+        }
+        CWalletTx wtx(&wallet, MakeTransactionRef(tx));
+        wtx.mapValue["comment"] = std::to_string(id);
+        wtx.vOrderForm.emplace_back("purpose", std::to_string(id));
+        wtx.fFromMe = id % 2;
+        return wtx;
+    };
+    auto read_record = [&](const CWalletTx& wtx) {
+        CWalletTx recorded(&wallet, nullptr);
+        BerkeleyBatch batch(wallet.GetDBHandle(), "r");
+        BOOST_REQUIRE(batch.Read(std::make_pair(std::string("tx"), wtx.GetHash()), recorded));
+        return recorded;
+    };
+
+    // A simple conflicting pair must have identical live, stored and restored metadata.
+    const auto first = make_tx(1, {10});
+    const auto second = make_tx(2, {10});
+    SetMockTime(1700000000);
+    const bool first_added = wallet.AddToWallet(first);
+    SetMockTime(0);
+    BOOST_REQUIRE(first_added);
+    BOOST_REQUIRE(wallet.AddToWallet(second));
+    const auto expected = wallet.mapWallet.at(first.GetHash());
+    CheckMetadata(wallet.mapWallet.at(second.GetHash()), expected);
+    CheckMetadata(read_record(second), expected);
+    {
+        CWallet restored("conflict-reload", WalletDatabase::CreateDummy());
+        LOCK(restored.cs_wallet);
+        BOOST_REQUIRE_EQUAL(WalletBatch(wallet.GetDBHandle()).LoadWallet(&restored), DB_LOAD_OK);
+        CheckMetadata(restored.mapWallet.at(second.GetHash()), expected);
+    }
+
+    // Input order matters: the first range changes the oldest member of the
+    // second range. Staging only the new transaction would get this wrong.
+    const auto a = make_tx(3, {20});
+    const auto d = make_tx(4, {30});
+    const auto b = make_tx(5, {20, 30, 40});
+    const auto c = make_tx(6, {20, 40});
+    BOOST_REQUIRE(wallet.AddToWallet(a));
+    BOOST_REQUIRE(wallet.AddToWallet(d));
+    BOOST_REQUIRE(wallet.AddToWallet(b));
+    const auto before_b = wallet.mapWallet.at(b.GetHash());
+    const auto disk_b = read_record(b);
+    const auto order = wallet.nOrderPosNext;
+    {
+        FailWalletTxWrites fail(wallet);
+        BOOST_CHECK(!wallet.AddToWallet(c));
+        BOOST_CHECK(!wallet.mapWallet.count(c.GetHash()));
+        CheckMetadata(wallet.mapWallet.at(b.GetHash()), before_b);
+        CheckMetadata(read_record(b), disk_b);
+    }
+    {
+        // The changed peer is written first, then the incoming record fails.
+        FailWalletTxWrites fail(wallet, 1);
+        BOOST_CHECK(!wallet.AddToWallet(c));
+        BOOST_CHECK(!wallet.mapWallet.count(c.GetHash()));
+        CheckMetadata(wallet.mapWallet.at(b.GetHash()), before_b);
+        CheckMetadata(read_record(b), disk_b);
+        BerkeleyBatch batch(wallet.GetDBHandle(), "r");
+        int64_t stored_order = -1;
+        BOOST_REQUIRE(batch.Read(std::string("orderposnext"), stored_order));
+        BOOST_CHECK_EQUAL(stored_order, order);
+        CWalletTx recorded(&wallet, nullptr);
+        BOOST_CHECK(!batch.Read(std::make_pair(std::string("tx"), c.GetHash()), recorded));
+    }
+    BOOST_REQUIRE(wallet.AddToWallet(c));
+    CheckMetadata(wallet.mapWallet.at(c.GetHash()), wallet.mapWallet.at(a.GetHash()));
+    CheckMetadata(read_record(c), wallet.mapWallet.at(c.GetHash()));
+    CheckMetadata(read_record(b), wallet.mapWallet.at(b.GetHash()));
+    {
+        CWallet restored("overlapping-conflict-reload", WalletDatabase::CreateDummy());
+        LOCK(restored.cs_wallet);
+        BOOST_REQUIRE_EQUAL(WalletBatch(wallet.GetDBHandle()).LoadWallet(&restored), DB_LOAD_OK);
+        for (const auto* tx : {&a, &b, &c, &d})
+            CheckMetadata(restored.mapWallet.at(tx->GetHash()), wallet.mapWallet.at(tx->GetHash()));
+        BOOST_CHECK(restored.GetConflicts(b.GetHash()).count(c.GetHash()));
+        const auto spent = ArithToUint256(arith_uint256(40));
+        if (sapling)
+            BOOST_CHECK(restored.GetSaplingScriptPubKeyMan()->IsSaplingSpent(spent));
+        else
+            BOOST_CHECK(restored.IsSpent(spent, 0));
+    }
+}
+}
+
+BOOST_AUTO_TEST_CASE(database_error_log_is_closed)
+{
+    const auto directory = GetDataDir() / "error-log-close";
+    for (const bool explicitClose : {true, false}) {
+        FILE* errorFile = nullptr;
+#ifdef WIN32
+        HANDLE handle = INVALID_HANDLE_VALUE;
+#else
+        int descriptor = -1;
+#endif
+        auto environment = std::make_unique<BerkeleyEnvironment>(directory);
+        {
+            BOOST_REQUIRE(environment->Open(false));
+            environment->dbenv->get_errfile(&errorFile);
+            BOOST_REQUIRE(errorFile);
+#ifdef WIN32
+            handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(errorFile)));
+#else
+            descriptor = fileno(errorFile);
+#endif
+            if (explicitClose) environment->Close();
+            else environment.reset();
+        }
+#ifdef WIN32
+        DWORD flags = 0;
+        const bool closed = !GetHandleInformation(handle, &flags) && GetLastError() == ERROR_INVALID_HANDLE;
+#else
+        const bool closed = fcntl(descriptor, F_GETFD) == -1 && errno == EBADF;
+#endif
+        BOOST_CHECK(closed);
+        // Keep the pre-fix failure from leaking the test's own diagnostic stream.
+        if (!closed) fclose(errorFile);
+        BOOST_CHECK(fs::remove(directory / "db.log"));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(database_failed_open_releases_error_log)
+{
+    const auto directory = GetDataDir() / "error-log-open-failure";
+    fs::create_directory(directory);
+    {
+        std::ofstream config((directory / "DB_CONFIG").string());
+        config << "invalid-test-only-configuration\n";
+    }
+    BerkeleyEnvironment environment(directory);
+    BOOST_CHECK(!environment.Open(true));
+    // On Windows an unclosed diagnostic stream prevents removal even after Reset().
+    boost::system::error_code error;
+    BOOST_CHECK(fs::remove(directory / "db.log", error));
+    BOOST_CHECK(!error);
+    BOOST_REQUIRE(fs::remove(directory / "DB_CONFIG"));
+    BOOST_REQUIRE(environment.Open(false));
+    environment.Close();
+}
+
+BOOST_AUTO_TEST_CASE(dummy_wallet_transactions_are_successful_noops)
+{
+    auto database = WalletDatabase::CreateDummy();
+    WalletBatch batch(*database);
+    BOOST_CHECK(batch.TxnBegin());
+    BOOST_CHECK(batch.WriteOrderPosNext(1));
+    BOOST_CHECK(batch.TxnCommit());
+    BOOST_CHECK(batch.TxnBegin());
+    BOOST_CHECK(batch.TxnAbort());
+}
+
+BOOST_AUTO_TEST_CASE(mock_database_can_open_while_disk_database_is_open)
+{
+    auto disk = WalletDatabase::Create(GetDataDir() / "mock-coexistence");
+    {
+        BerkeleyBatch batch(*disk, "cr+");
+        BOOST_REQUIRE(batch.Write(std::string("disk-marker"), 42));
+    }
+    BerkeleyDatabase mock(GetDataDir() / "fresh-mock", true);
+    // In-memory databases have no disk file ID to compare with other environments.
+    BOOST_CHECK_NO_THROW({
+        BerkeleyBatch batch(mock, "cr+");
+        BOOST_CHECK(batch.Write(std::string("mock-marker"), 7));
+    });
+    {
+        BerkeleyBatch batch(*disk, "r");
+        int marker = 0;
+        BOOST_CHECK(batch.Read(std::string("disk-marker"), marker));
+        BOOST_CHECK_EQUAL(marker, 42);
+        BOOST_CHECK(!batch.Exists(std::string("mock-marker")));
+    }
+    mock.Flush(true);
+    disk->Flush(true);
+}
+
+BOOST_AUTO_TEST_CASE(mock_wallet_passphrase_change_keeps_mock_environment)
+{
+    const SecureString oldPass("mock-old-passphrase"), newPass("mock-new-passphrase");
+    CKey key;
+    key.MakeNewKey(true);
+    {
+        LOCK(m_wallet.cs_wallet);
+        BOOST_REQUIRE(m_wallet.AddKeyPubKey(key, key.GetPubKey()));
+        BOOST_REQUIRE(m_wallet.EncryptWallet(oldPass));
+    }
+    BOOST_REQUIRE(m_wallet.Unlock(oldPass));
+    BOOST_REQUIRE(m_wallet.ChangeWalletPassphrase(oldPass, newPass));
+    BOOST_CHECK(m_wallet.GetDBHandle().IsMock());
+    BOOST_REQUIRE(m_wallet.Lock());
+    BOOST_CHECK(!m_wallet.Unlock(oldPass));
+    BOOST_REQUIRE(m_wallet.Unlock(newPass));
+}
+
+BOOST_AUTO_TEST_CASE(wallet_transaction_begin_and_commit_failure_are_atomic)
+{
+    LOCK2(cs_main, m_wallet.cs_wallet);
+    CMutableTransaction funding;
+    funding.vout.emplace_back(2 * COIN, CScript() << OP_TRUE);
+    const auto funding_ref = MakeTransactionRef(funding);
+    BOOST_REQUIRE(m_wallet.AddToWallet(CWalletTx(&m_wallet, funding_ref)));
+    CMutableTransaction payment;
+    payment.vin.emplace_back(funding_ref->GetHash(), 0);
+    payment.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const auto payment_ref = MakeTransactionRef(payment);
+    const auto order = m_wallet.nOrderPosNext;
+    for (const bool fail_begin : {true, false}) {
+        FailWalletTransaction fail(m_wallet, fail_begin);
+        const auto result = m_wallet.CommitTransaction(payment_ref, nullptr, nullptr);
+        BOOST_CHECK_EQUAL(result.status, CWallet::CommitStatus::NotRecorded);
+        BOOST_CHECK(!m_wallet.mapWallet.count(payment_ref->GetHash()));
+        BOOST_CHECK_EQUAL(m_wallet.nOrderPosNext, order);
+        BOOST_CHECK(!m_wallet.IsSpent(funding_ref->GetHash(), 0));
+        BOOST_CHECK_EQUAL(failed_wallet_commits, fail_begin ? 0U : 1U);
+        BerkeleyBatch batch(m_wallet.GetDBHandle(), "r");
+        CWalletTx recorded(&m_wallet, nullptr);
+        BOOST_CHECK(!batch.Read(std::make_pair(std::string("tx"), payment_ref->GetHash()), recorded));
+        int64_t stored_order = -1;
+        BOOST_REQUIRE(batch.Read(std::string("orderposnext"), stored_order));
+        BOOST_CHECK_EQUAL(stored_order, order);
+    }
+    BOOST_REQUIRE(m_wallet.AddToWallet(CWalletTx(&m_wallet, payment_ref)));
+}
+
+BOOST_AUTO_TEST_CASE(rescan_updates_reconfirmed_transaction_atomically)
+{
+    LOCK2(cs_main, m_wallet.cs_wallet);
+    CMutableTransaction tx;
+    tx.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const auto ref = MakeTransactionRef(tx);
+    CWalletTx original(&m_wallet, ref);
+    original.m_confirm = {CWalletTx::Status::CONFIRMED, 1, uint256S("01"), 0};
+    BOOST_REQUIRE(m_wallet.AddToWallet(original));
+    const CWalletTx::Confirmation moved{CWalletTx::Status::CONFIRMED, 2, uint256S("02"), 0};
+    const auto check = [&](const CWalletTx::Confirmation& expected) {
+        const auto& live = m_wallet.mapWallet.at(ref->GetHash()).m_confirm;
+        BOOST_CHECK(live.status == expected.status);
+        BOOST_CHECK_EQUAL(live.hashBlock, expected.hashBlock);
+        BOOST_CHECK_EQUAL(live.block_height, expected.block_height);
+        CWalletTx stored(&m_wallet, nullptr);
+        BerkeleyBatch batch(m_wallet.GetDBHandle(), "r");
+        BOOST_REQUIRE(batch.Read(std::make_pair(std::string("tx"), ref->GetHash()), stored));
+        BOOST_CHECK_EQUAL(stored.m_confirm.hashBlock, expected.hashBlock);
+    };
+    {
+        FailWalletTxWrites fail(m_wallet);
+        BOOST_CHECK(!m_wallet.AddToWalletIfInvolvingMe(ref, moved, true));
+        check(original.m_confirm);
+    }
+    BOOST_REQUIRE(m_wallet.AddToWalletIfInvolvingMe(ref, moved, true));
+    check(moved);
+}
+
+BOOST_AUTO_TEST_CASE(ordinary_conflict_metadata_is_persisted_before_publication)
+{
+    CheckConflictMetadataPersistence(m_wallet, false);
+}
+
+BOOST_AUTO_TEST_CASE(sapling_conflict_metadata_is_persisted_before_publication)
+{
+    CheckConflictMetadataPersistence(m_wallet, true);
+}
+
+BOOST_AUTO_TEST_CASE(transaction_record_failure_does_not_publish_or_commit)
+{
+    LOCK2(cs_main, m_wallet.cs_wallet);
+    CMutableTransaction funding;
+    funding.vout.emplace_back(2 * COIN, CScript() << OP_TRUE);
+    const auto funding_ref = MakeTransactionRef(funding);
+    BOOST_REQUIRE(m_wallet.AddToWallet(CWalletTx(&m_wallet, funding_ref)));
+
+    CMutableTransaction payment;
+    payment.vin.emplace_back(funding_ref->GetHash(), 0);
+    payment.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const auto payment_ref = MakeTransactionRef(payment);
+    const COutPoint prevout(funding_ref->GetHash(), 0);
+    const auto order = m_wallet.nOrderPosNext;
+    const auto ordered_size = m_wallet.wtxOrdered.size();
+    m_wallet.LockCoin(prevout);
+    unsigned notifications = 0;
+    boost::signals2::scoped_connection connection = m_wallet.NotifyTransactionChanged.connect(
+        [&](CWallet*, const uint256&, ChangeType) { ++notifications; });
+
+    {
+        FailWalletTxWrites fail(m_wallet);
+        for (int retry = 0; retry != 2; ++retry) {
+            BOOST_CHECK(!m_wallet.AddToWallet(CWalletTx(&m_wallet, payment_ref)));
+            BOOST_CHECK(!m_wallet.mapWallet.count(payment_ref->GetHash()));
+            BOOST_CHECK_EQUAL(m_wallet.wtxOrdered.size(), ordered_size);
+            BOOST_CHECK_EQUAL(m_wallet.nOrderPosNext, order);
+            BOOST_CHECK(!m_wallet.IsSpent(prevout));
+            BOOST_CHECK(m_wallet.IsLockedCoin(prevout.hash, prevout.n));
+        }
+        const auto result = m_wallet.CommitTransaction(payment_ref, nullptr, nullptr);
+        BOOST_CHECK_EQUAL(result.status, CWallet::CommitStatus::NotRecorded);
+        BOOST_CHECK(result.hashTx.IsNull());
+        BOOST_CHECK(!m_wallet.mapWallet.count(payment_ref->GetHash()));
+        BOOST_CHECK(!mempool.exists(payment_ref->GetHash()));
+        BOOST_CHECK(!m_wallet.IsSpent(prevout));
+        BOOST_CHECK(m_wallet.IsLockedCoin(prevout.hash, prevout.n));
+
+        auto update = m_wallet.mapWallet.at(funding_ref->GetHash());
+        update.fFromMe = true;
+        BOOST_CHECK(!m_wallet.AddToWallet(update));
+        BOOST_CHECK(!m_wallet.mapWallet.at(funding_ref->GetHash()).fFromMe);
+        BOOST_CHECK_EQUAL(notifications, 0U);
+        CWalletTx recorded(&m_wallet, nullptr);
+        BerkeleyBatch batch(m_wallet.GetDBHandle(), "r");
+        BOOST_CHECK(!batch.Read(std::make_pair(std::string("tx"), payment_ref->GetHash()), recorded));
+        BOOST_REQUIRE(batch.Read(std::make_pair(std::string("tx"), funding_ref->GetHash()), recorded));
+        BOOST_CHECK(!recorded.fFromMe);
+    }
+
+    BOOST_REQUIRE(m_wallet.AddToWallet(CWalletTx(&m_wallet, payment_ref)));
+    BOOST_CHECK(m_wallet.IsSpent(prevout));
+    BOOST_CHECK(!m_wallet.IsLockedCoin(prevout.hash, prevout.n));
+    BOOST_CHECK_EQUAL(m_wallet.nOrderPosNext, order + 1);
+    BOOST_CHECK_EQUAL(m_wallet.wtxOrdered.size(), ordered_size + 1);
+    BOOST_CHECK_EQUAL(notifications, 1U);
+    connection.disconnect();
+    CWallet restored("persistence-reload", WalletDatabase::CreateDummy());
+    LOCK(restored.cs_wallet);
+    BOOST_REQUIRE_EQUAL(WalletBatch(m_wallet.GetDBHandle()).LoadWallet(&restored), DB_LOAD_OK);
+    BOOST_CHECK(restored.mapWallet.count(payment_ref->GetHash()));
+    BOOST_CHECK(restored.IsSpent(prevout));
 }
 
 BOOST_AUTO_TEST_CASE(coin_selection_tests)
@@ -468,157 +883,105 @@ BOOST_AUTO_TEST_CASE(legacy_named_wallet_migration_moves_directory_wallet_into_n
     BOOST_CHECK_EQUAL(ReadFileContents(backupDir / "DeveloperWallet" / "wallet.dat"), "developer");
 }
 
-static void AddKey(CWallet& wallet, const CKey& key)
-{
-    LOCK(wallet.cs_wallet);
-    wallet.AddKeyPubKey(key, key.GetPubKey());
-}
+struct PQRescanSetup : TestnetSetup {
+    struct RescanWallet : CWallet {
+        using CWallet::CWallet;
+        ~RescanWallet() { GetDBHandle().Flush(true); }
+    } wallet{"rescan", WalletDatabase::Create(GetDataDir() / "rescan-wallet")};
+    CScript scriptPubKey;
+    PQRescanSetup()
+    {
+        bool firstRun;
+        BOOST_REQUIRE_EQUAL(wallet.LoadWallet(firstRun), DB_LOAD_OK);
+        const SecureString passphrase = "public-rescan-test-passphrase";
+        BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+        BOOST_REQUIRE(wallet.Unlock(passphrase));
+        std::string address;
+        BOOST_REQUIRE(wallet.GeneratePQAddress(address));
+        pq::KeyID id;
+        BOOST_REQUIRE(pq::DecodeAddress(address, Params().NetworkIDString(), id));
+        BOOST_REQUIRE(wallet.Lock());
+        scriptPubKey = pq::GetScript(id);
+    }
+    ~PQRescanSetup() { SetMockTime(0); }
 
-BOOST_FIXTURE_TEST_CASE(rescan, TestChain100Setup)
+    std::shared_ptr<CBlock> minePQBlock() {
+        std::unique_ptr<CBlockTemplate> blockTemplate = BlockAssembler(
+                Params(), false).CreateNewBlock(scriptPubKey);
+        BOOST_REQUIRE(blockTemplate);
+        std::shared_ptr<CBlock> block = std::make_shared<CBlock>(blockTemplate->block);
+        const int height = WITH_LOCK(cs_main, return chainActive.Height() + 1);
+        BOOST_REQUIRE(SolveBlock(block, height));
+        BOOST_REQUIRE(ProcessNewBlock(block, nullptr));
+        BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash()), block->GetHash());
+        return block;
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(rescan, PQRescanSetup)
 {
+    const auto firstBlock = minePQBlock();
     // Cap last block file size, and mine new block in a new block file.
-    CBlockIndex* const nullBlock = nullptr;
     CBlockIndex* oldTip = chainActive.Tip();
     GetBlockFileInfo(oldTip->GetBlockPos().nFile)->nSize = MAX_BLOCKFILE_SIZE;
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    const auto secondBlock = minePQBlock();
     CBlockIndex* newTip = chainActive.Tip();
-
-    LOCK(cs_main);
-
+    BOOST_REQUIRE(oldTip->GetBlockPos().nFile != newTip->GetBlockPos().nFile);
+    WITH_LOCK(wallet.cs_wallet, wallet.SetLastBlockProcessed(newTip));
+    BOOST_REQUIRE(wallet.mapWallet.empty());
     // Verify ScanForWalletTransactions picks up transactions in both the old
     // and new block files.
-    {
-        CWallet wallet("dummy", WalletDatabase::CreateDummy());
-        WITH_LOCK(wallet.cs_wallet, wallet.SetLastBlockProcessed(newTip); );
-        AddKey(wallet, coinbaseKey);
-        WalletRescanReserver reserver(&wallet);
-        reserver.reserve();
-        BOOST_CHECK_EQUAL(nullBlock, wallet.ScanForWalletTransactions(oldTip, nullptr, reserver));
-        const CScript scriptPubKey = GetScriptForRawPubKey(coinbaseKey.GetPubKey());
-        CBlock oldBlock;
-        CBlock newBlock;
-        BOOST_REQUIRE(ReadBlockFromDisk(oldBlock, oldTip));
-        BOOST_REQUIRE(ReadBlockFromDisk(newBlock, newTip));
-        const auto sumToScript = [&](const CTransactionRef& tx) {
-            CAmount v = 0;
-            for (const auto& out : tx->vout) {
-                if (out.scriptPubKey == scriptPubKey) v += out.nValue;
-            }
-            return v;
-        };
-        const CAmount expectedImmature = sumToScript(oldBlock.vtx.at(0)) + sumToScript(newBlock.vtx.at(0));
-        BOOST_CHECK_EQUAL(wallet.GetImmatureBalance(), expectedImmature);
+    WalletRescanReserver reserver(&wallet);
+    BOOST_REQUIRE(reserver.reserve());
+    BOOST_CHECK_EQUAL(nullptr, wallet.ScanForWalletTransactions(oldTip, nullptr, reserver));
+    BOOST_REQUIRE_EQUAL(wallet.mapWallet.size(), 2U);
+    for (const auto& block : {firstBlock, secondBlock}) {
+        const auto* recovered = wallet.GetWalletTx(block->vtx[0]->GetHash());
+        BOOST_REQUIRE(recovered);
+        BOOST_CHECK(wallet.IsPQMine(recovered->tx->vout[0]));
+        BOOST_CHECK_EQUAL(recovered->tx->vout[0].nValue, block->vtx[0]->GetValueOut());
     }
-
-    // !TODO: Prune the older block file.
-    /*
-    PruneOneBlockFile(oldTip->GetBlockPos().nFile);
-    UnlinkPrunedFiles({oldTip->GetBlockPos().nFile});
-
-    // Verify ScanForWalletTransactions only picks transactions in the new block
-    // file.
-    {
-        CWallet wallet("dummy", WalletDatabase::CreateDummy());
-        AddKey(wallet, coinbaseKey);
-        WalletRescanReserver reserver(&wallet);
-        reserver.reserve();
-        BOOST_CHECK_EQUAL(oldTip, wallet.ScanForWalletTransactions(oldTip, nullptr, reserver));;
-        BOOST_CHECK_EQUAL(wallet.GetImmatureBalance(), 250 * COIN);
-    }
-    */
-
-    // Verify importmulti RPC returns failure for a key whose creation time is
-    // before the missing block, and success for a key whose creation time is
-    // after.
-    {
-        CWallet wallet("dummy", WalletDatabase::CreateDummy());
-        WITH_LOCK(wallet.cs_wallet, wallet.SetLastBlockProcessed(newTip); );
-        vpwallets.insert(vpwallets.begin(), &wallet);
-        UniValue keys;
-        keys.setArray();
-        UniValue key;
-        key.setObject();
-        key.pushKV("scriptPubKey", HexStr(GetScriptForRawPubKey(coinbaseKey.GetPubKey())));
-        key.pushKV("timestamp", 0);
-        key.pushKV("internal", UniValue(true));
-        keys.push_back(key);
-        key.clear();
-        key.setObject();
-        CKey futureKey;
-        futureKey.MakeNewKey(true);
-        key.pushKV("scriptPubKey", HexStr(GetScriptForRawPubKey(futureKey.GetPubKey())));
-        key.pushKV("timestamp", newTip->GetBlockTimeMax() + TIMESTAMP_WINDOW + 1);
-        key.pushKV("internal", UniValue(true));
-        keys.push_back(key);
-        JSONRPCRequest request;
-        request.params.setArray();
-        request.params.push_back(keys);
-
-        UniValue response = importmulti(request);
-        // !TODO: after pruning, check that the rescan for the first key fails.
-        BOOST_CHECK_EQUAL(response.write(), "[{\"success\":true},{\"success\":true}]");
-        vpwallets.erase(vpwallets.begin());
-    }
+    BOOST_CHECK_EQUAL(wallet.GetPQBalance().m_mine_trusted, firstBlock->vtx[0]->GetValueOut());
+    BOOST_CHECK_EQUAL(wallet.GetPQBalance().m_mine_immature, secondBlock->vtx[0]->GetValueOut());
+    BOOST_CHECK(wallet.IsLocked());
 }
 
-// Verify importwallet RPC starts rescan at earliest block with timestamp
-// greater or equal than key birthday. Previously there was a bug where
-// importwallet RPC would start the scan at the latest block with timestamp less
-// than or equal to key birthday.
-BOOST_FIXTURE_TEST_CASE(importwallet_rescan, TestChain100Setup)
+BOOST_FIXTURE_TEST_CASE(rescan_from_time_boundary, PQRescanSetup)
 {
-    // Create one block
-    const int64_t BLOCK_TIME = chainActive.Tip()->GetBlockTimeMax() + 15;
-    SetMockTime(BLOCK_TIME);
-    coinbaseTxns.emplace_back(*CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey())).vtx[0]);
+    // PQ keys have no legacy birthday metadata; exercise the same timestamp
+    // boundary on a wallet that has not received any block notifications.
+    const int64_t start = Params().GenesisBlock().GetBlockTime() + 10000;
+    SetMockTime(start);
+    const auto before = minePQBlock();
+    SetMockTime(start + 15);
+    const auto boundary = minePQBlock();
+    const int64_t keyTime = boundary->GetBlockTime() + TIMESTAMP_WINDOW;
+    SetMockTime(keyTime);
+    const auto after = minePQBlock();
+    WITH_LOCK(wallet.cs_wallet, wallet.SetLastBlockProcessed(chainActive.Tip()));
+    BOOST_REQUIRE(wallet.mapWallet.empty());
+    WalletRescanReserver reserver(&wallet);
+    BOOST_REQUIRE(reserver.reserve());
+    BOOST_CHECK_EQUAL(wallet.RescanFromTime(keyTime, reserver, true), keyTime);
+    BOOST_CHECK_EQUAL(wallet.mapWallet.size(), 2U);
+    BOOST_CHECK(!wallet.GetWalletTx(before->vtx[0]->GetHash()));
+    BOOST_CHECK(wallet.GetWalletTx(boundary->vtx[0]->GetHash()));
+    BOOST_CHECK(wallet.GetWalletTx(after->vtx[0]->GetHash()));
+    BOOST_CHECK(wallet.IsLocked());
+}
 
-    // Set key birthday to block time increased by the timestamp window, so
-    // rescan will start at the block time.
-    const int64_t KEY_TIME = BLOCK_TIME + TIMESTAMP_WINDOW;
-    SetMockTime(KEY_TIME);
-    coinbaseTxns.emplace_back(*CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey())).vtx[0]);
-
-    std::string backup_file = (SetDataDir("importwallet_rescan") / "wallet.backup").string();
-
-    // Import key into wallet and call dumpwallet to create backup file.
-    {
-        CWallet wallet("dummy", WalletDatabase::CreateDummy());
-        {
-            LOCK(wallet.cs_wallet);
-            wallet.mapKeyMetadata[coinbaseKey.GetPubKey().GetID()].nCreateTime = KEY_TIME;
-            wallet.AddKeyPubKey(coinbaseKey, coinbaseKey.GetPubKey());
-        }
-
+BOOST_AUTO_TEST_CASE(legacy_wallet_text_import_export_is_not_exposed)
+{
+    CRPCTable commands;
+    RegisterWalletRPCCommands(commands);
+    for (const auto* method : {"dumpwallet", "importwallet", "importmulti"}) {
+        BOOST_CHECK(commands[method] == nullptr);
         JSONRPCRequest request;
-        request.params.setArray();
-        request.params.push_back(backup_file);
-        vpwallets.insert(vpwallets.begin(), &wallet);
-        ::dumpwallet(request);
+        request.strMethod = method;
+        request.params = UniValue(UniValue::VARR);
+        BOOST_CHECK_EXCEPTION(commands.execute(request), UniValue,
+            [](const UniValue& error) { return error["code"].get_int() == -32601; });
     }
-
-    // Call importwallet RPC and verify all blocks with timestamps >= BLOCK_TIME
-    // were scanned, and no prior blocks were scanned.
-    {
-        CWallet wallet("dummy", WalletDatabase::CreateDummy());
-
-        JSONRPCRequest request;
-        request.params.setArray();
-        request.params.push_back(backup_file);
-        vpwallets[0] = &wallet;
-        ::importwallet(request);
-
-        LOCK(wallet.cs_wallet);
-        BOOST_CHECK_EQUAL(wallet.mapWallet.size(), 2);
-        BOOST_CHECK_EQUAL(coinbaseTxns.size(), 102);
-        for (size_t i = 0; i < coinbaseTxns.size(); ++i) {
-            bool found = wallet.GetWalletTx(coinbaseTxns[i].GetHash());
-            bool expected = i >= 100;
-            BOOST_CHECK_EQUAL(found, expected);
-        }
-    }
-
-    SetMockTime(0);
-    vpwallets.erase(vpwallets.begin());
 }
 
 void removeTxFromMempool(CWalletTx& wtx)
@@ -871,3 +1234,52 @@ BOOST_AUTO_TEST_CASE(abandoned_tx_clears_stale_pending_balance)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_CASE(testnet_rescan_handles_null_genesis_sapling_root, TestnetSetup)
+{
+    struct RescanWallet : CWallet {
+        using CWallet::CWallet;
+        ~RescanWallet() { GetDBHandle().Flush(true); }
+    } wallet("testnet-rescan", WalletDatabase::Create(GetDataDir() / "testnet-rescan"));
+    bool firstRun;
+    BOOST_REQUIRE_EQUAL(wallet.LoadWallet(firstRun), DB_LOAD_OK);
+    const SecureString passphrase = "public-testnet-rescan-fixture";
+    BOOST_REQUIRE(wallet.EncryptWallet(passphrase));
+    BOOST_REQUIRE(wallet.Unlock(passphrase));
+    std::string address;
+    BOOST_REQUIRE(wallet.GeneratePQAddress(address));
+    pq::KeyID id;
+    BOOST_REQUIRE(pq::DecodeAddress(address, Params().NetworkIDString(), id));
+    BOOST_REQUIRE(wallet.Lock());
+    const CScript scriptPubKey = pq::GetScript(id);
+
+    std::unique_ptr<CBlockTemplate> blockTemplate = BlockAssembler(
+            Params(), false).CreateNewBlock(scriptPubKey);
+    BOOST_REQUIRE(blockTemplate);
+
+    std::shared_ptr<CBlock> block = std::make_shared<CBlock>(blockTemplate->block);
+    BOOST_REQUIRE(SolveBlock(block, 1));
+    BOOST_REQUIRE(ProcessNewBlock(block, nullptr));
+
+    CBlockIndex* tip = WITH_LOCK(cs_main, return chainActive.Tip());
+    BOOST_REQUIRE_EQUAL(tip->GetBlockHash(), block->GetHash());
+    WITH_LOCK(wallet.cs_wallet, wallet.SetLastBlockProcessed(tip));
+    BOOST_REQUIRE(wallet.mapWallet.empty());
+
+    WalletRescanReserver reserver(&wallet);
+    BOOST_REQUIRE(reserver.reserve());
+    CBlockIndex* genesis = WITH_LOCK(cs_main, return chainActive.Genesis());
+    BOOST_REQUIRE(genesis);
+    BOOST_REQUIRE(genesis->hashFinalSaplingRoot.IsNull());
+    BOOST_REQUIRE(Params().GetConsensus().NetworkUpgradeActive(genesis->nHeight, Consensus::UPGRADE_V5_0));
+    BOOST_CHECK_EQUAL(nullptr, wallet.ScanForWalletTransactions(genesis, nullptr, reserver));
+    LOCK(wallet.cs_wallet);
+    const auto* recovered = wallet.GetWalletTx(block->vtx[0]->GetHash());
+    BOOST_REQUIRE(recovered);
+    BOOST_CHECK_EQUAL(recovered->GetDepthInMainChain(), 1);
+    BOOST_CHECK(recovered->IsInMainChainImmature());
+    BOOST_REQUIRE_EQUAL(recovered->tx->vout.size(), 1U);
+    BOOST_CHECK(wallet.IsPQMine(recovered->tx->vout[0]));
+    BOOST_CHECK_EQUAL(recovered->tx->vout[0].nValue, block->vtx[0]->GetValueOut());
+    BOOST_CHECK(wallet.IsLocked());
+}

@@ -1,19 +1,22 @@
 // Copyright (c) 2019-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "masternodewizarddialog.h"
 #include "ui_masternodewizarddialog.h"
 
-#include "key_io.h"
+#include "bls/bls_wrapper.h"
+#include "bls/key_io.h"
+#include "chainparams.h"
 #include "mnmodel.h"
+#include "netbase.h"
 #include "qt/walletmodel.h"
 #include "qtutils.h"
 
-#include <QIntValidator>
 #include <QLabel>
 #include <QRegularExpression>
+#include <algorithm>
 
 static inline QString formatParagraph(const QString& str) {
     return "<p align=\"justify\" style=\"text-align:center;\">" + str + "</p>";
@@ -54,6 +57,14 @@ MasterNodeWizardDialog::MasterNodeWizardDialog(WalletModel* model, MNModel* _mnM
     setCssProperty({ui->groupBoxName, ui->groupContainer}, "container-border");
     setCssProperty({ui->pushNumber1, ui->pushNumber3, ui->pushNumber4}, "btn-number-check");
     setCssProperty({ui->pushName1, ui->pushName3, ui->pushName4}, "btn-name-check");
+    setMinimumWidth(760);
+    ensurePolished();
+    for (QPushButton* stepLabel : {ui->pushName1, ui->pushName3, ui->pushName4}) {
+        const int labelWidth = stepLabel->fontMetrics().horizontalAdvance(stepLabel->text()) + 32;
+        stepLabel->setMinimumWidth(std::max(112, labelWidth));
+        stepLabel->setMaximumWidth(QWIDGETSIZE_MAX);
+        stepLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    }
 
     ui->pushNumber1->setEnabled(false);
     ui->pushNumber3->setEnabled(false);
@@ -69,18 +80,20 @@ MasterNodeWizardDialog::MasterNodeWizardDialog(WalletModel* model, MNModel* _mnM
 
     QString collateralAmountStr = GUIUtil::formatBalance(mnModel->getMNCollateralRequiredAmount());
     ui->labelMessage1a->setText(formatHtmlContent(
-                formatParagraph(tr("To create a CTEAM Masternode you must dedicate %1 "
-                        "to the network (however, these coins are still yours and will never leave your possession).").arg(collateralAmountStr)) +
-                formatParagraph(tr("You can deactivate the node and unlock the coins at any time."))));
+                formatParagraph(tr("Registering a masternode locks %1 as collateral in your wallet.").arg(collateralAmountStr)) +
+                formatParagraph(tr("The coins remain yours. Deactivate the node to unlock them."))));
 
     // Frame 3
     setCssProperty(ui->labelTitle3, "text-title-dialog");
     setCssProperty(ui->labelMessage3, "text-main-grey");
 
-    ui->labelMessage3->setText(formatHtmlContent(
-                formatParagraph(tr("A transaction of %1 will be made").arg(collateralAmountStr)) +
-                formatParagraph(tr("to a new empty address in your wallet.")) +
-                formatParagraph(tr("The Address is labeled under the master node's name."))));
+    QString message3 = formatParagraph(tr("The registration transaction will embed the %1 collateral, "
+                    "which remains yours and is locked while the node runs.").arg(collateralAmountStr));
+    if (Params().SupportsPQ()) message3 +=
+        formatParagraph(tr("After this wizard, review and confirm the registration and fee before keys are created. "
+                           "Encryption and backups are optional in wallet settings. Cancelling the wizard sends no coins "
+                           "and creates no keys; if the fee changes before signing, no transaction is sent."));
+    ui->labelMessage3->setText(formatHtmlContent(message3));
 
     initCssEditLine(ui->lineEditName);
     // MN alias must not contain spaces or "#" character
@@ -95,14 +108,8 @@ MasterNodeWizardDialog::MasterNodeWizardDialog(WalletModel* model, MNModel* _mnM
     initCssEditLine(ui->lineEditIpAddress);
     initCssEditLine(ui->lineEditPort);
     ui->stackedWidget->setCurrentIndex(pos);
-    ui->lineEditPort->setEnabled(false);    // use default port number
-    if (walletModel->isRegTestNetwork()) {
-        ui->lineEditPort->setText("51616");
-    } else if (walletModel->isTestNetwork()) {
-        ui->lineEditPort->setText("41616");
-    } else {
-        ui->lineEditPort->setText("31616");
-    }
+    ui->lineEditPort->setEnabled(Params().SupportsPQ());
+    ui->lineEditPort->setText(QString::number(Params().GetDefaultPort()));
 
     // Confirm icons
     ui->stackedIcon1->addWidget(icConfirm1);
@@ -128,6 +135,7 @@ MasterNodeWizardDialog::MasterNodeWizardDialog(WalletModel* model, MNModel* _mnM
 
 void MasterNodeWizardDialog::showEvent(QShowEvent *event)
 {
+    FocusedDialog::showEvent(event);
     if (ui->btnNext) ui->btnNext->setFocus();
 }
 
@@ -177,9 +185,35 @@ void MasterNodeWizardDialog::accept()
 
 bool MasterNodeWizardDialog::createMN()
 {
+    try {
+        return createMNInternal();
+    } catch (const std::exception& e) {
+        returnStr = tr("Unexpected error: %1").arg(QString::fromStdString(e.what()));
+        return false;
+    } catch (...) {
+        returnStr = tr("Unexpected error");
+        return false;
+    }
+}
+
+bool MasterNodeWizardDialog::createMNInternal()
+{
     if (!walletModel) {
         returnStr = tr("walletModel not set");
         return false;
+    }
+
+    // The controller page prepares and confirms the PQ transaction only after
+    // this familiar input wizard has completed. Cancelling this input wizard
+    // creates no keys; declining the later fee review retains backed keys.
+    if (Params().SupportsPQ()) {
+        const auto endpoint = LookupNumeric(service().toStdString());
+        if (alias().isEmpty() || !ui->lineEditName->hasAcceptableInput() ||
+            !endpoint.IsValid() || !endpoint.GetPort()) {
+            returnStr = tr("Enter a name, a numeric IP address and a port from 1 to 65535.");
+            return false;
+        }
+        return true;
     }
 
     // validate IP address
@@ -204,41 +238,55 @@ bool MasterNodeWizardDialog::createMN()
     std::string ipAddress = addressStr.toStdString();
     std::string port = portStr.toStdString();
 
-    // create the mn key
-    CKey secret;
-    secret.MakeNewKey(false);
-    std::string mnKeyString = KeyIO::EncodeSecret(secret);
+    // Deterministic masternode flow: generate the BLS operator key, write the
+    // 3-field conf entry and submit the registration. The registration
+    // transaction embeds and locks the collateral, so no collateral tx is
+    // created here.
+    CBLSSecretKey operatorKey;
+    operatorKey.MakeNewKey();
+    std::string opKey = bls::EncodeSecret(Params(), operatorKey);
 
-    // Look for a valid collateral utxo
-    COutPoint collateralOut;
-
-    // If not found create a new collateral tx
-    if (!walletModel->getMNCollateralCandidate(collateralOut)) {
-        // New receive address
-        auto r = walletModel->getNewAddress(alias);
-        if (!r) {
-            // generate address fail
-            returnStr = tr(r.getError().c_str());
-            return false;
-        }
-
-        if (!mnModel->createMNCollateral(addressLabel,
-                                         QString::fromStdString(r.getObjResult()->ToString()),
-                                         collateralOut,
-                                         returnStr)) {
-            // error str set internally
-            return false;
-        }
-    }
-
-    mnEntry = mnModel->createLegacyMN(collateralOut, alias, ipAddress, port, mnKeyString, returnStr);
+    mnEntry = mnModel->createDMNEntry(alias, ipAddress, port, opKey, returnStr);
     if (!mnEntry) {
-        // error str set inside createLegacyMN
+        // error str set inside createDMNEntry
         return false;
     }
 
-    returnStr = tr("Masternode created! Wait %1 confirmations before starting it.").arg(mnModel->getMasternodeCollateralMinConf());
+    std::string strError;
+    if (!mnModel->startDMN(*mnEntry, strError)) {
+        returnStr = tr("Masternode entry created but could not be started:\n%1").arg(QString::fromStdString(strError));
+        return false;
+    }
+
+    returnStr = tr("Deterministic masternode started! To configure the VPS, add to cteamcoin.conf:\n\n"
+                   "-mnoperatorprivatekey=%1\n\n"
+                   "masternode.conf entry:\n\n"
+                   "%2 %3:%4 %1\n\n"
+                   "The registration transaction embeds the %5 collateral and locks it "
+                   "while the node runs.").arg(
+                       QString::fromStdString(opKey),
+                       addressLabel,
+                       addressStr,
+                       portStr,
+                       GUIUtil::formatBalance(mnModel->getMNCollateralRequiredAmount()));
     return true;
+}
+
+QString MasterNodeWizardDialog::alias() const
+{
+    return ui->lineEditName->text().trimmed();
+}
+
+QString MasterNodeWizardDialog::service() const
+{
+    auto ip = ui->lineEditIpAddress->text().trimmed();
+    bool validPort = false;
+    const auto portText = ui->lineEditPort->text().trimmed();
+    const auto port = portText.isEmpty() ? unsigned(Params().GetDefaultPort()) : portText.toUInt(&validPort);
+    if (portText.isEmpty()) validPort = true;
+    if (!validPort || !port || port > 65535 || ip.isEmpty()) return {};
+    if (ip.contains(':') && !ip.startsWith('[')) ip = '[' + ip + ']';
+    return ip + ':' + QString::number(port);
 }
 
 void MasterNodeWizardDialog::onBackClicked()

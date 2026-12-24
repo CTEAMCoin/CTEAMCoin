@@ -1,5 +1,5 @@
 // Copyright (c) 2021-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -12,6 +12,7 @@
 #include "mnmodel.h"
 #include "proposalinfodialog.h"
 #include "qtutils.h"
+#include "tooltipmenu.h"
 #include "votedialog.h"
 
 #include <QDesktopServices>
@@ -34,11 +35,13 @@ void initComboView(PWidget* parent, QComboBox* comboBox, const QString& filterHi
     comboBox->setCurrentIndex(0);
 }
 
-GovernanceWidget::GovernanceWidget(PIVXGUI* parent) :
+GovernanceWidget::GovernanceWidget(OrganicLifeGUI* parent) :
         PWidget(parent),
         ui(new Ui::governancewidget)
 {
     ui->setupUi(this);
+    ui->horizontalLayout_1->setContentsMargins(28, 24, 28, 24);
+    ui->horizontalLayout_1->setSpacing(24);
     this->setStyleSheet(parent->styleSheet());
 
     ui->left->setAttribute(Qt::WA_StyledBackground, true);
@@ -65,6 +68,8 @@ GovernanceWidget::GovernanceWidget(PIVXGUI* parent) :
     setCssProperty(ui->mainContainer, "governance-dashboard-surface");
     setCssProperty(ui->scrollArea, "governance-dashboard-surface");
     setCssProperty(ui->emptyContainer, "governance-dashboard-surface");
+    ui->mainContainer->setProperty("designRole", QStringLiteral("content-card"));
+    ui->emptyContainer->setProperty("designRole", QStringLiteral("content-card"));
 
     /* Title */
     ui->labelTitle->setText(tr("Governance"));
@@ -124,14 +129,15 @@ GovernanceWidget::GovernanceWidget(PIVXGUI* parent) :
 
     // Create proposal
     setCssProperty(ui->btnCreateProposal, "governance-header-cta", true);
-    ui->btnCreateProposal->setMinimumHeight(64);
-    ui->btnCreateProposal->setMaximumHeight(64);
+    ui->btnCreateProposal->setProperty("controlRole", QStringLiteral("side-action"));
+    ui->btnCreateProposal->setMinimumHeight(96);
+    ui->btnCreateProposal->setMaximumHeight(96);
     ui->btnCreateProposal->setTitleClassAndText("governance-cta-title", tr("Create Proposal"));
     ui->btnCreateProposal->setSubTitleClassAndText("governance-cta-subtitle", tr("Prepare and submit a new proposal."));
     ui->btnCreateProposal->setRightIconClass("governance-cta-arrow", true);
     if (QWidget* ctaBody = ui->btnCreateProposal->findChild<QWidget*>("layoutOptions2")) {
         ctaBody->setAttribute(Qt::WA_Hover, true);
-        ctaBody->setContentsMargins(12, 6, 8, 6);
+        ctaBody->setContentsMargins(16, 12, 12, 12);
     }
     connect(ui->btnCreateProposal, &OptionButton::clicked, this, &GovernanceWidget::onCreatePropClicked);
     ui->emptyContainer->setVisible(false);
@@ -167,7 +173,7 @@ void GovernanceWidget::onFilterChanged(const QString& value)
 
 void GovernanceWidget::onVoteForPropClicked(const ProposalInfo& proposalInfo)
 {
-    if (!governanceModel->isTierTwoSync()) {
+    if (!governanceModel->isChainReady()) {
         inform(tr("Node is syncing. Please wait."));
         return;
     }
@@ -181,7 +187,7 @@ void GovernanceWidget::onVoteForPropClicked(const ProposalInfo& proposalInfo)
         return;
     }
     window->showHide(true);
-    VoteDialog* dialog = new VoteDialog(window, governanceModel, mnModel, walletModel.get());
+    VoteDialog* dialog = new VoteDialog(window, governanceModel, mnModel, walletModel.data());
     dialog->setProposal(proposalInfo);
     const bool accepted = openDialogWithOpaqueBackgroundY(dialog, window, 4.5, 12, false);
     window->showHide(false);
@@ -197,7 +203,7 @@ void GovernanceWidget::onCreatePropClicked()
 {
     if (!walletModel || !governanceModel || !clientModel) return;
 
-    if (!governanceModel->isTierTwoSync()) {
+    if (!governanceModel->isChainReady()) {
         inform(tr("Node is syncing. Please wait."));
         return;
     }
@@ -221,8 +227,7 @@ void GovernanceWidget::onCreatePropClicked()
         return;
     }
 
-    auto balance = walletModel->GetWalletBalances();
-    if (balance.balance <= governanceModel->getProposalFeeAmount()) {
+    if (governanceModel->getCoinLockableBalance() <= governanceModel->getProposalFeeAmount()) {
         inform(tr("Cannot create proposal, need to have at least %1 to pay for the proposal fee").arg(
                   GUIUtil::formatBalance(governanceModel->getProposalFeeAmount() + walletModel->getNetMinFee()).toStdString().c_str()));
         return;
@@ -235,7 +240,7 @@ void GovernanceWidget::onCreatePropClicked()
     if (accepted) {
         // future: make this refresh atomic, no need to refresh the entire grid.
         tryGridRefresh(true);
-        inform(tr("Proposal transaction fee broadcasted!"));
+        inform(tr("PQ proposal broadcasted!"));
     }
     dialog->deleteLater();
 }
@@ -336,7 +341,7 @@ void GovernanceWidget::setMNModel(MNModel* _mnModel)
 
 void GovernanceWidget::loadWalletModel()
 {
-    governanceModel->setWalletModel(walletModel);
+    if (governanceModel) governanceModel->setWalletModel(walletModel);
 }
 
 void GovernanceWidget::showEvent(QShowEvent *event)
@@ -347,7 +352,7 @@ void GovernanceWidget::showEvent(QShowEvent *event)
     }
 
     if (clientModel && governanceModel) {
-        clientModel->startMasternodesTimer();
+        tierTwoSynced(governanceModel->isChainReady());
         tryGridRefresh(true); // future: move to background worker
         if (!refreshTimer->isActive()) {
             refreshTimer->start(1000 * 60 * 3.5); // Try to refresh screen 3.5 minutes
@@ -364,9 +369,6 @@ void GovernanceWidget::hideEvent(QHideEvent *event)
 {
     if (refreshTimer) {
         refreshTimer->stop();
-    }
-    if (clientModel) {
-        clientModel->stopMasternodesTimer();
     }
 }
 

@@ -14,7 +14,7 @@
 - (NSString *)__bundleIdentifier
 {
     if (self == [NSBundle mainBundle]) {
-        return @"io.pivx.Pivx-Qt";
+        return @"org.cteampq.cteampq-qt";
     } else {
         return [self __bundleIdentifier];
     }

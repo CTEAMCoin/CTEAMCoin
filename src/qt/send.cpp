@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -11,6 +11,7 @@
 #include "bitcoinunits.h"
 #include "clientmodel.h"
 #include "coincontrol.h"
+#include "chainparams.h"
 #include "destination_io.h"
 #include "guitransactionsutils.h"
 #include "key_io.h"
@@ -19,6 +20,8 @@
 #include "operationresult.h"
 #include "optionbutton.h"
 #include "optionsmodel.h"
+#include "pqwalletui.h"
+#include "pqtransaction.h"
 #include "qt/walletmodel.h"
 #include "qtutils.h"
 #include "sapling/address.h"
@@ -26,6 +29,20 @@
 #include "script/standard.h"
 #include "sendchangeaddressdialog.h"
 #include "sendconfirmdialog.h"
+
+#include <QDir>
+#include <QVBoxLayout>
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include <QTimer>
+#include <policy/policy.h>
+#include <univalue.h>
+#include <validation.h>
+#include <wallet/rpcwallet.h>
+#include <wallet/wallet.h>
+#endif
+
+#include <algorithm>
+#include <QInputDialog>
 
 #define REQUEST_PREPARE_TX 1
 #define REQUEST_REFRESH_BALANCE 2
@@ -88,20 +105,24 @@ bool SendWidget::shouldAutoAbandonFailedCommit(const WalletModel::SendCoinsRetur
            !sendStatus.commitRes.hashTx.IsNull();
 }
 
-SendWidget::SendWidget(PIVXGUI* parent) :
+SendWidget::SendWidget(OrganicLifeGUI* parent) :
     PWidget(parent),
     ui(new Ui::send)
 {
     ui->setupUi(this);
 
     this->setStyleSheet(parent->styleSheet());
+    setAttribute(Qt::WA_StyledBackground, true);
+    setCssProperty(this, "payment-page");
 
     /* Containers */
-    setCssProperty(ui->left, "container");
-    ui->left->setContentsMargins(0,0,0,20);
+    ui->horizontalLayout_2->setContentsMargins(16, 16, 16, 16);
+    ui->horizontalLayout_2->setSpacing(12);
+    setCssProperty(ui->left, "screen-main-surface");
+    ui->left->setContentsMargins(0, 0, 0, 0);
     ui->right->setAttribute(Qt::WA_StyledBackground, true);
     setCssProperty(ui->right, "screen-side-rail");
-    ui->right->setContentsMargins(0,10,0,0);
+    ui->right->setContentsMargins(0, 0, 0, 0);
     ui->container_right->setContentsMargins(0, 0, 0, 0);
     ui->container_right->setSpacing(6);
     ui->verticalLayout_4->removeItem(ui->verticalSpacer_8);
@@ -110,6 +131,57 @@ SendWidget::SendWidget(PIVXGUI* parent) :
     ui->verticalLayout_4->setSpacing(6);
     ui->containerHeader->setAttribute(Qt::WA_StyledBackground, true);
     setCssProperty(ui->containerHeader, "screen-header-band");
+    ui->horizontalSpacer->changeSize(16, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
+    ui->groupBox->setMinimumHeight(40);
+    ui->pushLeft->setFixedHeight(36);
+    ui->pushRight->setFixedHeight(36);
+    ui->containerHeader->setMinimumHeight(96);
+    ui->horizontalLayout_2->setContentsMargins(28, 24, 28, 24);
+    ui->horizontalLayout_2->setSpacing(24);
+    ui->containerHeader->setProperty("designRole", "page-heading");
+    ui->horizontalLayout_3->setContentsMargins(0, 0, 0, 12);
+    ui->right->setMinimumWidth(280);
+    ui->right->setMaximumWidth(340);
+
+    int recipientLabelsIndex = -1;
+    for (int i = 0; i < ui->verticalLayout_22->count(); ++i) {
+        if (ui->verticalLayout_22->itemAt(i)->layout() == ui->horizontalLayout) {
+            recipientLabelsIndex = i;
+            break;
+        }
+    }
+    const int recipientRowsIndex = ui->verticalLayout_22->indexOf(ui->scrollArea);
+    Q_ASSERT(recipientLabelsIndex >= 0);
+    Q_ASSERT(recipientRowsIndex >= 0);
+    const int recipientCardIndex = qMin(recipientLabelsIndex, recipientRowsIndex);
+
+    ui->verticalLayout_22->removeItem(ui->horizontalLayout);
+    ui->verticalLayout_22->removeWidget(ui->scrollArea);
+    auto* recipientFormCard = new QWidget(ui->left);
+    recipientFormCard->setObjectName(QStringLiteral("recipientFormCard"));
+    recipientFormCard->setProperty("designRole", QStringLiteral("content-card"));
+    recipientFormCard->setAttribute(Qt::WA_StyledBackground, true);
+    auto* recipientFormLayout = new QVBoxLayout(recipientFormCard);
+    recipientFormLayout->setContentsMargins(0, 10, 0, 0);
+    recipientFormLayout->setSpacing(12);
+    recipientFormLayout->addLayout(ui->horizontalLayout);
+    recipientFormLayout->addWidget(ui->scrollArea, 1);
+    ui->verticalLayout_22->insertWidget(recipientCardIndex, recipientFormCard, 1);
+    for (int i = 0; i < ui->verticalLayout_22->count(); ++i) {
+        ui->verticalLayout_22->setStretch(i, 0);
+    }
+    ui->verticalLayout_22->setStretch(ui->verticalLayout_22->indexOf(recipientFormCard), 1);
+    ui->scrollArea->setMinimumHeight(160);
+    recipientFormCard->setMaximumHeight(300);
+    ui->verticalLayout_22->addStretch(1);
+
+    ui->scrollArea->setProperty("designRole", QStringLiteral("content-card-body"));
+    ui->scrollArea->setAttribute(Qt::WA_StyledBackground, true);
+    ui->scrollArea->setStyleSheet(QString());
+    ui->scrollAreaWidgetContents->setProperty("designRole", QStringLiteral("content-card-body"));
+    ui->scrollAreaWidgetContents->setAttribute(Qt::WA_StyledBackground, true);
+    ui->scrollAreaWidgetContents->setStyleSheet(QString());
+    ui->verticalLayout_7->setContentsMargins(0, 8, 0, 0);
 
     /* Light Font */
     QFont fontLight;
@@ -119,7 +191,9 @@ SendWidget::SendWidget(PIVXGUI* parent) :
     setCssProperty(ui->labelTitle, "screen-header-title");
     ui->labelTitle->setFont(fontLight);
     setCssProperty(ui->labelSubtitle1, "screen-header-subtitle");
+    if (Params().SupportsPQ()) ui->labelSubtitle1->setText(tr("Enter a recipient and amount to send CTEAM."));
     ui->labelSubtitle1->setWordWrap(true);
+    ui->labelSubtitle1->setMaximumWidth(QWIDGETSIZE_MAX);
 
     /* Button Group */
     setCssProperty(ui->pushLeft, "btn-check-left");
@@ -151,8 +225,8 @@ SendWidget::SendWidget(PIVXGUI* parent) :
 
     // Uri
     setCssProperty(ui->btnUri, "screen-side-option", true);
-    ui->btnUri->setTitleClassAndText("btn-title-grey", tr("Open URI"));
-    ui->btnUri->setSubTitleClassAndText("text-subtitle", tr("Parse a CTEAM URI"));
+    ui->btnUri->setTitleClassAndText("btn-title-grey", tr("Open payment request"));
+    ui->btnUri->setSubTitleClassAndText("text-subtitle", tr("Fill in an address and amount from a payment link"));
 
     // Shield coins
     setCssProperty(ui->btnShieldCoins, "screen-side-option", true);
@@ -184,7 +258,7 @@ SendWidget::SendWidget(PIVXGUI* parent) :
     setCssProperty(ui->labelTitleTotalRemaining, "text-title");
     setCssProperty(ui->labelAmountRemaining, "text-body1");
 
-    // Coin icon removed - no longer showing CTEAM icon in send widget
+    // Coin icon removed - no longer showing OrganicLife icon in send widget
 
     // Entry
     addEntry();
@@ -199,11 +273,12 @@ SendWidget::SendWidget(PIVXGUI* parent) :
     connect(ui->pushButtonAddRecipient, &QPushButton::clicked, this, &SendWidget::onAddEntryClicked);
     connect(ui->pushButtonClear, &QPushButton::clicked, [this](){clearAll(true);});
 
-    coinControlDialog = new CoinControlDialog();
+    coinControlDialog = new CoinControlDialog(window);
 }
 
 void SendWidget::refreshAmounts()
 {
+    if (!walletModel || !walletModel->getOptionsModel()) return;
     CAmount total = 0;
     QMutableListIterator<SendMultiRow*> it(entries);
     while (it.hasNext()) {
@@ -218,7 +293,44 @@ void SendWidget::refreshAmounts()
     CAmount totalAmount = 0;
     CAmount delegatedBalance = 0;
     QString titleTotalRemaining;
-    if (coinControlDialog->coinControl->HasSelected()) {
+    if (Params().SupportsPQ()) {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        bool balanceKnown = true;
+        pqshwallet::Recipient receiver;
+        const bool privatePayment = pqshwallet::Available() && !entries.isEmpty() &&
+            (!isTransparent || pqshwallet::DecodeAddress(entries.first()->getAddress().toStdString(), receiver));
+        if (pqshwallet::Available()) {
+            ui->btnCoinControl->setVisible(!privatePayment || coinControlDialog->coinControl->HasSelected());
+            ui->btnChangeAddress->setVisible(!privatePayment || !coinControlDialog->coinControl->destPQChange.empty());
+        }
+        if (pqshwallet::Available() && !isCustomFeeSelected) {
+            ui->pushButtonFee->setEnabled(true);
+            ui->pushButtonFee->setText(privatePayment ?
+                tr("Fee %1").arg(BitcoinUnits::formatWithUnit(nDisplayUnit, shieldedFee)) : tr("Customize Fee"));
+        }
+        if (!isTransparent && pqshwallet::Available()) {
+            const auto cached = walletModel->GetWalletBalances();
+            if (cached.shielded_balance_known && walletModel->isWalletUnlocked()) {
+                totalAmount = cached.shielded_balance - total;
+                titleTotalRemaining = tr("Shielded remaining");
+            } else {
+                balanceKnown = false;
+                titleTotalRemaining = tr("Shielded balance unavailable");
+            }
+        } else
+#endif
+        {
+            totalAmount = (coinControlDialog->coinControl->HasSelected()
+                ? walletModel->getUnlockedBalance(coinControlDialog->coinControl)
+                : walletModel->GetWalletBalances().balance) - total;
+            titleTotalRemaining = coinControlDialog->coinControl->HasSelected()
+                ? tr("Selected coins remaining") : tr("Available remaining");
+        }
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (privatePayment && total > 0 && !entries.first()->getSubtractFeeFromAmount() &&
+            balanceKnown) totalAmount -= shieldedFee;
+#endif
+    } else if (coinControlDialog->coinControl->HasSelected()) {
         // Set remaining balance to the sum of the coinControl selected inputs
         std::vector<OutPointWrapper> coins;
         coinControlDialog->coinControl->ListSelected(coins);
@@ -231,7 +343,8 @@ void SendWidget::refreshAmounts()
     } else {
         interfaces::WalletBalances balances = walletModel->GetWalletBalances();
         if (isTransparent) {
-            totalAmount = balances.balance - balances.shielded_balance - walletModel->getLockedBalance(isTransparent) - total;
+            totalAmount = (Params().SupportsPQ() ? balances.balance : (balances.balance - balances.shielded_balance))
+                          - walletModel->getLockedBalance(isTransparent) - total;
             if (!fDelegationsChecked) {
                 totalAmount -= balances.delegate_balance;
             }
@@ -243,7 +356,7 @@ void SendWidget::refreshAmounts()
         titleTotalRemaining = tr("Unlocked remaining");
     }
 
-    QString type = isTransparent ? "transparent" : "shielded";
+    QString type = Params().SupportsPQ() ? QString() : (isTransparent ? "transparent" : "shielded");
     QString labelAmountRemaining = GUIUtil::formatBalance( totalAmount, nDisplayUnit, false) + " " + type;
     QMetaObject::invokeMethod(this, "updateAmounts", Qt::QueuedConnection,
                               Q_ARG(QString, titleTotalRemaining),
@@ -269,6 +382,9 @@ void SendWidget::loadClientModel()
     if (clientModel) {
         connect(clientModel, &ClientModel::numBlocksChanged, [this](){
             if (customFeeDialog) customFeeDialog->updateFee();
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            if (pqshwallet::Available() && !isTransparent) tryRefreshAmounts();
+#endif
         });
     }
 }
@@ -276,6 +392,27 @@ void SendWidget::loadClientModel()
 void SendWidget::loadWalletModel()
 {
     if (walletModel) {
+        const bool pqMode = Params().SupportsPQ();
+        pqBackupDirectory = pqMode ? PQWalletUI::backupDirectory(walletModel) : QString();
+        bool showSources = !pqMode;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        showSources |= pqshwallet::Available();
+#endif
+        ui->pushLeft->setVisible(showSources);
+        ui->pushRight->setVisible(showSources);
+        if (pqMode) {
+            isTransparent = true;
+            ui->pushLeft->setChecked(true);
+            ui->groupBox->setVisible(showSources);
+        }
+        ui->pushButtonAddRecipient->setVisible(!pqMode);
+        ui->pushButtonFee->show();
+        ui->coinWidget->show();
+        ui->labelSubtitle2->setVisible(!pqMode);
+        ui->btnCoinControl->show();
+        ui->btnChangeAddress->show();
+        ui->btnShieldCoins->setVisible(false);
+        ui->checkBoxDelegations->setVisible(false);
         if (walletModel->getOptionsModel()) {
             // display unit
             nDisplayUnit = walletModel->getOptionsModel()->getDisplayUnit();
@@ -285,6 +422,7 @@ void SendWidget::loadWalletModel()
         for (SendMultiRow *entry : entries) {
             if (entry) {
                 entry->setWalletModel(walletModel);
+                entry->setPQMode(pqMode);
             }
         }
 
@@ -299,7 +437,34 @@ void SendWidget::loadWalletModel()
         //connect(walletModel->getOptionsModel(), &OptionsModel::coinControlFeaturesChanged, [this](){});
         //ui->frameCoinControl->setVisible(model->getOptionsModel()->getCoinControlFeatures());
         //coinControlUpdateLabels();
+        connect(walletModel, &WalletModel::balanceChanged, this, [this](){ tryRefreshAmounts(); });
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshwallet::Available())
+            connect(walletModel, &WalletModel::encryptionStatusChanged, this, [this](){ tryRefreshAmounts(); });
+#endif
+        tryRefreshAmounts();
     }
+}
+
+void SendWidget::clearWalletModel()
+{
+    shieldedFee = 2 * CENT;
+    cleanupNewPQKeys();
+    pqBackupDirectory.clear();
+    if (coinControlDialog) {
+        coinControlDialog->reject();
+        coinControlDialog->setModel(nullptr);
+        coinControlDialog->coinControl->SetNull();
+    }
+    if (customFeeDialog) {
+        customFeeDialog->reject();
+        delete customFeeDialog;
+        customFeeDialog = nullptr;
+    }
+    for (SendMultiRow* entry : entries) {
+        if (entry) entry->clearWalletModel();
+    }
+    PWidget::clearWalletModel();
 }
 
 void SendWidget::hideContactsMenu()
@@ -346,6 +511,7 @@ void SendWidget::resetChangeAddress()
     if (coinControlDialog) {
         coinControlDialog->coinControl->destShieldChange = boost::none;
         coinControlDialog->coinControl->destChange = CNoDestination();
+        coinControlDialog->coinControl->destPQChange.clear();
     }
     ui->btnChangeAddress->setActive(false);
 }
@@ -363,6 +529,7 @@ void SendWidget::clearEntries()
 
 void SendWidget::addEntry()
 {
+    if (walletModel && Params().SupportsPQ() && !entries.isEmpty()) return;
     if (entries.isEmpty()) {
         createEntry();
     } else {
@@ -385,7 +552,10 @@ void SendWidget::addEntry()
 SendMultiRow* SendWidget::createEntry()
 {
     SendMultiRow *sendMultiRow = new SendMultiRow(window, this);
-    if (this->walletModel) sendMultiRow->setWalletModel(this->walletModel);
+    if (this->walletModel) {
+        sendMultiRow->setWalletModel(this->walletModel);
+        sendMultiRow->setPQMode(Params().SupportsPQ());
+    }
     entries.append(sendMultiRow);
     ui->scrollAreaWidgetContents->layout()->addWidget(sendMultiRow);
     connect(sendMultiRow, &SendMultiRow::onContactsClicked, this, &SendWidget::onContactsClicked);
@@ -396,6 +566,7 @@ SendMultiRow* SendWidget::createEntry()
 
 void SendWidget::onAddEntryClicked()
 {
+    if (Params().SupportsPQ()) return;
     // Check prev valid entries before add a new one.
     for (SendMultiRow* entry : entries) {
         if (!entry || !entry->validate()) {
@@ -426,6 +597,10 @@ void SendWidget::setFocusOnLastEntry()
 
 void SendWidget::showHideCheckBoxDelegations(CAmount delegationBalance)
 {
+    if (Params().SupportsPQ()) {
+        ui->checkBoxDelegations->setVisible(false);
+        return;
+    }
     // Show checkbox only when there is any available owned delegation and
     // coincontrol is not selected, and we are trying to spend transparent PIVs.
     const bool isCControl = coinControlDialog ? coinControlDialog->coinControl->HasSelected() : false;
@@ -439,6 +614,194 @@ void SendWidget::showHideCheckBoxDelegations(CAmount delegationBalance)
                         GUIUtil::formatBalance(delegationBalance, nDisplayUnit, false))
         );
 }
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+bool PreparePrivatePayment(CWallet& wallet, bool transparent, const std::string& address,
+                           CAmount amount, CAmount shieldedFee, uint256& job, std::string& reason, const std::function<bool()>& backup)
+{
+    LOCK2(cs_main, wallet.cs_wallet);
+    reason.clear();
+    if (!pqshwallet::Available() || amount <= 0 || amount > pqshielded::MAX_AMOUNT - shieldedFee ||
+        shieldedFee <= 0 || shieldedFee > maxTxFee) {
+        reason = "Invalid shielded amount or wallet fee limit";
+        return false;
+    }
+    // The final proof length is only known after proving, so require the
+    // worst-case carrier relay floor before creating any change key.
+    const CAmount relayFloor = gArgs.IsArgSet("-minrelaytxfee")
+        ? ::minRelayTxFee.GetFee(pqshielded::MAX_TX_SIZE)
+        : CFeeRate(1000).GetFee(pqshielded::MAX_TX_SIZE);
+    if (shieldedFee < relayFloor) {
+        reason = "Shielded fee is below the minimum relay fee";
+        return false;
+    }
+    CMutableTransaction tx;
+    tx.nVersion = 3;
+    tx.nType = CTransaction::PQ;
+    tx.sapData = nullopt;
+    std::vector<COutPoint> selected;
+    std::vector<pqshwallet::Output> outputs;
+    pqshwallet::Recipient changeReceiver{};
+    bool generatedReceiver = false;
+    std::vector<std::string> generatedChanges;
+    const auto cleanup = [&](const std::string& failure) {
+        bool cleaned = true;
+        for (const auto& change : generatedChanges)
+            cleaned &= wallet.ErasePQAddress(change);
+        if (generatedReceiver) {
+            std::string cleanupReason;
+            cleaned &= wallet.ErasePQShieldedReceiver(changeReceiver, cleanupReason);
+        }
+        reason = cleaned ? failure : "The unused change key could not be removed; back up this wallet before retrying";
+        return false;
+    };
+    pqshwallet::Recipient receiver;
+    if (pqshwallet::DecodeAddress(address, receiver)) {
+        outputs.push_back({receiver, amount});
+    } else {
+        pq::KeyID id;
+        if (transparent || !pq::DecodeAddress(address, Params().NetworkIDString(), id)) {
+            reason = "Invalid withdrawal address";
+            return false;
+        }
+        const CTxOut withdrawal(amount, pq::GetScript(id));
+        if (IsDust(withdrawal, dustRelayFee)) {
+            reason = "Withdrawal amount is below the dust threshold";
+            return false;
+        }
+        tx.vout.push_back(withdrawal);
+    }
+
+    CAmount remaining = amount + shieldedFee;
+    // The circuit accepts at most two inputs. Persist fresh change before proving.
+    if (transparent) {
+        const auto coins = wallet.GetPQUnspent();
+        std::vector<const COutput*> sorted;
+        for (const auto& coin : coins) sorted.push_back(&coin);
+        std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->Value() > b->Value(); });
+        for (const auto* coin : sorted) {
+            tx.vin.emplace_back(coin->tx->GetHash(), coin->i);
+            remaining -= coin->Value();
+            if (remaining < 0) {
+                const CAmount changeAmount = -remaining;
+                if (IsDust(CTxOut(changeAmount, pq::GetScript(pq::KeyID{})), dustRelayFee)) {
+                    reason = "Change is below the dust threshold; adjust the amount, fee or selected inputs";
+                    return false;
+                }
+                std::string change;
+                pq::KeyID id;
+                if (!wallet.GeneratePQAddress(change, true) ||
+                    !pq::DecodeAddress(change, Params().NetworkIDString(), id)) {
+                    reason = "Could not save a new change address and backup";
+                    return false;
+                }
+                generatedChanges.push_back(change);
+                if (!backup()) return cleanup("Could not save a new change address and backup");
+                tx.vout.emplace_back(changeAmount, pq::GetScript(id));
+            }
+            if (remaining <= 0 || tx.vin.size() == 2) break;
+        }
+    } else {
+        std::vector<pqshwallet::Note> notes;
+        if (!wallet.GetPQShieldedNotes(*pcoinsTip, notes, reason)) return false;
+        std::sort(notes.begin(), notes.end(), [](const auto& a, const auto& b) { return a.value > b.value; });
+        for (const auto& note : notes) {
+            if (!note.position || note.spent || note.pending_spend || note.proving) continue;
+            selected.push_back(note.outpoint);
+            remaining -= note.value;
+            if (remaining < 0) {
+                pqshwallet::Recipient change;
+                if (!wallet.GeneratePQShieldedReceiver(change, reason, backup)) return false;
+                changeReceiver = change;
+                generatedReceiver = true;
+                outputs.push_back({change, -remaining});
+            }
+            if (remaining <= 0 || selected.size() == 2) break;
+        }
+    }
+    if (remaining > 0) {
+        reason = "Insufficient confirmed funds in two inputs including the fee";
+        return cleanup(reason);
+    }
+    if (!wallet.StartPQShieldedProof(*pcoinsTip, tx, selected, outputs, shieldedFee, reason))
+        return cleanup(reason.empty() ? "Could not prepare shielded proof" : reason);
+    job = wallet.PQShieldedJobID();
+    return true;
+}
+
+void SendWidget::sendPrivatePayment(const SendCoinsRecipient& recipient)
+{
+    QPointer<WalletModel> model(walletModel);
+    if (!model || isProcessing || ptrModelTx) return;
+    if (!PQWalletUI::ensureBackupDirectory(this, model, pqBackupDirectory) ||
+        !model || model != walletModel) return;
+    if (coinControlDialog->coinControl->HasSelected() || !coinControlDialog->coinControl->destPQChange.empty() ||
+        isCustomFeeSelected) {
+        showSendBlockingError(this, tr("Clear coin selection, custom change and custom fees before a shielded payment."));
+        return;
+    }
+    const bool transparent = isTransparent;
+    const auto address = recipient.address;
+    const CAmount confirmedFee = shieldedFee;
+    const auto amount = recipient.amount - (recipient.fSubtractFee ? confirmedFee : 0);
+    if (amount <= 0 || amount > pqshielded::MAX_AMOUNT - confirmedFee) {
+        showSendBlockingError(this, tr("Check the amount and the shielded fee."));
+        return;
+    }
+    const auto destination = address.size() > 100 ? address.left(40) + "…" + address.right(24) : address;
+    if (!ask(tr("Confirm shielded payment"),
+             tr("Send %1 to %2?\nFee: %3\nTotal: %4")
+                 .arg(BitcoinUnits::formatWithUnit(nDisplayUnit, amount), destination,
+                      BitcoinUnits::formatWithUnit(nDisplayUnit, confirmedFee),
+                      BitcoinUnits::formatWithUnit(nDisplayUnit, amount + confirmedFee))) ||
+        !model || model != walletModel) return;
+    auto unlock = model->requestUnlock();
+    if (!model || model != walletModel || !unlock.isValid()) return;
+
+    uint256 job;
+    std::string reason;
+    if (!PreparePrivatePayment(*model->getWallet(), transparent, address.toStdString(), amount, confirmedFee, job, reason, [&] {
+            return model && model == walletModel && PQWalletUI::backupSnapshot(model, pqBackupDirectory);
+        })) {
+        showSendBlockingError(this, QString::fromStdString(reason));
+        return;
+    }
+    LoadingDialog progress(window, tr("Preparing shielded payment"));
+    QTimer poll;
+    bool submitted = false;
+    QString error;
+    connect(&poll, &QTimer::timeout, &progress, [&]() {
+        if (!model || model != walletModel) { progress.reject(); return; }
+        try {
+            if (model->getWallet()->PQShieldedProofRunning()) return;
+            SubmitShieldedPayment(model->getWallet(), job);
+            submitted = true;
+            progress.accept();
+        } catch (const UniValue& e) {
+            const auto message = e["message"].get_str();
+            error = QString::fromStdString(message);
+            progress.reject();
+        } catch (const std::exception& e) {
+            error = QString::fromUtf8(e.what());
+            progress.reject();
+        }
+    });
+    poll.start(250);
+    progress.exec();
+    poll.stop();
+    if (model) {
+        LOCK(model->getWallet()->cs_wallet);
+        if (model->getWallet()->PQShieldedJobID() == job) model->getWallet()->CancelPQShieldedProof();
+    }
+    if (!model || model != walletModel) return;
+    if (!error.isEmpty()) showSendBlockingError(this, error);
+    else if (submitted) {
+        clearAll(false);
+        inform(tr("Transaction sent"));
+    }
+    tryRefreshAmounts();
+}
+#endif
 
 void SendWidget::onSendClicked()
 {
@@ -481,6 +844,14 @@ void SendWidget::onSendClicked()
         return;
     }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    pqshwallet::Recipient receiver;
+    if (pqshwallet::Available() && recipients.size() == 1 &&
+        (!isTransparent || pqshwallet::DecodeAddress(recipients.first().address.toStdString(), receiver))) {
+        sendPrivatePayment(recipients.first());
+        return;
+    }
+#endif
     ProcessSend(recipients, hasShieldedOutput);
 }
 
@@ -496,7 +867,14 @@ void SendWidget::ProcessSend(QList<SendCoinsRecipient>& recipients, bool hasShie
         }
     }
 
-    auto ptrUnlockedContext = std::make_unique<WalletModel::UnlockContext>(walletModel->requestUnlock());
+    QPointer<WalletModel> operationWallet(walletModel);
+    if (Params().SupportsPQ()) {
+        if (!PQWalletUI::ensureBackupDirectory(this, operationWallet, pqBackupDirectory) ||
+            operationWallet.isNull() || walletModel != operationWallet) return;
+    }
+
+    auto ptrUnlockedContext = std::make_unique<WalletModel::UnlockContext>(operationWallet->requestUnlock());
+    if (operationWallet.isNull() || walletModel != operationWallet) return;
     if (!ptrUnlockedContext->isValid()) {
         // Unlock wallet was cancelled
         showSendBlockingError(this, tr("Cannot send, wallet locked."));
@@ -513,21 +891,30 @@ void SendWidget::ProcessSend(QList<SendCoinsRecipient>& recipients, bool hasShie
     }
     ptrModelTx = new WalletModelTransaction(recipients);
     ptrModelTx->useV2 = isShieldedTx;
+    if (Params().SupportsPQ()) beginPQPreparation();
 
-    // Prepare tx
-    window->showHide(true);
-    LoadingDialog *dialog = new LoadingDialog(window, makePrepareLoadingContent(recipients, nDisplayUnit, isShieldedTx));
-    dialog->execute(this, REQUEST_PREPARE_TX, std::move(ptrUnlockedContext));
-    openDialogWithOpaqueBackgroundFullScreen(dialog, window);
+    // PQ work stays on the GUI thread so a wallet cannot be unloaded while its
+    // model is being used. Legacy transactions retain their existing worker.
+    if (Params().SupportsPQ()) {
+        const OperationResult result = prepareTransparent(ptrModelTx);
+        processingResult = bool(result);
+        if (!result) processingResultError = tr(result.getError().c_str());
+    } else {
+        window->showHide(true);
+        LoadingDialog *dialog = new LoadingDialog(window, makePrepareLoadingContent(recipients, nDisplayUnit, isShieldedTx));
+        dialog->execute(this, REQUEST_PREPARE_TX, std::move(ptrUnlockedContext));
+        openDialogWithOpaqueBackgroundFullScreen(dialog, window);
+    }
 
     // If all went well, ask if want to broadcast it
     if (processingResult) {
         if (sendFinalStep()) {
             updateEntryLabels(ptrModelTx->getRecipients());
         }
-    } else if (!processingResultError->isEmpty()){
+    } else if (processingResultError && !processingResultError->isEmpty()) {
         showSendBlockingError(this, *processingResultError);
     }
+    cleanupNewPQKeys();
 
     // Process finished, can reset the tx model now. todo: this can get wrapped on a cached struct.
     delete ptrModelTx;
@@ -592,6 +979,13 @@ bool SendWidget::sendFinalStep()
     dialog->adjustSize();
     openDialogWithOpaqueBackgroundY(dialog, window, 3, 15);
 
+    if (Params().SupportsPQ() &&
+        (pqPreparationWallet.isNull() || walletModel != pqPreparationWallet)) {
+        showSendBlockingError(this, tr("The active wallet changed. The transaction was not sent."));
+        dialog->deleteLater();
+        return false;
+    }
+
     if (dialog->isConfirm()) {
         if (clientModel) {
             if (!clientModel->getNetworkActive()) {
@@ -604,12 +998,29 @@ bool SendWidget::sendFinalStep()
                 return false;
             }
         }
-        // broadcast the prepared transaction in a worker so UI remains responsive
+    if (Params().SupportsPQ()) {
+            if (!PQWalletUI::backupSnapshot(walletModel, pqBackupDirectory)) {
+                showSendBlockingError(this,
+                    tr("Could not save the wallet backup in %1. The payment was not sent. "
+                       "Check the folder permissions and free space, or choose another backup folder in Settings.")
+                        .arg(QDir::toNativeSeparators(pqBackupDirectory)));
+                dialog->deleteLater();
+                return false;
+            }
+            pqPreparationTracked = false;
+            pqPreparationWallet.clear();
+            pqAddressesBeforePrepare.clear();
+        }
         sendCoinsStatus = WalletModel::SendCoinsReturn(WalletModel::TransactionCommitFailed);
-        const int peersCount = clientModel ? clientModel->getNumConnections(CONNECTIONS_ALL) : 0;
-        LoadingDialog* broadcastDialog = new LoadingDialog(window, makeBroadcastLoadingContent(peersCount));
-        broadcastDialog->execute(this, REQUEST_BROADCAST_TX);
-        openDialogWithOpaqueBackgroundFullScreen(broadcastDialog, window);
+    if (Params().SupportsPQ()) {
+            sendCoinsStatus = walletModel->sendCoins(*ptrModelTx);
+        } else {
+            // Keep the established responsive worker for legacy transactions.
+            const int peersCount = clientModel ? clientModel->getNumConnections(CONNECTIONS_ALL) : 0;
+            LoadingDialog* broadcastDialog = new LoadingDialog(window, makeBroadcastLoadingContent(peersCount));
+            broadcastDialog->execute(this, REQUEST_BROADCAST_TX);
+            openDialogWithOpaqueBackgroundFullScreen(broadcastDialog, window);
+        }
 
         // process send status and on error generate message shown to user
         GuiTransactionsUtils::ProcessSendCoinsReturnAndInform(
@@ -685,6 +1096,10 @@ void SendWidget::onError(QString error, int type)
 
 void SendWidget::tryRefreshAmounts()
 {
+    if (Params().SupportsPQ()) {
+        refreshAmounts();
+        return;
+    }
     if (!execute(REQUEST_REFRESH_BALANCE)) {
         inform(tr("Processing full, refreshing amounts later"));
     }
@@ -692,6 +1107,7 @@ void SendWidget::tryRefreshAmounts()
 
 void SendWidget::updateEntryLabels(const QList<SendCoinsRecipient>& recipients)
 {
+    if (Params().SupportsPQ()) return;
     for (const SendCoinsRecipient& rec : recipients) {
         QString label = rec.label;
         if (!label.isNull()) {
@@ -712,10 +1128,61 @@ void SendWidget::updateEntryLabels(const QList<SendCoinsRecipient>& recipients)
     }
 }
 
+void SendWidget::beginPQPreparation()
+{
+    pqPreparationWallet = walletModel;
+    pqAddressesBeforePrepare = walletModel->getWallet()->GetPQAddresses();
+    pqPreparationTracked = true;
+}
+
+bool SendWidget::cleanupNewPQKeys()
+{
+    if (!pqPreparationTracked) return true;
+
+    WalletModel* trackedWallet = pqPreparationWallet.data();
+    bool cleaned = trackedWallet != nullptr;
+    if (trackedWallet) {
+        for (const auto& address : trackedWallet->getWallet()->GetPQAddresses()) {
+            if (std::find(pqAddressesBeforePrepare.begin(), pqAddressesBeforePrepare.end(), address) ==
+                    pqAddressesBeforePrepare.end()) {
+                cleaned &= trackedWallet->getWallet()->ErasePQAddress(address);
+            }
+        }
+    }
+    pqAddressesBeforePrepare.clear();
+    pqPreparationTracked = false;
+    pqPreparationWallet.clear();
+    if (!cleaned) {
+        emitMessage(tr("Send Coins"),
+                    tr("An unused PQ change key could not be removed. Back up this wallet before closing it."),
+                    CClientUIInterface::MSG_ERROR);
+    }
+    return cleaned;
+}
+
 void SendWidget::onChangeAddressClicked()
 {
+    if (!walletModel) return;
+    QPointer<WalletModel> operationWallet(walletModel);
     showHideOp(true);
     SendChangeAddressDialog* dialog = new SendChangeAddressDialog(window, walletModel, isTransparent);
+    if (Params().SupportsPQ()) {
+        dialog->setAddress(QString::fromStdString(coinControlDialog->coinControl->destPQChange));
+        if (openDialogWithOpaqueBackgroundY(dialog, window, 3, 5) && operationWallet && walletModel == operationWallet) {
+            const QString address = dialog->getAddress();
+            pq::KeyID id;
+            const bool owned = address.isEmpty() ||
+                (pq::DecodeAddress(address.toStdString(), Params().NetworkIDString(), id) &&
+                 operationWallet->getWallet()->IsPQMine(CTxOut(0, pq::GetScript(id))));
+            if ((owned || ask(tr("External change address"), tr("This address is not in your wallet. Send the remaining coins there?"))) &&
+                operationWallet && walletModel == operationWallet) {
+                coinControlDialog->coinControl->destPQChange = address.toStdString();
+                ui->btnChangeAddress->setActive(!address.isEmpty());
+            }
+        }
+        dialog->deleteLater();
+        return;
+    }
     if (IsValidDestination(coinControlDialog->coinControl->destChange)) {
         dialog->setAddress(QString::fromStdString(EncodeDestination(coinControlDialog->coinControl->destChange)));
     } else if (coinControlDialog->coinControl->destShieldChange) {
@@ -791,6 +1258,33 @@ void SendWidget::onOpenUriClicked()
 
 void SendWidget::onChangeCustomFeeClicked()
 {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    pqshwallet::Recipient receiver;
+    if (pqshwallet::Available() && !isCustomFeeSelected && !entries.isEmpty() &&
+        (!isTransparent || pqshwallet::DecodeAddress(entries.first()->getAddress().toStdString(), receiver))) {
+        QPointer<WalletModel> selected(walletModel);
+        const int unit = nDisplayUnit;
+        bool ok = false;
+        const QString value = QInputDialog::getText(this, tr("Shielded payment fee"),
+            tr("Total transaction fee in %1").arg(BitcoinUnits::name(unit)), QLineEdit::Normal,
+            BitcoinUnits::format(unit, shieldedFee, false, BitcoinUnits::separatorNever), &ok);
+        if (!ok || !selected || selected != walletModel) return;
+        CAmount parsed = 0;
+        const CAmount relayFloor = gArgs.IsArgSet("-minrelaytxfee")
+            ? ::minRelayTxFee.GetFee(pqshielded::MAX_TX_SIZE)
+            : CFeeRate(1000).GetFee(pqshielded::MAX_TX_SIZE);
+        if (!BitcoinUnits::parse(unit, value, &parsed) || parsed <= 0 || parsed < relayFloor ||
+            parsed > maxTxFee || parsed >= pqshielded::MAX_AMOUNT) {
+            showSendBlockingError(this, tr("Enter a fee between %1 and %2.")
+                .arg(BitcoinUnits::formatWithUnit(unit, std::max<CAmount>(1, relayFloor)),
+                     BitcoinUnits::formatWithUnit(unit, maxTxFee)));
+            return;
+        }
+        shieldedFee = parsed;
+        refreshAmounts();
+        return;
+    }
+#endif
     showHideOp(true);
     if (!customFeeDialog) {
         customFeeDialog = new SendCustomFeeDialog(window, walletModel);
@@ -803,13 +1297,15 @@ void SendWidget::onChangeCustomFeeClicked()
 
 void SendWidget::onCoinControlClicked()
 {
+    if (!walletModel) return;
     if (walletModel->getBalance() > 0) {
         // future: move coin control initialization and refresh to a worker thread.
         if (!coinControlDialog->hasModel()) coinControlDialog->setModel(walletModel);
         coinControlDialog->setSelectionType(isTransparent);
-        coinControlDialog->refreshDialog();
         setCoinControlPayAmounts();
+        coinControlDialog->refreshDialog();
         coinControlDialog->exec();
+        if (!walletModel) return;
         ui->btnCoinControl->setActive(coinControlDialog->coinControl->HasSelected());
         tryRefreshAmounts();
     } else {
@@ -886,7 +1382,8 @@ void SendWidget::setCoinControlPayAmounts()
     QMutableListIterator<SendMultiRow*> it(entries);
     while (it.hasNext()) {
         const auto& entry = it.next();
-        coinControlDialog->addPayAmount(entry->getAmountValue(), entry->getValue().isShieldedAddr);
+        const auto recipient = entry->getValue();
+        coinControlDialog->addPayAmount(recipient.amount, recipient.isShieldedAddr, recipient.fSubtractFee);
     }
 }
 
@@ -983,12 +1480,13 @@ void SendWidget::onMenuClicked(SendMultiRow* entry)
     if (!this->menu) {
         this->menu = new TooltipMenu(window, this);
         this->menu->setCopyBtnText(tr("Add Memo"));
+        this->menu->setCopyBtnVisible(!Params().SupportsPQ());
         this->menu->setEditBtnText(tr("Save contact"));
         this->menu->setLastBtnVisible(true);
         this->menu->setLastBtnText(tr("Subtract fee"));
         this->menu->setMinimumHeight(157);
         this->menu->setMinimumSize(this->menu->width() + 30, this->menu->height());
-        connect(this->menu, &TooltipMenu::message, this, &AddressesWidget::message);
+        connect(this->menu, &TooltipMenu::message, this, &SendWidget::message);
         connect(this->menu, &TooltipMenu::onEditClicked, this, &SendWidget::onContactMultiClicked);
         connect(this->menu, &TooltipMenu::onDeleteClicked, this, &SendWidget::onDeleteClicked);
         connect(this->menu, &TooltipMenu::onCopyClicked, this, &SendWidget::onEntryMemoClicked);
@@ -1013,12 +1511,12 @@ void SendWidget::onContactMultiClicked()
         bool isStaking = false, isExchange = false, isShielded = false;
         auto pivAdd = Standard::DecodeDestination(address.toStdString(), isStaking, isExchange, isShielded);
 
-        if (!Standard::IsValidDestination(pivAdd) || isStaking) {
+        if (!walletModel->validateAddress(address) || isStaking) {
             inform(tr("Invalid address"));
             return;
         }
 
-        if (walletModel->isMine(pivAdd)) {
+        if (walletModel->isMine(address)) {
             inform(tr("Cannot store your own address as contact"));
             return;
         }
@@ -1038,8 +1536,9 @@ void SendWidget::onContactMultiClicked()
             if (label == dialog->getLabel()) {
                 return;
             }
-            if (walletModel->updateAddressBookLabels(pivAdd, dialog->getLabel().toStdString(),
-                    AddressBook::AddressBookPurpose::SEND)) {
+            if (Params().SupportsPQ()
+                    ? !walletModel->getAddressTableModel()->addRow(AddressTableModel::Send, dialog->getLabel(), address).isEmpty()
+                    : walletModel->updateAddressBookLabels(pivAdd, dialog->getLabel().toStdString(), AddressBook::AddressBookPurpose::SEND)) {
                 inform(tr("New Contact Stored"));
             } else {
                 inform(tr("Error Storing Contact"));

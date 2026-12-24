@@ -1,5 +1,5 @@
 // Copyright (c) 2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -101,12 +101,10 @@ EvoNotificationInterface* pEvoNotificationInterface;
 
 static void initBasics()
 {
-    initZKSNARKS();
     CScheduler::Function serviceLoop = std::bind(&CScheduler::serviceQueue, &scheduler);
     threadGroup.create_thread(std::bind(&TraceThread<CScheduler::Function>, "scheduler", serviceLoop));
     GetMainSignals().RegisterBackgroundSignalScheduler(scheduler);
 
-    zerocoinDB.reset(new CZerocoinDB(0, true));
     pSporkDB.reset(new CSporkDB(0, true));
     pblocktree.reset(new CBlockTreeDB(1 << 20, true));
     pcoinsdbview.reset(new CCoinsViewDB(1 << 23, true));
@@ -207,7 +205,6 @@ static void WalletProcessBlockBench(benchmark::State& state)
     pcoinsTip.reset();
     pcoinsdbview.reset();
     pblocktree.reset();
-    zerocoinDB.reset();
     pSporkDB.reset();
 }
 

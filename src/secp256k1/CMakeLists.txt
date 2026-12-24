@@ -204,7 +204,7 @@ if(MSVC)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
   try_append_c_flags(-Wall) # GCC >= 2.95 and probably many other compilers.
-endif()  
+endif()
 if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
   # Keep the following commands ordered lexicographically.
   try_append_c_flags(/wd4146) # Disable warning C4146 "unary minus operator applied to unsigned type, result still unsigned".

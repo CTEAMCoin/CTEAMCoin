@@ -1,5 +1,5 @@
 // Copyright (c) 2020-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -10,9 +10,12 @@
 #include "coincontrol.h"
 #include "blocksignature.h"
 #include "consensus/merkle.h"
+#include "kernel.h"
+#include "miner.h"
 #include "masternode-payments.h"
 #include "primitives/block.h"
-#include "script/sign.h"
+#include "pqtransaction.h"
+#include "stakeinput.h"
 #include "test/util/blocksutil.h"
 #include "tiertwo/tiertwo_sync_state.h"
 #include "timedata.h"
@@ -22,28 +25,76 @@
 #include "validation.h"
 #include "wallet/wallet.h"
 
+#include <algorithm>
 #include <boost/test/unit_test.hpp>
-
-bool CheckForCoins(CWallet* pwallet, std::vector<CStakeableOutput>* availableCoins, bool lastResult);
 
 BOOST_AUTO_TEST_SUITE(pos_validations_tests)
 
-void reSignTx(CMutableTransaction& mtx,
-              const std::vector<CTxOut>& txPrevOutputs,
-              CWallet* wallet)
+BOOST_FIXTURE_TEST_CASE(pq_staking_selects_coins_maturing_in_the_next_block, TestPoSChainSetup)
 {
-    CTransaction txNewConst(mtx);
-    for (int index=0; index < (int) txPrevOutputs.size(); index++) {
-        const CTxOut& prevOut = txPrevOutputs.at(index);
-        SignatureData sigdata;
-        BOOST_ASSERT(ProduceSignature(
-                TransactionSignatureCreator(wallet, &txNewConst, index, prevOut.nValue, SIGHASH_ALL),
-                prevOut.scriptPubKey,
-                sigdata,
-                txNewConst.GetRequiredSigVersion(),
-                true));
-        UpdateTransaction(mtx, index, sigdata);
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    const auto existing = pwalletMain->GetPQUnspent();
+    BOOST_REQUIRE(!existing.empty());
+    const CScript script = existing.front().tx->tx->vout[existing.front().i].scriptPubKey;
+    for (const auto& item : pwalletMain->mapWallet)
+        for (uint32_t i = 0; i < item.second.tx->vout.size(); ++i)
+            pwalletMain->LockCoin({item.first, i});
+
+    const auto addStake = [&](int depth) {
+        const auto* origin = chainActive[chainActive.Height() - depth + 1];
+        BOOST_REQUIRE(origin);
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint(uint256S("abcd"), depth));
+        tx.vout.emplace_back(0, CScript());
+        tx.vout.emplace_back(10 * COIN, script);
+        const auto ref = MakeTransactionRef(tx);
+        BOOST_REQUIRE(ref->IsCoinStake());
+        BOOST_REQUIRE(pwalletMain->AddToWalletIfInvolvingMe(ref,
+            {CWalletTx::Status::CONFIRMED, origin->nHeight, origin->GetBlockHash(), 1}, true));
+        pcoinsTip->AddCoin({ref->GetHash(), 1}, Coin(tx.vout[1], origin->nHeight, false, true), false);
+        return COutPoint(ref->GetHash(), 1);
+    };
+    const int maturity = Params().GetConsensus().nCoinbaseMaturity;
+    addStake(maturity - 1);
+    std::vector<CStakeableOutput> coins;
+    BOOST_CHECK(!pwalletMain->StakeableCoins(&coins));
+    const auto ready = addStake(maturity);
+    BOOST_CHECK_MESSAGE(pwalletMain->StakeableCoins(&coins),
+                        "a stake maturing in the candidate block must remain eligible");
+    BOOST_CHECK_EQUAL(coins.size(), 1U);
+    BOOST_CHECK_EQUAL(pwalletMain->GetStakingBalance(), 10 * COIN);
+    // Payment selection and the displayed immature balance remain conservative.
+    BOOST_CHECK(pwalletMain->GetPQUnspent().empty());
+    pwalletMain->LockCoin(ready);
+    BOOST_CHECK(!pwalletMain->StakeableCoins(&coins));
+    pwalletMain->UnlockCoin(ready);
+    addStake(maturity + 1);
+    BOOST_CHECK(pwalletMain->StakeableCoins(&coins));
+    BOOST_CHECK_EQUAL(coins.size(), 2U);
+    BOOST_CHECK_EQUAL(pwalletMain->GetPQUnspent().size(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(pq_coinstake_honors_split_threshold_with_two_output_limit, TestPoSChainSetup)
+{
+    LOCK2(cs_main, pwalletMain->cs_wallet);
+    const auto coins = pwalletMain->GetPQUnspent();
+    BOOST_REQUIRE(!coins.empty());
+    const auto& coin = coins.front();
+    const auto& previous = coin.tx->tx->vout[coin.i];
+    CPivStake input(previous, {coin.tx->GetHash(), uint32_t(coin.i)},
+                    LookupBlockIndex(coin.tx->m_confirm.hashBlock));
+    pwalletMain->nStakeSplitThreshold = 500 * COIN;
+    for (const auto total : {1000 * COIN, 1000 * COIN + 2, 10895 * COIN}) {
+        std::vector<CTxOut> outputs;
+        BOOST_REQUIRE(pwalletMain->CreateCoinstakeOuts(input, outputs, total));
+        BOOST_CHECK_EQUAL(outputs.size(), total > 1000 * COIN ? 2U : 1U);
+        for (const auto& output : outputs)
+            BOOST_CHECK(output.scriptPubKey == previous.scriptPubKey);
     }
+    pwalletMain->nStakeSplitThreshold = 0;
+    std::vector<CTxOut> outputs;
+    BOOST_REQUIRE(pwalletMain->CreateCoinstakeOuts(input, outputs, 10895 * COIN));
+    BOOST_CHECK_EQUAL(outputs.size(), 1U);
 }
 
 BOOST_FIXTURE_TEST_CASE(coinstake_tests, TestPoSChainSetup)
@@ -71,14 +122,18 @@ BOOST_FIXTURE_TEST_CASE(coinstake_tests, TestPoSChainSetup)
     CTxIn vin2(in2.tx->GetHash(), in2.i);
     mtx.vin.emplace_back(vin2);
 
-    CTxOut prevOutput1 = pwalletMain->GetWalletTx(mtx.vin[0].prevout.hash)->tx->vout[mtx.vin[0].prevout.n];
-    std::vector<CTxOut> txPrevOutputs{prevOutput1, in2.tx->tx->vout[in2.i]};
-
-    reSignTx(mtx, txPrevOutputs, pwalletMain.get());
     pblock->vtx[1] = MakeTransactionRef(mtx);
     pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
     BOOST_CHECK(SignBlock(*pblock, *pwalletMain));
-    ProcessBlockAndCheckRejectionReason(pblock, "bad-cs-multi-inputs", 250);
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!ContextualCheckBlock(*pblock, state, chainActive.Tip()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cs-multi-inputs");
+    }
+    // PQ structure rejects this before signature verification. The contextual
+    // rule above remains covered independently; invalid stakes are not signed.
+    ProcessBlockAndCheckRejectionReason(pblock, "bad-pq-size", 250);
 
     // Check multi-empty-outputs now
     pblock = std::make_shared<CBlock>(pblocktemplate->block);
@@ -87,11 +142,16 @@ BOOST_FIXTURE_TEST_CASE(coinstake_tests, TestPoSChainSetup)
         mtx.vout.emplace_back();
         mtx.vout.back().SetEmpty();
     }
-    reSignTx(mtx, {prevOutput1}, pwalletMain.get());
     pblock->vtx[1] = MakeTransactionRef(mtx);
     pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
-    BOOST_CHECK(SignBlock(*pblock, *pwalletMain));
-    ProcessBlockAndCheckRejectionReason(pblock, "bad-txns-vout-empty", 250);
+    BOOST_CHECK(!SignBlock(*pblock, *pwalletMain));
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!ContextualCheckBlock(*pblock, state, chainActive.Tip()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-vout-empty");
+    }
+    ProcessBlockAndCheckRejectionReason(pblock, "bad-pq-size", 250);
 
     // Now connect the proper block
     pblock = std::make_shared<CBlock>(pblocktemplate->block);
@@ -159,7 +219,6 @@ BOOST_FIXTURE_TEST_CASE(v6_pos_coinbase_without_masternode_payee_is_valid, TestP
     g_tiertwo_sync_state.ResetData();
     g_tiertwo_sync_state.SetBlockchainSync(false, 0);
     g_tiertwo_sync_state.SetCurrentSyncPhase(MASTERNODE_SYNC_INITIAL);
-    masternodePayments.Clear();
 
     std::vector<CStakeableOutput> availableCoins;
     BOOST_REQUIRE(pwalletMain->StakeableCoins(&availableCoins));
@@ -175,37 +234,72 @@ BOOST_FIXTURE_TEST_CASE(v6_pos_coinbase_without_masternode_payee_is_valid, TestP
     BOOST_REQUIRE(block.IsProofOfStake());
     BOOST_REQUIRE(!block.vtx[0]->vout.empty());
     BOOST_CHECK(block.vtx[0]->vout[0].IsEmpty());
+    BOOST_REQUIRE_EQUAL(block.vtx.size(), 2U);
+    BOOST_CHECK_EQUAL(block.vtx[1]->nType, CTransaction::PQ);
 
     CValidationState state;
     LOCK(cs_main);
     BOOST_CHECK_MESSAGE(CheckBlock(block, state, true, true, true), FormatStateMessage(state));
 }
 
-CTransaction CreateAndCommitTx(CWallet* pwalletMain, const CTxDestination& dest, CAmount destValue, CCoinControl* coinControl = nullptr)
+CTransaction CreateAndCommitTx(CWallet* wallet, const std::string& dest, CAmount destValue,
+                              CCoinControl* coinControl = nullptr, const CBlockIndex* spendParent = nullptr)
 {
-    CTransactionRef txNew;
-    CReserveKey reservekey(pwalletMain);
-    CAmount nFeeRet = 0;
-    std::string strFailReason;
-    // The minimum depth (100) required to spend coinbase outputs is calculated from the current chain tip.
-    // Since this transaction could be included in a fork block, at a lower height, this may result in
-    // selecting non-yet-available inputs, and thus creating non-connectable blocks due to premature-cb-spend.
-    // So, to be sure, only select inputs which are more than 120-blocks deep in the chain.
-    const bool ok = pwalletMain->CreateTransaction(GetScriptForDestination(dest),
-                                                   destValue,
-                                                   txNew,
-                                                   reservekey,
-                                                   nFeeRet,
-                                                   strFailReason,
-                                                   coinControl,
-                                                   true, /* sign*/
-                                                   false, /*fIncludeDelegated*/
-                                                   nullptr, /*fStakeDelegationVoided*/
-                                                   0, /*nExtraSize*/
-                                                   120 /*nMinDepth*/);
-    BOOST_REQUIRE_MESSAGE(ok, strFailReason);
-    pwalletMain->CommitTransaction(txNew, reservekey, nullptr);
-    return *txNew;
+    LOCK2(cs_main, wallet->cs_wallet);
+    COutPoint input;
+    if (coinControl && coinControl->HasSelected()) {
+        std::vector<OutPointWrapper> selected;
+        coinControl->ListSelected(selected);
+        BOOST_REQUIRE_EQUAL(selected.size(), 1U);
+        input = COutPoint(selected[0].outPoint.hash, selected[0].outPoint.n);
+    } else {
+        const int spendHeight = (spendParent ? spendParent : chainActive.Tip())->nHeight + 1;
+        // Maturity is measured on the spending branch, not the wallet's longer tip.
+        for (const auto& coin : wallet->GetPQUnspent()) {
+            if (coin.nDepth > 120 && coin.Value() >= destValue + CENT &&
+                spendHeight - coin.tx->m_confirm.block_height >= Params().GetConsensus().nCoinbaseMaturity) {
+                input = COutPoint(coin.tx->GetHash(), coin.i);
+                break;
+            }
+        }
+    }
+    BOOST_REQUIRE(!input.IsNull());
+    const auto* previous = wallet->GetWalletTx(input.hash);
+    BOOST_REQUIRE(previous && input.n < previous->tx->vout.size());
+    const CTxOut prevout = previous->tx->vout[input.n];
+    BOOST_REQUIRE_GE(prevout.nValue, destValue + CENT);
+    pq::KeyID recipient, owner;
+    BOOST_REQUIRE(pq::DecodeAddress(dest, Params().NetworkIDString(), recipient));
+    BOOST_REQUIRE(pq::ExtractID(prevout.scriptPubKey, owner));
+    mldsa44::Key key;
+    BOOST_REQUIRE(wallet->GetPQKey(owner, key, false));
+    CMutableTransaction tx;
+    tx.nVersion = 3;
+    tx.nType = CTransaction::PQ;
+    tx.sapData = nullopt;
+    tx.vin.emplace_back(input);
+    tx.vout.emplace_back(destValue, pq::GetScript(recipient));
+    if (prevout.nValue > destValue + CENT)
+        tx.vout.emplace_back(prevout.nValue - destValue - CENT, prevout.scriptPubKey);
+    pq::Payload payload;
+    payload.authorizations.resize(1);
+    payload.authorizations[0].public_key = key.GetPublicKey();
+    const auto context = pq::SignatureContext(Params().NetworkIDString());
+    BOOST_REQUIRE(context);
+    std::vector<unsigned char> signature;
+    BOOST_REQUIRE(key.Sign(pq::SignatureMessage(tx, {prevout}, payload,
+        Params().GetConsensus().hashGenesisBlock, 0), *context, signature));
+    BOOST_REQUIRE_EQUAL(signature.size(), payload.authorizations[0].signature.size());
+    std::copy(signature.begin(), signature.end(), payload.authorizations[0].signature.begin());
+    tx.extraPayload = pq::EncodePayload(payload);
+    std::string reason;
+    BOOST_REQUIRE_MESSAGE(pq::VerifyInputs(tx, {prevout}, Params(), reason), reason);
+    // Deliberately construct fork-only and double-spent inputs. The production
+    // payment builder correctly refuses those; chain validation is under test.
+    const auto result = MakeTransactionRef(tx);
+    wallet->CommitTransaction(result, nullptr, nullptr);
+    BOOST_REQUIRE(wallet->GetWalletTx(result->GetHash()));
+    return *result;
 }
 
 COutPoint GetOutpointWithAmount(const CTransaction& tx, CAmount outpointValue)
@@ -219,21 +313,20 @@ COutPoint GetOutpointWithAmount(const CTransaction& tx, CAmount outpointValue)
     return {};
 }
 
-static bool IsSpentOnFork(const COutput& coin, std::initializer_list<std::shared_ptr<CBlock>> forkchain = {})
+static bool IsSpentOnFork(const COutput& coin, const std::vector<std::shared_ptr<CBlock>>& forkchain = {})
 {
+    const COutPoint outpoint(coin.tx->GetHash(), coin.i);
     for (const auto& block : forkchain) {
-        const auto& usedOutput = block->vtx[1]->vin.at(0).prevout;
-        if (coin.tx->GetHash() == usedOutput.hash && coin.i == (int)usedOutput.n) {
-            // spent on fork
-            return true;
-        }
+        for (const auto& tx : block->vtx)
+            for (const auto& input : tx->vin)
+                if (input.prevout == outpoint) return true;
     }
     return false;
 }
 
 std::shared_ptr<CBlock> CreateBlockInternal(CWallet* pwalletMain, const std::vector<CMutableTransaction>& txns = {},
                                             CBlockIndex* customPrevBlock = nullptr,
-                                            std::initializer_list<std::shared_ptr<CBlock>> forkchain = {})
+                                            const std::vector<std::shared_ptr<CBlock>>& forkchain = {})
 {
     std::vector<CStakeableOutput> availableCoins;
     BOOST_CHECK(pwalletMain->StakeableCoins(&availableCoins));
@@ -242,10 +335,18 @@ std::shared_ptr<CBlock> CreateBlockInternal(CWallet* pwalletMain, const std::vec
     // used when selecting tx inputs in CreateAndCommitTx)
     // Also, as the wallet is not prepared to follow several chains at the same time,
     // need to manually remove from the stakeable utxo set every already used
-    // coinstake inputs on the previous blocks of the parallel chain so they
+    // transaction inputs on the previous blocks of the parallel chain so they
     // are not used again.
     for (auto it = availableCoins.begin(); it != availableCoins.end() ;) {
-        if (it->nDepth <= 120 || IsSpentOnFork(*it, forkchain)) {
+        // These synthetic transactions need not enter the mempool. Reserve their
+        // inputs explicitly so the coinstake cannot spend them in the same block.
+        const COutPoint outpoint(it->tx->GetHash(), it->i);
+        const bool spentInBlock = std::any_of(txns.begin(), txns.end(), [&](const CMutableTransaction& tx) {
+            return std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& input) {
+                return input.prevout == outpoint;
+            });
+        });
+        if (it->nDepth <= 120 || IsSpentOnFork(*it, forkchain) || spentInBlock) {
             it = availableCoins.erase(it);
         } else {
             it++;
@@ -275,16 +376,116 @@ std::shared_ptr<CBlock> CreateBlockInternal(CWallet* pwalletMain, const std::vec
 
 static COutput GetUnspentCoin(CWallet* pwallet, std::initializer_list<std::shared_ptr<CBlock>> forkchain = {})
 {
-    std::vector<COutput> availableCoins;
-    CWallet::AvailableCoinsFilter coinsFilter;
-    coinsFilter.minDepth = 120;
-    BOOST_CHECK(pwallet->AvailableCoins(&availableCoins, nullptr, coinsFilter));
+    const auto availableCoins = pwallet->GetPQUnspent();
     for (const auto& coin : availableCoins) {
-        if (!IsSpentOnFork(coin, forkchain)) {
+        if (coin.nDepth > 120 && !IsSpentOnFork(coin, forkchain)) {
             return coin;
         }
     }
     throw std::runtime_error("Unspent coin not found");
+}
+
+BOOST_FIXTURE_TEST_CASE(stake_fixture_excludes_ordinary_fork_spends, TestPoSChainSetup)
+{
+    const auto coins = pwalletMain->GetPQUnspent();
+    BOOST_REQUIRE(!coins.empty());
+    const auto& coin = coins.front();
+    CMutableTransaction other, spend;
+    other.vin.emplace_back(COutPoint());
+    spend.vin.emplace_back(coin.tx->GetHash(), coin.i);
+    auto block = std::make_shared<CBlock>();
+    block->vtx = {MakeTransactionRef(other), MakeTransactionRef(other), MakeTransactionRef(spend)};
+    BOOST_CHECK(IsSpentOnFork(coin, {block}));
+}
+
+BOOST_FIXTURE_TEST_CASE(stake_created_on_side_branch_rejoins_without_invalidation, TestPoSChainSetup)
+{
+    CBlockIndex* split = WITH_LOCK(cs_main, return chainActive.Tip());
+    // Keep the reference branch strictly heavier while testing side-branch
+    // input lookup; equal-work selection deliberately depends on header hashes.
+    for (int i = 0; i < 22; ++i)
+        BOOST_REQUIRE(ProcessNewBlock(CreateBlockInternal(pwalletMain.get()), nullptr));
+    const uint256 activeTip = WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash());
+
+    std::string address;
+    BOOST_REQUIRE(pwalletMain->GeneratePQAddress(address));
+    const auto funding = CreateAndCommitTx(pwalletMain.get(), address, 9 * COIN, nullptr, split);
+    const auto* fundingInput = pwalletMain->GetWalletTx(funding.vin[0].prevout.hash);
+    BOOST_REQUIRE(fundingInput);
+    BOOST_REQUIRE_GE(split->nHeight + 1 - fundingInput->m_confirm.block_height,
+                     Params().GetConsensus().nCoinbaseMaturity);
+    const COutPoint outpoint = GetOutpointWithAmount(funding, 9 * COIN);
+    std::vector<std::shared_ptr<CBlock>> fork;
+    CBlockIndex* parent = split;
+    for (int i = 0; i < 21; ++i) {
+        auto block = CreateBlockInternal(pwalletMain.get(), i == 0 ?
+            std::vector<CMutableTransaction>{funding} : std::vector<CMutableTransaction>{}, parent, fork);
+        BOOST_REQUIRE(ProcessNewBlock(block, nullptr));
+        parent = mapBlockIndex.at(block->GetHash());
+        fork.push_back(block);
+    }
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash()), activeTip);
+    BOOST_REQUIRE(pcoinsTip->AccessCoin(outpoint).IsSpent());
+
+    // The next block stakes a mature output found only in the stored side branch.
+    auto block = CreateBlockInternal(pwalletMain.get(), {}, parent, fork);
+    CMutableTransaction stake(*block->vtx[1]);
+    stake.vin = {CTxIn(outpoint)};
+    stake.vout.resize(2);
+    stake.vout[1] = CTxOut(9 * COIN + GetBlockValue(parent->nHeight + 1, parent->nChainMinted),
+                          funding.vout[outpoint.n].scriptPubKey);
+    BOOST_REQUIRE(pwalletMain->SignCoinStake(stake));
+    block->vtx[1] = MakeTransactionRef(stake);
+    const auto origin = mapBlockIndex.at(fork.front()->GetHash());
+    CPivStake input(funding.vout[outpoint.n], outpoint, origin);
+    for (int attempts = 0; !CStakeKernel(parent, &input, block->nBits, block->nTime).CheckKernelHash(true); ++attempts) {
+        BOOST_REQUIRE_LT(attempts, 10000);
+        ++block->nTime;
+    }
+    block->hashMerkleRoot = BlockMerkleRoot(*block);
+    BOOST_REQUIRE(SignBlock(*block, *pwalletMain));
+    const auto load = [&](const COutPoint& point, const CBlockIndex* previous) {
+        return std::unique_ptr<CPivStake>(CPivStake::NewPivStake(CTxIn(point), previous, block->nTime));
+    };
+    BOOST_REQUIRE(load(outpoint, parent));
+    BOOST_CHECK(load(outpoint, parent)->GetIndexFrom() == origin);
+    BOOST_CHECK(!load(outpoint, mapBlockIndex.at(activeTip))); // sibling branch
+    BOOST_CHECK(!load(outpoint, split)); // future origin
+    BOOST_CHECK(!load(outpoint, origin)); // insufficient stake depth
+    BOOST_CHECK(!load(COutPoint(outpoint.hash, funding.vout.size()), parent));
+    BOOST_CHECK(!load(outpoint, nullptr));
+    std::string reason;
+    BOOST_REQUIRE_MESSAGE(CheckProofOfStake(*block, reason, parent), reason);
+    CBlock badSignature(*block);
+    CMutableTransaction badStake(stake);
+    badStake.extraPayload->back() ^= 1;
+    badSignature.vtx[1] = MakeTransactionRef(badStake);
+    BOOST_CHECK(!CheckProofOfStake(badSignature, reason, parent));
+    BOOST_CHECK(reason.find("PQ stake authorization fails") != std::string::npos);
+    BOOST_REQUIRE(ProcessNewBlock(block, nullptr));
+    // The stake block ties the reference branch. Extend it once more so this
+    // provenance regression requires a rejoin independent of the tie winner.
+    fork.push_back(block);
+    auto extension = CreateBlockInternal(pwalletMain.get(), {}, mapBlockIndex.at(block->GetHash()), fork);
+    BOOST_REQUIRE(ProcessNewBlock(extension, nullptr));
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash()), extension->GetHash());
+    // Once connected, the bounds check must also cover the indexed fallback.
+    BOOST_CHECK(!load(COutPoint(outpoint.hash, funding.vout.size()), parent));
+}
+
+BOOST_FIXTURE_TEST_CASE(stake_common_ancestor_spent_on_active_chain_without_txindex, TestPoSChainSetup)
+{
+    const CBlockIndex* parent = WITH_LOCK(cs_main, return chainActive.Tip());
+    const auto block = CreateBlockInternal(pwalletMain.get());
+    BOOST_REQUIRE(ProcessNewBlock(block, nullptr));
+    // A competing block may reuse this pre-split input. Its origin must not
+    // depend on an optional index or on still being unspent on the active tip.
+    const bool indexed = fTxIndex;
+    fTxIndex = false;
+    std::string reason;
+    const bool valid = CheckProofOfStake(*block, reason, parent);
+    fTxIndex = indexed;
+    BOOST_REQUIRE_MESSAGE(valid, reason);
 }
 
 BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
@@ -325,34 +526,41 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     // 7) use coinstake on different chains --> should pass.
 
     // Let's create block C with a valid cTx
-    auto cTx = CreateAndCommitTx(pwalletMain.get(), *pwalletMain->getNewAddress("").getObjResult(), kTxLarge);
+    std::string dest;
+    BOOST_REQUIRE(pwalletMain->GeneratePQAddress(dest));
+    auto cTx = CreateAndCommitTx(pwalletMain.get(), dest, kTxLarge);
     const auto& cTx_out = GetOutpointWithAmount(cTx, kTxLarge);
     WITH_LOCK(pwalletMain->cs_wallet, pwalletMain->LockCoin(cTx_out));
     std::shared_ptr<CBlock> pblockC = CreateBlockInternal(pwalletMain.get(), {cTx});
     BOOST_CHECK(ProcessNewBlock(pblockC, nullptr));
 
     // Create block D with a valid dTx
-    auto dTx = CreateAndCommitTx(pwalletMain.get(), *pwalletMain->getNewAddress("").getObjResult(), kTxLarge);
+    BOOST_REQUIRE(pwalletMain->GeneratePQAddress(dest));
+    auto dTx = CreateAndCommitTx(pwalletMain.get(), dest, kTxLarge);
     auto dTxOutPoint = GetOutpointWithAmount(dTx, kTxLarge);
     WITH_LOCK(pwalletMain->cs_wallet, pwalletMain->LockCoin(dTxOutPoint));
     std::shared_ptr<CBlock> pblockD = CreateBlockInternal(pwalletMain.get(), {dTx});
 
     // Create D1 forked block that connects a new tx
-    auto dest = pwalletMain->getNewAddress("").getObjResult();
-    auto d1Tx = CreateAndCommitTx(pwalletMain.get(), *dest, kTxMid);
+    BOOST_REQUIRE(pwalletMain->GeneratePQAddress(dest));
+    auto d1Tx = CreateAndCommitTx(pwalletMain.get(), dest, kTxMid);
     std::shared_ptr<CBlock> pblockD1 = CreateBlockInternal(pwalletMain.get(), {d1Tx});
 
     // Process blocks
-    ProcessNewBlock(pblockD, nullptr);
+    BOOST_REQUIRE(ProcessNewBlock(pblockD, nullptr));
+    // Keep the reference branch strictly heavier. This test exercises input
+    // provenance, not which equal-work block happens to win the hash tie.
+    const auto referencePadding = CreateBlockInternal(pwalletMain.get());
+    BOOST_REQUIRE(ProcessNewBlock(referencePadding, nullptr));
     ProcessNewBlock(pblockD1, nullptr);
-    BOOST_CHECK(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash() ==  pblockD->GetHash()));
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash() == referencePadding->GetHash()));
 
     // Ensure that the coin does not exist in the main chain
     const Coin& utxo = pcoinsTip->AccessCoin(COutPoint(d1Tx.GetHash(), 0));
     BOOST_CHECK(utxo.out.IsNull());
 
     // Create valid block E
-    auto eTx = CreateAndCommitTx(pwalletMain.get(), *dest, kTxMid);
+    auto eTx = CreateAndCommitTx(pwalletMain.get(), dest, kTxMid);
     std::shared_ptr<CBlock> pblockE = CreateBlockInternal(pwalletMain.get(), {eTx});
     BOOST_CHECK(ProcessNewBlock(pblockE, nullptr));
 
@@ -364,7 +572,7 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     CCoinControl coinControl;
     coinControl.fAllowOtherInputs = false;
     coinControl.Select(COutPoint(d1Tx.GetHash(), 0), d1Tx.vout[0].nValue);
-    auto e1Tx = CreateAndCommitTx(pwalletMain.get(), *dest, d1Tx.vout[0].nValue - 0.1 * COIN, &coinControl);
+    auto e1Tx = CreateAndCommitTx(pwalletMain.get(), dest, d1Tx.vout[0].nValue - 0.1 * COIN, &coinControl);
 
     CBlockIndex* pindexPrev = mapBlockIndex.at(pblockD1->GetHash());
     std::shared_ptr<CBlock> pblockE1 = CreateBlockInternal(pwalletMain.get(), {e1Tx}, pindexPrev, {pblockD1});
@@ -382,7 +590,7 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     coinControl.UnSelectAll();
     coinControl.Select(GetOutpointWithAmount(eTx, kTxMid), kTxMid);
     coinControl.fAllowOtherInputs = false;
-    auto D4_tx1 = CreateAndCommitTx(pwalletMain.get(), *dest, kTxSmall, &coinControl);
+    auto D4_tx1 = CreateAndCommitTx(pwalletMain.get(), dest, kTxSmall, &coinControl);
     std::shared_ptr<CBlock> pblockD4 = CreateBlockInternal(pwalletMain.get(), {D4_tx1}, mapBlockIndex.at(pblockC->GetHash()));
     BOOST_CHECK(!ProcessNewBlock(pblockD4, nullptr));
 
@@ -393,19 +601,19 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     // Create block E2 with E2_tx1 and E2_tx2. Where E2_tx2 is spending the outputs of E2_tx1
     CCoinControl coinControlE2;
     coinControlE2.Select(cTx_out, kTxLarge);
-    auto E2_tx1 = CreateAndCommitTx(pwalletMain.get(), *dest, kTxMid, &coinControlE2);
+    auto E2_tx1 = CreateAndCommitTx(pwalletMain.get(), dest, kTxMid, &coinControlE2);
 
     coinControl.UnSelectAll();
     coinControl.Select(GetOutpointWithAmount(E2_tx1, kTxMid), kTxMid);
     coinControl.fAllowOtherInputs = false;
-    auto E2_tx2 = CreateAndCommitTx(pwalletMain.get(), *dest, kTxSmall, &coinControl);
+    auto E2_tx2 = CreateAndCommitTx(pwalletMain.get(), dest, kTxSmall, &coinControl);
 
     std::shared_ptr<CBlock> pblockE2 = CreateBlockInternal(pwalletMain.get(), {E2_tx1, E2_tx2},
                                                            pindexPrev, {pblockD1});
     BOOST_CHECK(ProcessNewBlock(pblockE2, nullptr));
 
     // Create block with F2_tx1 spending E2_tx1 again.
-    auto F2_tx1 = CreateAndCommitTx(pwalletMain.get(), *dest, kTxSmall, &coinControl);
+    auto F2_tx1 = CreateAndCommitTx(pwalletMain.get(), dest, kTxSmall, &coinControl);
 
     pindexPrev = mapBlockIndex.at(pblockE2->GetHash());
     std::shared_ptr<CBlock> pblock5Forked = CreateBlockInternal(pwalletMain.get(), {F2_tx1},
@@ -430,7 +638,7 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     coinControl.UnSelectAll();
     coinControl.Select(dTxOutPoint, kTxLarge);
     coinControl.fAllowOtherInputs = false;
-    auto E3_tx1 = CreateAndCommitTx(pwalletMain.get(), *dest, kTxMid, &coinControl);
+    auto E3_tx1 = CreateAndCommitTx(pwalletMain.get(), dest, kTxMid, &coinControl);
 
     pindexPrev = mapBlockIndex.at(pblockD3->GetHash());
     std::shared_ptr<CBlock> pblockE3 = CreateBlockInternal(pwalletMain.get(), {E3_tx1}, pindexPrev, {pblockD3});
@@ -482,8 +690,8 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     coinControl.Select(COutPoint(input.tx->GetHash(), input.i), input.Value());
     coinControl.fAllowOtherInputs = false;
 
-    dest = pwalletMain->getNewAddress("").getObjResult();
-    auto gTx = CreateAndCommitTx(pwalletMain.get(), *dest, kTxMid, &coinControl);
+    BOOST_REQUIRE(pwalletMain->GeneratePQAddress(dest));
+    auto gTx = CreateAndCommitTx(pwalletMain.get(), dest, kTxMid, &coinControl);
     auto gOut = GetOutpointWithAmount(gTx, kTxMid);
     std::shared_ptr<CBlock> pblockG = CreateBlockInternal(pwalletMain.get(), {gTx});
     BOOST_CHECK(ProcessNewBlock(pblockG, nullptr));
@@ -499,7 +707,7 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     coinControl.UnSelectAll();
     coinControl.Select(gOut, kTxMid);
     coinControl.fAllowOtherInputs = false;
-    auto hTx = CreateAndCommitTx(pwalletMain.get(), *dest, kTxSmall, &coinControl);
+    auto hTx = CreateAndCommitTx(pwalletMain.get(), dest, kTxSmall, &coinControl);
     std::shared_ptr<CBlock> pblockH = CreateBlockInternal(pwalletMain.get(), {hTx});
     BOOST_CHECK(ProcessNewBlock(pblockH, nullptr));
     BOOST_CHECK(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash() ==  pblockH->GetHash()));
@@ -516,11 +724,14 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
     CBlock bl;
     BOOST_CHECK(ReadBlockFromDisk(bl, mapBlockIndex.at(pblockC->GetHash())));
 
-    // Make I3 the tip now.
+    // Match the reference branch's extra block, then make I3 strictly heavier.
+    const auto forkPadding = CreateBlockInternal(pwalletMain.get(), {},
+        mapBlockIndex.at(pblockH3->GetHash()), {pblockD3, pblockE3, pblockF3, pblockG3, pblockH3});
+    BOOST_REQUIRE(ProcessNewBlock(forkPadding, nullptr));
     std::shared_ptr<CBlock> pblockI3 = CreateBlockInternal(pwalletMain.get(),
                                                            {},
-                                                           mapBlockIndex.at(pblockH3->GetHash()),
-                                                           {pblockD3, pblockE3, pblockF3, pblockG3, pblockH3});
+                                                           mapBlockIndex.at(forkPadding->GetHash()),
+                                                           {pblockD3, pblockE3, pblockF3, pblockG3, pblockH3, forkPadding});
     BOOST_CHECK(ProcessNewBlock(pblockI3, nullptr));
     BOOST_CHECK(WITH_LOCK(cs_main, return chainActive.Tip()->GetBlockHash() ==  pblockI3->GetHash()));
 
@@ -535,7 +746,7 @@ BOOST_FIXTURE_TEST_CASE(created_on_fork_tests, TestPoSChainSetup)
 
     // Take I3 coinstake and use it for block I, changing its hash adding a new tx
     std::shared_ptr<CBlock> pblockI = std::make_shared<CBlock>(*pblockI3);
-    auto iTx = CreateAndCommitTx(pwalletMain.get(), *dest, 1 * COIN);
+    auto iTx = CreateAndCommitTx(pwalletMain.get(), dest, 1 * COIN);
     pblockI->vtx.emplace_back(MakeTransactionRef(iTx));
     pblockI->hashMerkleRoot = BlockMerkleRoot(*pblockI);
     assert(SignBlock(*pblockI, *pwalletMain));

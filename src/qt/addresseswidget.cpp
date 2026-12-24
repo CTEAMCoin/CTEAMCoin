@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -60,7 +60,7 @@ public:
 };
 
 
-AddressesWidget::AddressesWidget(PIVXGUI* parent) :
+AddressesWidget::AddressesWidget(OrganicLifeGUI* parent) :
     PWidget(parent),
     ui(new Ui::AddressesWidget)
 {
@@ -75,7 +75,7 @@ AddressesWidget::AddressesWidget(PIVXGUI* parent) :
     );
 
     /* Containers */
-    setCssProperty(ui->left, "container");
+    setCssProperty(ui->left, "screen-main-surface");
     ui->left->setContentsMargins(0,0,0,20);
     ui->right->setAttribute(Qt::WA_StyledBackground, true);
     setCssProperty(ui->right, "screen-side-rail");
@@ -87,6 +87,9 @@ AddressesWidget::AddressesWidget(PIVXGUI* parent) :
     ui->verticalSpacer_8 = nullptr;
     ui->verticalLayout_4->setSpacing(6);
     setCssProperty(ui->listAddresses, "container");
+    ui->listAddresses->setProperty("designRole", QStringLiteral("content-card"));
+    ui->emptyContainer->setProperty("designRole", QStringLiteral("content-card"));
+    ui->emptyContainer->setAttribute(Qt::WA_StyledBackground, true);
     ui->containerHeader->setAttribute(Qt::WA_StyledBackground, true);
     setCssProperty(ui->containerHeader, "screen-header-band");
 

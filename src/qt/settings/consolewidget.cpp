@@ -1,12 +1,12 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "qt/settings/consolewidget.h"
 #include "qt/settings/forms/ui_consolewidget.h"
 
-#include "pivxgui.h"
+#include "organiclifegui.h"
 #include "qt/rpcexecutor.h"
 #include "qtutils.h"
 
@@ -59,7 +59,7 @@ const struct {
         {"misc", ":/icons/ic-transaction-staked"},
         {nullptr, nullptr}};
 
-SettingsConsoleWidget::SettingsConsoleWidget(PIVXGUI* _window, QWidget *parent) :
+SettingsConsoleWidget::SettingsConsoleWidget(OrganicLifeGUI* _window, QWidget *parent) :
     PWidget(_window,parent),
     ui(new Ui::SettingsConsoleWidget)
 {
@@ -278,6 +278,9 @@ void SettingsConsoleWidget::messageInternal(int category, const QString& message
 
 static bool PotentiallyDangerousCommand(const QString& cmd)
 {
+    const auto normalized = cmd.trimmed().toLower();
+    if (normalized.startsWith("exportpqoperator") || normalized.startsWith("backupwallet") ||
+        normalized.startsWith("setuppqhd")) return true;
     if (cmd.size() >= 12 && cmd.startsWith(QLatin1String("dumpwallet"))) {
         // at least one char for filename
         return true;

@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -15,9 +15,9 @@
 #include "chainparams.h"
 #include "checkpoints.h"
 #include "clientversion.h"
+#include "evo/deterministicmns.h"
 #include "interfaces/handler.h"
 #include "mapport.h"
-#include "masternodeman.h"
 #include "net.h"
 #include "netbase.h"
 #include "guiinterface.h"
@@ -54,6 +54,12 @@ ClientModel::ClientModel(OptionsModel* optionsModel, QObject* parent) : QObject(
     startMasternodesTimer();
 
     subscribeToCoreSignals();
+
+    // A wallet reopening at the last known block may never get another tip
+    // notification. Seed its state from the node instead of assuming success.
+    LOCK(cs_main);
+    cacheTip = chainActive.Tip();
+    cachedInitialSync = !cacheTip || !pindexBestHeader || IsInitialBlockDownload();
 }
 
 ClientModel::~ClientModel()
@@ -85,16 +91,27 @@ bool ClientModel::shouldEmitNumConnectionsChanged(int previousCount, int newCoun
 QString ClientModel::getMasternodeCountString()
 {
     try {
-        const auto& info = mnodeman.getMNsInfo();
-        int unknown = std::max(0, info.total - info.ipv4 - info.ipv6 - info.onion);
-        m_cached_masternodes_count = info.total;
-        if (info.total == 0 && info.ipv4 == 0 && info.ipv6 == 0 && info.onion == 0) {
+        if (!deterministicMNManager) return tr("Loading...");
+        const auto& mnList = deterministicMNManager->GetListAtChainTip();
+        int total = mnList.GetAllMNsCount();
+        int ipv4 = 0;
+        int ipv6 = 0;
+        int onion = 0;
+        mnList.ForEachMN(false, [&](const CDeterministicMNCPtr& dmn) {
+            const CService& addr = dmn->pdmnState->addr;
+            if (addr.IsIPv4()) ipv4++;
+            else if (addr.IsIPv6()) ipv6++;
+            else if (addr.IsTor()) onion++;
+        });
+        int unknown = std::max(0, total - ipv4 - ipv6 - onion);
+        m_cached_masternodes_count = total;
+        if (total == 0 && ipv4 == 0 && ipv6 == 0 && onion == 0) {
             return tr("Loading...");
         }
-        return tr("Total: %1 (IPv4: %2 / IPv6: %3 / Tor: %4 / Unknown: %5)").arg(QString::number(info.total))
-                                                                            .arg(QString::number(info.ipv4))
-                                                                            .arg(QString::number(info.ipv6))
-                                                                            .arg(QString::number(info.onion))
+        return tr("Total: %1 (IPv4: %2 / IPv6: %3 / Tor: %4 / Unknown: %5)").arg(QString::number(total))
+                                                                            .arg(QString::number(ipv4))
+                                                                            .arg(QString::number(ipv6))
+                                                                            .arg(QString::number(onion))
                                                                             .arg(QString::number(unknown));
     } catch (...) {
         return tr("Loading...");
@@ -178,6 +195,26 @@ double ClientModel::getVerificationProgress() const
     return Checkpoints::GuessVerificationProgress(cacheTip);
 }
 
+static ChainSyncState CurrentChainSyncState(bool initialDownload)
+{
+    AssertLockHeld(cs_main);
+    const auto* tip = chainActive.Tip();
+    if (!tip || !pindexBestHeader || fReindex || fImporting ||
+        tip->nHeight < pindexBestHeader->nHeight) return ChainSyncState::Syncing;
+    // The core IBD flag latches off. A stopped chain can still age out later.
+    if (!Params().IsRegTestNet()) {
+        if (tip->nHeight == 0) return ChainSyncState::Syncing;
+        if (tip->GetBlockTime() < GetTime() - nMaxTipAge) return ChainSyncState::Stale;
+    }
+    return initialDownload ? ChainSyncState::Syncing : ChainSyncState::Synced;
+}
+
+ChainSyncState ClientModel::chainSyncState() const
+{
+    LOCK(cs_main);
+    return CurrentChainSyncState(inInitialBlockDownload());
+}
+
 void ClientModel::updateTimer()
 {
     // Get required lock upfront. This avoids the GUI from getting stuck on
@@ -194,11 +231,23 @@ void ClientModel::updateTimer()
     // Best-effort UI refresh for short/fast initial syncs: NotifyBlockTip can be
     // throttled during initial sync (MODEL_UPDATE_DELAY), which may cause the UI
     // to miss the last tip update when only a few blocks are processed quickly.
+    // A header arriving or a block aging out need not trigger NotifyBlockTip.
+    ChainSyncState state;
+    {
+        TRY_LOCK(cs_main, lock);
+        if (!lock) return;
+        // Import can finish without a new tip notification.
+        if (inInitialBlockDownload() && chainActive.Tip() && pindexBestHeader) {
+            cachedInitialSync = IsInitialBlockDownload();
+        }
+        state = CurrentChainSyncState(inInitialBlockDownload());
+    }
     const int curBlocks = getNumBlocks();
     const bool curInitialSync = cachedInitialSync.load(std::memory_order_relaxed);
     const int lastBlocks = m_last_notified_blocks.load(std::memory_order_relaxed);
     const bool lastInitialSync = m_last_notified_initial_sync.load(std::memory_order_relaxed);
-    if (curBlocks != lastBlocks || curInitialSync != lastInitialSync) {
+    if (curBlocks != lastBlocks || curInitialSync != lastInitialSync || state != lastSyncState) {
+        lastSyncState = state;
         setLastNotifiedState(curBlocks, curInitialSync);
         Q_EMIT numBlocksChanged(curBlocks);
     }

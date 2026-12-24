@@ -2,7 +2,7 @@
 # Copyright (c) 2017 The Bitcoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Class for pivxd node under test"""
+"""Class for cteamd node under test"""
 
 import contextlib
 import decimal
@@ -19,6 +19,7 @@ import time
 
 from .authproxy import JSONRPCException
 from .util import (
+    RPCCredentialsUnavailable,
     append_config,
     assert_equal,
     delete_cookie_file,
@@ -41,7 +42,7 @@ class ErrorMatch(Enum):
 
 
 class TestNode():
-    """A class for representing a pivxd node under test.
+    """A class for representing a cteamd node under test.
 
     This class contains:
 
@@ -54,13 +55,15 @@ class TestNode():
     To make things easier for the test writer, any unrecognised messages will
     be dispatched to the RPC connection."""
 
-    def __init__(self, i, dirname, rpchost, timewait, binary, stderr, mocktime, coverage_dir, extra_conf=None, extra_args=None, use_cli=False):
+    def __init__(self, i, dirname, rpchost, timewait, binary, stderr, mocktime, coverage_dir, extra_conf=None, extra_args=None, use_cli=False, chain="regtest"):
         self.index = i
         self.datadir = os.path.join(dirname, "node" + str(i))
+        self.chain = chain
+        self.chain_path = os.path.join(self.datadir, {"main": "", "test": "testnet"}.get(chain, chain))
         self.rpchost = rpchost
         self.rpc_timeout = timewait
         if binary is None:
-            self.binary = os.getenv("BITCOIND", "pivxd")
+            self.binary = os.getenv("BITCOIND", "cteamd")
         else:
             self.binary = binary
         self.stderr = stderr
@@ -83,7 +86,7 @@ class TestNode():
             "-uacomment=testnode%d" % i, # required for subversion uniqueness across peers
         ]
 
-        self.cli = TestNodeCLI(os.getenv("BITCOINCLI", "pivx-cli"), self.datadir)
+        self.cli = TestNodeCLI(os.getenv("BITCOINCLI", "cteam-cli"), self.datadir)
         self.use_cli = use_cli
 
         self.running = False
@@ -97,7 +100,7 @@ class TestNode():
         self.p2ps = []
 
     def __del__(self):
-        # Ensure that we don't leave any pivxd processes lying around after
+        # Ensure that we don't leave any cteamd processes lying around after
         # the test ends
         if self.process and self.cleanup_on_exit:
             # Should only happen on test failure
@@ -121,26 +124,26 @@ class TestNode():
         if stderr is None:
             stderr = self.stderr
         # Delete any existing cookie file -- if such a file exists (eg due to
-        # unclean shutdown), it will get overwritten anyway by pivxd, and
+        # unclean shutdown), it will get overwritten anyway by cteamd, and
         # potentially interfere with our attempt to authenticate
-        delete_cookie_file(self.datadir)
+        delete_cookie_file(self.datadir, self.chain)
         self.process = subprocess.Popen(self.args + extra_args, stderr=stderr, *args, **kwargs)
         self.running = True
-        self.log.debug("pivxd started, waiting for RPC to come up")
+        self.log.debug("cteamd started, waiting for RPC to come up")
 
     def wait_for_rpc_connection(self):
-        """Sets up an RPC connection to the pivxd process. Returns False if unable to connect."""
+        """Sets up an RPC connection to the cteamd process. Returns False if unable to connect."""
         # Poll at a rate of four times per second
         poll_per_s = 4
         for _ in range(poll_per_s * self.rpc_timeout):
-            assert self.process.poll() is None, "pivxd exited with status %i during initialization" % self.process.returncode
+            assert self.process.poll() is None, "cteamd exited with status %i during initialization" % self.process.returncode
             try:
-                rpc = get_rpc_proxy(rpc_url(self.datadir, self.index, self.rpchost),
+                rpc = get_rpc_proxy(rpc_url(self.datadir, self.index, self.rpchost, self.chain),
                                     self.index,
                                     timeout=self.rpc_timeout,
                                     coveragedir=self.coverage_dir)
                 rpc.getblockcount()
-                wait_until(lambda: rpc.getmempoolinfo()['loaded'])
+                wait_until(lambda: rpc.getmempoolinfo()["loaded"], timeout=max(60, self.rpc_timeout))
                 # Wait for the node to finish reindex, block import, and
                 # loading the mempool. Usually importing happens fast or
                 # even "immediate" when the node is started. However, there
@@ -174,11 +177,11 @@ class TestNode():
                 # -342 Service unavailable, RPC server started but is shutting down due to error
                 if e.error['code'] != -28 and e.error['code'] != -342:
                     raise  # unknown JSON RPC exception
-            except ValueError as e:  # cookie file not found and no rpcuser or rpcassword. pivxd still starting
-                if "No RPC credentials" not in str(e):
-                    raise
+            except RPCCredentialsUnavailable:
+                # The cookie may be missing or still being written during startup.
+                pass
             time.sleep(1.0 / poll_per_s)
-        raise AssertionError("Unable to connect to pivxd")
+        raise AssertionError("Unable to connect to cteamd")
 
     def get_wallet_rpc(self, wallet_name):
         if self.use_cli:
@@ -226,11 +229,11 @@ class TestNode():
     def assert_start_raises_init_error(self, extra_args=None, expected_msg=None, match=ErrorMatch.FULL_TEXT, *args, **kwargs):
         """Attempt to start the node and expect it to raise an error.
 
-        extra_args: extra arguments to pass through to pivxd
-        expected_msg: regex that stderr should match when pivxd fails
+        extra_args: extra arguments to pass through to cteamd
+        expected_msg: regex that stderr should match when cteamd fails
 
-        Will throw if pivxd starts without an error.
-        Will throw if an expected_msg is provided and it does not match pivxd's stdout."""
+        Will throw if cteamd starts without an error.
+        Will throw if an expected_msg is provided and it does not match cteamd's stdout."""
         with tempfile.SpooledTemporaryFile(max_size=2**16) as log_stderr:
             try:
                 self.start(extra_args, stderr=log_stderr, *args, **kwargs)
@@ -238,7 +241,7 @@ class TestNode():
                 self.stop_node()
                 self.wait_until_stopped()
             except Exception as e:
-                assert 'pivxd exited' in str(e)  # node must have shutdown
+                assert 'cteamd exited' in str(e)  # node must have shutdown
                 self.running = False
                 self.process = None
                 # Check stderr for expected message
@@ -256,14 +259,14 @@ class TestNode():
                             raise AssertionError('Expected message "{}" does not fully match stderr:\n"{}"'.format(expected_msg, stderr))
             else:
                 if expected_msg is None:
-                    assert_msg = "pivxd should have exited with an error"
+                    assert_msg = "cteamd should have exited with an error"
                 else:
-                    assert_msg = "pivxd should have exited with expected error " + expected_msg
+                    assert_msg = "cteamd should have exited with expected error " + expected_msg
                 raise AssertionError(assert_msg)
 
     @contextlib.contextmanager
     def assert_debug_log(self, expected_msgs):
-        debug_log = os.path.join(self.datadir, 'regtest', 'debug.log')
+        debug_log = os.path.join(self.chain_path, 'debug.log')
         with open(debug_log, encoding='utf-8') as dl:
             dl.seek(0, 2)
             prev_size = dl.tell()
@@ -339,7 +342,7 @@ class TestNodeCLIAttr:
         return lambda: self(*args, **kwargs)
 
 class TestNodeCLI():
-    """Interface to pivx-cli for an individual node"""
+    """Interface to cteam-cli for an individual node"""
 
     def __init__(self, binary, datadir):
         self.options = []
@@ -349,7 +352,7 @@ class TestNodeCLI():
         self.log = logging.getLogger('TestFramework.bitcoincli')
 
     def __call__(self, *options, input=None):
-        # TestNodeCLI is callable with pivx-cli command-line options
+        # TestNodeCLI is callable with cteam-cli command-line options
         cli = TestNodeCLI(self.binary, self.datadir)
         cli.options = [str(o) for o in options]
         cli.input = input
@@ -368,11 +371,11 @@ class TestNodeCLI():
         return results
 
     def send_cli(self, command=None, *args, **kwargs):
-        """Run pivx-cli command. Deserializes returned string as python object."""
+        """Run cteam-cli command. Deserializes returned string as python object."""
 
         pos_args = [str(arg) for arg in args]
         named_args = [str(key) + "=" + str(value) for (key, value) in kwargs.items()]
-        assert not (pos_args and named_args), "Cannot use positional arguments and named arguments in the same pivx-cli call"
+        assert not (pos_args and named_args), "Cannot use positional arguments and named arguments in the same cteam-cli call"
         p_args = [self.binary, "-datadir=" + self.datadir, "-conf=pivx.conf"] + self.options
         if named_args:
             p_args += ["-named"]

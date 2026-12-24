@@ -1,25 +1,30 @@
 // Copyright (c) 2012-2013 The Bitcoin Core developers
 // Copyright (c) 2017-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#ifdef HAVE_CONFIG_H
+#include "config/pivx-config.h"
+#endif
+
 #include "rpc/server.h"
 #include "rpc/client.h"
-
-#include "key_io.h"
+#include "rpc/register.h"
+#include "rpc/protocol.h"
+#ifdef ENABLE_WALLET
+#include "wallet/rpcwallet.h"
+#endif
 
 #include "netbase.h"
 #include "util/system.h"
 
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include <boost/algorithm/string.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <univalue.h>
-
-#include <mutex>
 
 UniValue
 createArgs(int nRequired, const char* address1=nullptr, const char* address2=nullptr)
@@ -35,9 +40,6 @@ createArgs(int nRequired, const char* address1=nullptr, const char* address2=nul
 
 UniValue CallRPC(std::string args)
 {
-    static std::once_flag warmup_finished;
-    std::call_once(warmup_finished, [] { SetRPCWarmupFinished(); });
-
     std::vector<std::string> vArgs;
     boost::split(vArgs, args, boost::is_any_of(" \t"));
     std::string strMethod = vArgs[0];
@@ -76,14 +78,6 @@ BOOST_AUTO_TEST_CASE(rpc_rawparams)
     BOOST_CHECK_THROW(CallRPC("getrawtransaction not_hex"), std::runtime_error);
     BOOST_CHECK_THROW(CallRPC("getrawtransaction a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed not_int"), std::runtime_error);
 
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction null null"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction not_array"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction [] []"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction {} {}"), std::runtime_error);
-    BOOST_CHECK_NO_THROW(CallRPC("createrawtransaction [] {}"));
-    BOOST_CHECK_THROW(CallRPC("createrawtransaction [] {} extra"), std::runtime_error);
-
     BOOST_CHECK_THROW(CallRPC("decoderawtransaction"), std::runtime_error);
     BOOST_CHECK_THROW(CallRPC("decoderawtransaction null"), std::runtime_error);
     BOOST_CHECK_THROW(CallRPC("decoderawtransaction DEADBEEF"), std::runtime_error);
@@ -92,14 +86,6 @@ BOOST_AUTO_TEST_CASE(rpc_rawparams)
     BOOST_CHECK_EQUAL(find_value(r.get_obj(), "version").get_int(), 1);
     BOOST_CHECK_EQUAL(find_value(r.get_obj(), "locktime").get_int(), 0);
     BOOST_CHECK_THROW(r = CallRPC(std::string("decoderawtransaction ")+rawtx+" extra"), std::runtime_error);
-
-    BOOST_CHECK_THROW(CallRPC("signrawtransaction"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("signrawtransaction null"), std::runtime_error);
-    BOOST_CHECK_THROW(CallRPC("signrawtransaction ff00"), std::runtime_error);
-    BOOST_CHECK_NO_THROW(CallRPC(std::string("signrawtransaction ")+rawtx));
-    BOOST_CHECK_NO_THROW(CallRPC(std::string("signrawtransaction ")+rawtx+" null null NONE|ANYONECANPAY"));
-    BOOST_CHECK_NO_THROW(CallRPC(std::string("signrawtransaction ")+rawtx+" [] [] NONE|ANYONECANPAY"));
-    BOOST_CHECK_THROW(CallRPC(std::string("signrawtransaction ")+rawtx+" null null badenum"), std::runtime_error);
 
     // Only check failure cases for sendrawtransaction, there's no network to send to...
     BOOST_CHECK_THROW(CallRPC("sendrawtransaction"), std::runtime_error);
@@ -130,46 +116,28 @@ BOOST_AUTO_TEST_CASE(rpc_togglenetwork)
     BOOST_CHECK_EQUAL(netState, true);
 }
 
-BOOST_AUTO_TEST_CASE(rpc_rawsign)
+BOOST_AUTO_TEST_CASE(rpc_dispatch_uses_its_own_table)
 {
-    UniValue r;
-
-    // Create a fake 2-of-2 P2SH multisig prevout.
-    auto NewKey = [] {
-        CKey key;
-        key.MakeNewKey(true);
-        return key;
-    };
-    CKey key1 = NewKey();
-    CKey key2 = NewKey();
-    const CScript redeemScript = CScript() << 2 << ToByteVector(key1.GetPubKey()) << ToByteVector(key2.GetPubKey()) << 2 << OP_CHECKMULTISIG;
-    const CScript scriptPubKey = GetScriptForDestination(CScriptID(redeemScript));
-
-    UniValue prevouts(UniValue::VARR);
-    UniValue prevout(UniValue::VOBJ);
-    prevout.pushKV("txid", GetRandHash().ToString());
-    prevout.pushKV("vout", 1);
-    prevout.pushKV("scriptPubKey", HexStr(MakeUCharSpan(scriptPubKey)));
-    prevout.pushKV("redeemScript", HexStr(MakeUCharSpan(redeemScript)));
-    prevouts.push_back(prevout);
-
-    CKey destKey = NewKey();
-    UniValue outputs(UniValue::VOBJ);
-    outputs.pushKV(EncodeDestination(destKey.GetPubKey().GetID()), 1);
-
-    r = CallRPC(std::string("createrawtransaction ") + prevouts.write() + " " + outputs.write());
-    std::string notsigned = r.get_str();
-
-    const std::string privkey1 = KeyIO::EncodeSecret(key1);
-    const std::string privkey2 = KeyIO::EncodeSecret(key2);
-    UniValue privkeys(UniValue::VARR);
-    privkeys.push_back(privkey1);
-    privkeys.push_back(privkey2);
-
-    r = CallRPC(std::string("signrawtransaction ") + notsigned + " " + prevouts.write() + " []");
-    BOOST_CHECK(find_value(r.get_obj(), "complete").get_bool() == false);
-    r = CallRPC(std::string("signrawtransaction ") + notsigned + " " + prevouts.write() + " " + privkeys.write());
-    BOOST_CHECK(find_value(r.get_obj(), "complete").get_bool() == true);
+    BOOST_CHECK_NO_THROW(CallRPC("getnetworkinfo"));
+    CRPCTable first, second, empty;
+    const CRPCCommand one{"test", "test_local_dispatch", [](const JSONRPCRequest&) { return UniValue(1); }, true, {}};
+    const CRPCCommand two{"test", "test_local_dispatch", [](const JSONRPCRequest&) { return UniValue(2); }, true, {}};
+    BOOST_REQUIRE(first.appendCommand(one.name, &one));
+    BOOST_REQUIRE(second.appendCommand(two.name, &two));
+    BOOST_CHECK(tableRPC[one.name] == nullptr);
+    JSONRPCRequest request;
+    request.strMethod = one.name;
+    request.params = UniValue(UniValue::VARR);
+    UniValue result;
+    BOOST_REQUIRE_NO_THROW(result = first.execute(request));
+    BOOST_CHECK_EQUAL(result.get_int(), 1);
+    BOOST_REQUIRE_NO_THROW(result = second.execute(request));
+    BOOST_CHECK_EQUAL(result.get_int(), 2);
+    for (const auto* table : {&empty, &tableRPC})
+        BOOST_CHECK_EXCEPTION(table->execute(request), UniValue, [&](const UniValue& error) {
+            return find_value(error, "code").get_int() == RPC_METHOD_NOT_FOUND &&
+                   find_value(error, "message").get_str() == "Method not found: test_local_dispatch";
+        });
 }
 
 BOOST_AUTO_TEST_CASE(rpc_format_monetary_values)
@@ -262,18 +230,6 @@ BOOST_AUTO_TEST_CASE(json_parse_errors)
     BOOST_CHECK_THROW(ParseNonRFCJSONValue("3J98t1WpEZ73CNmQviecrnyiWrnqRhWNL"), std::runtime_error);
 }
 
-BOOST_AUTO_TEST_CASE(rpc_getgovvotestatus_unknown_proposal_cutoff)
-{
-    const std::string proposalHash = GetRandHash().ToString();
-    const UniValue result = CallRPC(strprintf("getgovvotestatus %s", proposalHash));
-
-    BOOST_CHECK_EQUAL(find_value(result.get_obj(), "mn_yes").get_int64(), 0);
-    BOOST_CHECK_EQUAL(find_value(result.get_obj(), "mn_no").get_int64(), 0);
-    BOOST_CHECK_EQUAL(find_value(result.get_obj(), "coin_yes").get_int64(), 0);
-    BOOST_CHECK_EQUAL(find_value(result.get_obj(), "coin_no").get_int64(), 0);
-    BOOST_CHECK_EQUAL(find_value(result.get_obj(), "cutoff_height").get_int64(), -1);
-}
-
 BOOST_AUTO_TEST_CASE(rpc_convert_creategovvotelock_verbose_flag)
 {
     std::vector<std::string> args{
@@ -287,6 +243,24 @@ BOOST_AUTO_TEST_CASE(rpc_convert_creategovvotelock_verbose_flag)
     BOOST_CHECK_EQUAL(params.size(), 4);
     BOOST_CHECK(params[3].isBool());
     BOOST_CHECK(params[3].get_bool());
+}
+
+BOOST_AUTO_TEST_CASE(rpc_convert_createpqproposal_numbers)
+{
+    const UniValue params = RPCConvertValues("createpqproposal",
+            {"pq-governance-test", "https://example.org", "1", "40320", "pq-address", "10"});
+    BOOST_CHECK(params[0].isStr());
+    BOOST_CHECK(params[1].isStr());
+    BOOST_CHECK(params[4].isStr());
+    BOOST_CHECK(params[2].isNum());
+    BOOST_CHECK(params[3].isNum());
+    BOOST_CHECK(params[5].isNum());
+    const UniValue named = RPCConvertNamedValues("createpqproposal",
+            {"payments=1", "start=40320", "amount=10", "pq_address=pq-address"});
+    BOOST_CHECK(named["payments"].isNum());
+    BOOST_CHECK(named["start"].isNum());
+    BOOST_CHECK(named["amount"].isNum());
+    BOOST_CHECK(named["pq_address"].isStr());
 }
 
 BOOST_AUTO_TEST_CASE(rpc_ban)
@@ -371,4 +345,44 @@ BOOST_AUTO_TEST_CASE(rpc_ban)
     BOOST_CHECK_EQUAL(adr.get_str(), "2001:4d48:ac57:400:cacf:e9ff:fe1d:9c63/128");
 }
 
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+void CheckRemovedRawRPCs()
+{
+    // Use the real registration paths in a fresh table, not a stale global table
+    // or broad exception checks that could mistake argument errors for denial.
+    BOOST_CHECK_NO_THROW(CallRPC("getnetworkinfo")); // Finish shared RPC warmup.
+    CRPCTable commands;
+    RegisterAllCoreRPCCommands(commands);
+#ifdef ENABLE_WALLET
+    RegisterWalletRPCCommands(commands);
+#endif
+    for (const char* method : {"getrawtransaction", "decoderawtransaction", "sendrawtransaction"})
+        BOOST_CHECK(commands[method] != nullptr);
+    for (const char* method : {"createrawtransaction", "signrawtransaction",
+                               "signrawtransactionwithkey", "signrawtransactionwithwallet"}) {
+        BOOST_TEST_CONTEXT(Params().NetworkIDString() << ": " << method) {
+            BOOST_CHECK(commands[method] == nullptr);
+            BOOST_CHECK(tableRPC[method] == nullptr);
+            for (const char* arguments : {"[]", "[[],{}]", "[null,null]", "[\"01000000000000000000\"]",
+                                          "[\"ff00\",[],[],\"NONE|ANYONECANPAY\"]",
+                                          "{\"hexstring\":\"ff00\"}", "{\"inputs\":[],\"outputs\":{}}"}) {
+                JSONRPCRequest request;
+                request.strMethod = method;
+                BOOST_REQUIRE(request.params.read(arguments));
+                BOOST_CHECK_EXCEPTION(commands.execute(request), UniValue, [&](const UniValue& error) {
+                    return find_value(error, "code").get_int() == RPC_METHOD_NOT_FOUND &&
+                           find_value(error, "message").get_str() == std::string("Method not found: ") + method;
+                });
+            }
+        }
+    }
+}
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(rpc_pq_denial_tests)
+BOOST_FIXTURE_TEST_CASE(main_removed_signers, TestingSetup) { CheckRemovedRawRPCs(); }
+BOOST_FIXTURE_TEST_CASE(testnet_removed_signers, TestnetSetup) { CheckRemovedRawRPCs(); }
+BOOST_FIXTURE_TEST_CASE(regtest_removed_signers, RegTestingSetup) { CheckRemovedRawRPCs(); }
 BOOST_AUTO_TEST_SUITE_END()

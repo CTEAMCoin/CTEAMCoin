@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2015 The Bitcoin developers
 // Copyright (c) 2014-2021 The Dash Core developers
 // Copyright (c) 2016-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -234,29 +234,23 @@ extern const char* GETSPORKS;
 /**
  * The mnbroadcast message is used to broadcast masternode startup data to connected peers
  */
-extern const char* MNBROADCAST;
 /**
  * The mnbroadcast2 message is used to broadcast masternode startup data to connected peers
  * Supporting BIP155 node addresses.
  */
-extern const char* MNBROADCAST2;
 /**
  * The mnping message is used to ensure a masternode is still active
  */
-extern const char* MNPING;
 /**
  * The mnwinner message is used to relay and distribute consensus for masternode
  * payout ordering
  */
-extern const char* MNWINNER;
 /**
  * The getmnwinners message is used to request winning masternode data from connected peers
  */
-extern const char* GETMNWINNERS;
 /**
 * The dseg message is used to request the Masternode list or an specific entry
 */
-extern const char* GETMNLIST;
 /**
  * The budgetproposal message is used to broadcast or relay budget proposal metadata to connected peers
  */
@@ -293,6 +287,20 @@ extern const char* QSENDRECSIGS;
  * The mnauth message is used authenticate MN connections
  */
 extern const char* MNAUTH;
+extern const char* PQHELLO;
+extern const char* PQAUTH;
+/**
+ * PQ finality runtime messages. pqprop carries a signed proposal for the
+ * current voting height (optionally with a PoLC unlock certificate), pqvote a
+ * single prevote/precommit, and pqcmt a quorum commit certificate. All three
+ * are bounded; malformed or oversized frames disconnect the peer.
+ */
+extern const char* PQPROP;
+extern const char* PQVOTE;
+extern const char* PQCMT;
+extern const char* PQSERVICE;
+extern const char* PQKEM;
+extern const char* PQFRAME;
 /*
  * Messages for LLMQ-DKG inter-quorum communication
  */
@@ -448,15 +456,12 @@ enum GetDataMsg {
     MSG_TXLOCK_REQUEST, // Deprecated
     MSG_TXLOCK_VOTE,    // Deprecated
     MSG_SPORK,
-    MSG_MASTERNODE_WINNER,
     MSG_MASTERNODE_SCANNING_ERROR,
     MSG_BUDGET_VOTE,
     MSG_BUDGET_PROPOSAL,
     MSG_BUDGET_FINALIZED,
     MSG_BUDGET_FINALIZED_VOTE,
     MSG_MASTERNODE_QUORUM,
-    MSG_MASTERNODE_ANNOUNCE,
-    MSG_MASTERNODE_PING,
     MSG_DSTX, // Deprecated
     MSG_QUORUM_FINAL_COMMITMENT,
     MSG_QUORUM_CONTRIB,

@@ -36,11 +36,43 @@ FUZZ_TARGETS = \
 if ENABLE_FUZZ
 noinst_PROGRAMS += $(FUZZ_TARGETS:=)
 else
-bin_PROGRAMS += test/test_pivx
+bin_PROGRAMS += test/test_organiclife
+endif
+
+if BUILD_BITCOIND
+if ENABLE_WALLET
+# Exercise the daemon objects themselves. Only replace the program entry point.
+noinst_PROGRAMS += test/pqdaemon_tests
+TESTS += test/pqdaemon_tests$(EXEEXT)
+test_pqdaemon_tests_SOURCES = test/pqdaemon_tests.cpp
+test_pqdaemon_tests_CPPFLAGS = $(cteamd_CPPFLAGS)
+test_pqdaemon_tests_CXXFLAGS = $(cteamd_CXXFLAGS) -UNDEBUG
+test_pqdaemon_tests_LDFLAGS = $(cteamd_LDFLAGS)
+pqdaemon_objects = $(filter-out cteamd-cteamd.$(OBJEXT),$(cteamd_OBJECTS))
+test_pqdaemon_tests_DEPENDENCIES = $(pqdaemon_objects) $(cteamd_DEPENDENCIES)
+test_pqdaemon_tests_LDADD = $(pqdaemon_objects) $(cteamd_LDADD)
+endif
 endif
 
 TEST_SRCDIR = test
-TEST_BINARY=test/test_pivx$(EXEEXT)
+TEST_BINARY=test/test_organiclife$(EXEEXT)
+
+# Small native storage check; also runs without the full node/Rust dependencies.
+noinst_PROGRAMS += test/pqjournal_io_tests
+test_pqjournal_io_tests_SOURCES = test/pqjournal_io_tests.cpp pqjournal_io.cpp pqjournal_io.h
+test_pqjournal_io_tests_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+test_pqjournal_io_tests_CXXFLAGS = $(AM_CXXFLAGS) -UNDEBUG
+test_pqjournal_io_tests_LDADD = $(BOOST_LIBS)
+EXTRA_DIST += test/pqjournal_fault_tests.cpp
+
+if TARGET_WINDOWS
+TESTS += test/pqcredentials_win_tests$(EXEEXT)
+noinst_PROGRAMS += test/pqcredentials_win_tests
+test_pqcredentials_win_tests_SOURCES = test/pqcredentials_win_tests.cpp wallet/pqcredentials_win.cpp wallet/pqcredentials_win.h support/lockedpool.cpp support/cleanse.cpp
+test_pqcredentials_win_tests_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
+test_pqcredentials_win_tests_CXXFLAGS = $(AM_CXXFLAGS) -UNDEBUG
+test_pqcredentials_win_tests_LDADD = -ladvapi32
+endif
 
 JSON_TEST_FILES = \
   test/data/script_tests.json \
@@ -70,13 +102,11 @@ FUZZ_SUITE = \
   test/fuzz/fuzz.cpp \
   test/fuzz/fuzz.h
 
-# test_pivx binary #
+# test_organiclife binary #
 BITCOIN_TEST_SUITE = \
-  test/test_pivx.h \
-  test/test_pivx.cpp \
+  test/test_organiclife.h \
+  test/test_organiclife.cpp \
   test/librust/json_test_vectors.h \
-  test/librust/sapling_test_fixture.h \
-  test/librust/sapling_test_fixture.cpp \
   test/librust/utiltest.h \
   test/librust/utiltest.cpp \
   test/util/blocksutil.h \
@@ -90,7 +120,7 @@ BITCOIN_TEST_SUITE += \
   wallet/test/pos_test_fixture.h
 endif
 
-# test_pivx binary #
+# test_organiclife binary #
 BITCOIN_TESTS =\
   test/arith_uint256_tests.cpp \
   test/addrman_tests.cpp \
@@ -102,7 +132,6 @@ BITCOIN_TESTS =\
   test/bip32_tests.cpp \
   test/bloom_tests.cpp \
   test/bls_tests.cpp \
-  test/budget_hybrid_score_tests.cpp \
   test/budget_tests.cpp \
   test/checkblock_tests.cpp \
   test/chart_utils_tests.cpp \
@@ -111,6 +140,13 @@ BITCOIN_TESTS =\
   test/convertbits_tests.cpp \
   test/compress_tests.cpp \
   test/crypto_tests.cpp \
+  test/mldsa_tests.cpp \
+  test/pqtransaction_tests.cpp \
+  test/pqquorum_tests.cpp \
+  test/pqjournal_tests.cpp \
+  test/pqanchors_tests.cpp \
+  test/pqfinality_tests.cpp \
+  test/pqmasternode_tests.cpp \
   test/cuckoocache_tests.cpp \
   test/DoS_tests.cpp \
   test/evo_deterministicmns_tests.cpp \
@@ -126,6 +162,7 @@ BITCOIN_TESTS =\
   test/dbwrapper_tests.cpp \
   test/validation_tests.cpp \
   test/main_tests.cpp \
+  test/pqmainnet_tests.cpp \
   test/mnpayments_tests.cpp \
   test/mempool_tests.cpp \
   test/merkle_tests.cpp \
@@ -165,10 +202,11 @@ BITCOIN_TESTS =\
   test/util_tests.cpp \
   test/sha256compress_tests.cpp \
   test/upgrades_tests.cpp \
-  test/validation_block_tests.cpp \
-  test/zerocoindb_tests.cpp
+  test/validation_block_tests.cpp
 
 SAPLING_TESTS =\
+  test/librust/sapling_test_fixture.h \
+  test/librust/sapling_test_fixture.cpp \
     test/librust/libsapling_utils_tests.cpp \
     test/librust/sapling_key_tests.cpp \
     test/librust/pedersen_hash_tests.cpp \
@@ -182,6 +220,8 @@ SAPLING_TESTS =\
 
 if ENABLE_WALLET
 BITCOIN_TESTS += \
+  test/pqkey_tests.cpp \
+  wallet/test/pqwallet_tests.cpp \
   wallet/test/wallet_tests.cpp \
   wallet/test/crypto_tests.cpp
 
@@ -193,212 +233,219 @@ SAPLING_TESTS +=\
   wallet/test/pos_validations_tests.cpp
 endif
 
-test_test_pivx_SOURCES = $(BITCOIN_TEST_SUITE) $(BITCOIN_TESTS) $(SAPLING_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
-test_test_pivx_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -I$(builddir)/test/ -I$(srcdir)/test/ $(TESTDEFS) $(EVENT_CFLAGS)
-test_test_pivx_LDADD =
-
-if ENABLE_WALLET
-test_test_pivx_LDADD += $(LIBBITCOIN_WALLET)
+if ENABLE_PQ_SHIELDED_EXPERIMENT
+BITCOIN_TESTS += test/pqshielded_tests.cpp
 endif
 
-test_test_pivx_LDADD += $(LIBBITCOIN_SERVER) $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_UTIL) $(LIBBITCOIN_CRYPTO) $(LIBUNIVALUE) $(LIBBITCOIN_ZEROCOIN) \
+# The legacy Sapling integration fixtures require the retired parameter files
+# and a separate legacy proof library. Do not link them to the PQ archive.
+EXTRA_DIST += $(SAPLING_TESTS)
+test_test_organiclife_SOURCES = $(BITCOIN_TEST_SUITE) $(BITCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
+test_test_organiclife_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -I$(builddir)/test/ -I$(srcdir)/test/ $(TESTDEFS) $(EVENT_CFLAGS)
+test_test_organiclife_LDADD =
+
+if ENABLE_WALLET
+test_test_organiclife_LDADD += $(LIBBITCOIN_WALLET)
+endif
+
+test_test_organiclife_LDADD += $(LIBBITCOIN_SERVER) $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_UTIL) $(LIBBITCOIN_CRYPTO) $(LIBUNIVALUE) \
   $(LIBLEVELDB) $(LIBLEVELDB_SSE42) $(LIBMEMENV) $(BOOST_LIBS) $(BOOST_UNIT_TEST_FRAMEWORK_LIB) $(LIBSECP256K1) $(LIBSAPLING) $(EVENT_LIBS) $(EVENT_PTHREADS_LIBS)
 
-test_test_pivx_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_test_organiclife_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
-test_test_pivx_LDADD += $(LIBRUSTZCASH) $(LIBBITCOIN_CONSENSUS) $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(LIBZCASH_LIBS) $(BLS_LIBS)
-test_test_pivx_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS) -static
+test_test_organiclife_LDADD += $(LIBRUSTZCASH) $(LIBBITCOIN_CONSENSUS) $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(LIBZCASH_LIBS) $(BLS_LIBS)
+test_test_organiclife_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS) -static
 
 if ENABLE_ZMQ
-test_test_pivx_LDADD += $(LIBBITCOIN_ZMQ) $(ZMQ_LIBS)
+test_test_organiclife_LDADD += $(LIBBITCOIN_ZMQ) $(ZMQ_LIBS)
 endif
 
 if ENABLE_FUZZ
 
 # base dependencies #
-test_test_pivx_fuzzy_LDADD =
+test_test_organiclife_fuzzy_LDADD =
 if ENABLE_ZMQ
-test_test_pivx_fuzzy_LDADD += $(LIBBITCOIN_ZMQ) $(ZMQ_LIBS)
+test_test_organiclife_fuzzy_LDADD += $(LIBBITCOIN_ZMQ) $(ZMQ_LIBS)
 endif
-test_test_pivx_fuzzy_LDADD += $(LIBBITCOIN_SERVER) $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_ZEROCOIN) $(LIBBITCOIN_UTIL) $(LIBUNIVALUE) \
+test_test_organiclife_fuzzy_LDADD += $(LIBBITCOIN_SERVER) $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_UTIL) $(LIBUNIVALUE) \
   $(LIBLEVELDB) $(LIBLEVELDB_SSE42) $(LIBMEMENV) $(BOOST_LIBS) $(LIBSECP256K1) $(EVENT_LIBS) $(EVENT_PTHREADS_LIBS) $(BLS_LIBS)
 if ENABLE_WALLET
-test_test_pivx_fuzzy_LDADD += $(LIBBITCOIN_WALLET)
+test_test_organiclife_fuzzy_LDADD += $(LIBBITCOIN_WALLET)
 endif
-test_test_pivx_fuzzy_LDADD += $(LIBSAPLING) $(LIBBITCOIN_CRYPTO) $(LIBRUSTZCASH) $(LIBBITCOIN_CONSENSUS) $(BDB_LIBS) $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS) $(LIBZCASH_LIBS)
+test_test_organiclife_fuzzy_LDADD += $(LIBSAPLING) $(LIBBITCOIN_CRYPTO) $(LIBRUSTZCASH) $(LIBBITCOIN_CONSENSUS) $(BDB_LIBS) $(SSL_LIBS) $(CRYPTO_LIBS) $(MINIUPNPC_LIBS) $(LIBZCASH_LIBS)
 # end base dependencies #
 
 test_fuzz_block_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_block_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCK_DESERIALIZE=1
 test_fuzz_block_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_block_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_block_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_block_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_blocklocator_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_blocklocator_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCKLOCATOR_DESERIALIZE=1
 test_fuzz_blocklocator_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_blocklocator_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_blocklocator_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_blocklocator_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_blockmerkleroot_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_blockmerkleroot_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCKMERKLEROOT=1
 test_fuzz_blockmerkleroot_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_blockmerkleroot_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_blockmerkleroot_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_blockmerkleroot_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_addrman_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_addrman_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DADDRMAN_DESERIALIZE=1
 test_fuzz_addrman_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_addrman_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_addrman_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_addrman_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_blockheader_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_blockheader_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCKHEADER_DESERIALIZE=1
 test_fuzz_blockheader_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_blockheader_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_blockheader_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_blockheader_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_banentry_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_banentry_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBANENTRY_DESERIALIZE=1
 test_fuzz_banentry_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_banentry_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_banentry_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_banentry_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_txundo_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_txundo_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DTXUNDO_DESERIALIZE=1
 test_fuzz_txundo_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_txundo_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_txundo_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_txundo_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_blockundo_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_blockundo_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCKUNDO_DESERIALIZE=1
 test_fuzz_blockundo_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_blockundo_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_blockundo_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_blockundo_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_coins_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_coins_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DCOINS_DESERIALIZE=1
 test_fuzz_coins_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_coins_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_coins_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_coins_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_netaddr_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_netaddr_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DNETADDR_DESERIALIZE=1
 test_fuzz_netaddr_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_netaddr_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_netaddr_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_netaddr_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_service_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_service_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DSERVICE_DESERIALIZE=1
 test_fuzz_service_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_service_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_service_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_service_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_messageheader_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_messageheader_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DMESSAGEHEADER_DESERIALIZE=1
 test_fuzz_messageheader_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_messageheader_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_messageheader_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_messageheader_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_address_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_address_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DADDRESS_DESERIALIZE=1
 test_fuzz_address_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_address_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_address_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_address_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_inv_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_inv_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DINV_DESERIALIZE=1
 test_fuzz_inv_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_inv_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_inv_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_inv_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_bloomfilter_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_bloomfilter_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOOMFILTER_DESERIALIZE=1
 test_fuzz_bloomfilter_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_bloomfilter_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_bloomfilter_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_bloomfilter_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_diskblockindex_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_diskblockindex_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DDISKBLOCKINDEX_DESERIALIZE=1
 test_fuzz_diskblockindex_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_diskblockindex_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_diskblockindex_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_diskblockindex_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_txoutcompressor_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_txoutcompressor_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DTXOUTCOMPRESSOR_DESERIALIZE=1
 test_fuzz_txoutcompressor_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_txoutcompressor_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_txoutcompressor_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_txoutcompressor_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_transaction_SOURCES = $(FUZZ_SUITE) test/fuzz/transaction.cpp
 test_fuzz_transaction_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 test_fuzz_transaction_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_transaction_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_transaction_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_transaction_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_addr_info_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_addr_info_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DADDR_INFO_DESERIALIZE=1
 test_fuzz_addr_info_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_addr_info_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_addr_info_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_addr_info_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_block_file_info_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_block_file_info_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DBLOCK_FILE_INFO_DESERIALIZE=1
 test_fuzz_block_file_info_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_block_file_info_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_block_file_info_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_block_file_info_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_fee_rate_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_fee_rate_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFEE_RATE_DESERIALIZE=1
 test_fuzz_fee_rate_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_fee_rate_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_fee_rate_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_fee_rate_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_key_origin_info_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_key_origin_info_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DKEY_ORIGIN_INFO_DESERIALIZE=1
 test_fuzz_key_origin_info_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_key_origin_info_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_key_origin_info_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_key_origin_info_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_merkle_block_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_merkle_block_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DMERKLE_BLOCK_DESERIALIZE=1
 test_fuzz_merkle_block_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_merkle_block_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_merkle_block_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_merkle_block_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_out_point_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_out_point_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DOUT_POINT_DESERIALIZE=1
 test_fuzz_out_point_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_out_point_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_out_point_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_out_point_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_pub_key_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_pub_key_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DPUB_KEY_DESERIALIZE=1
 test_fuzz_pub_key_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_pub_key_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_pub_key_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_pub_key_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_script_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_script_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DSCRIPT_DESERIALIZE=1
 test_fuzz_script_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_script_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_script_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_script_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_sub_net_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_sub_net_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DSUB_NET_DESERIALIZE=1
 test_fuzz_sub_net_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_sub_net_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_sub_net_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_sub_net_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 test_fuzz_tx_in_deserialize_SOURCES = $(FUZZ_SUITE) test/fuzz/deserialize.cpp
 test_fuzz_tx_in_deserialize_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DTX_IN_DESERIALIZE=1
 test_fuzz_tx_in_deserialize_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 test_fuzz_tx_in_deserialize_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
-test_fuzz_tx_in_deserialize_LDADD = $(test_test_pivx_fuzzy_LDADD)
+test_fuzz_tx_in_deserialize_LDADD = $(test_test_organiclife_fuzzy_LDADD)
 
 endif # ENABLE_FUZZ
 
-nodist_test_test_pivx_SOURCES = $(GENERATED_TEST_FILES)
+nodist_test_test_organiclife_SOURCES = $(GENERATED_TEST_FILES)
 
 # Ensure generated JSON/RAW headers exist before any compilation starts.
 BUILT_SOURCES += $(GENERATED_TEST_FILES)
@@ -415,7 +462,7 @@ pivx_test_check: $(TEST_BINARY) FORCE
 	$(MAKE) check-TESTS TESTS=$^
 
 pivx_test_clean : FORCE
-	rm -f $(CLEAN_BITCOIN_TEST) $(test_test_pivx_OBJECTS) $(TEST_BINARY)
+	rm -f $(CLEAN_BITCOIN_TEST) $(test_test_organiclife_OBJECTS) $(TEST_BINARY)
 
 check-standard: $(BITCOIN_TESTS:.cpp=.cpp.test)
 	@echo "Running test/util/bitcoin-util-test.py..."
@@ -428,9 +475,22 @@ if EMBEDDED_UNIVALUE
 	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C univalue check
 endif
 
-check-sapling: $(SAPLING_TESTS:.cpp=.cpp.test)
+EXTRA_PROGRAMS =
+if !ENABLE_PQ_SHIELDED_EXPERIMENT
+EXTRA_PROGRAMS += test/test_legacy_sapling
+test_test_legacy_sapling_SOURCES = $(BITCOIN_TEST_SUITE) $(SAPLING_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)
+test_test_legacy_sapling_CPPFLAGS = $(test_test_organiclife_CPPFLAGS)
+test_test_legacy_sapling_CXXFLAGS = $(test_test_organiclife_CXXFLAGS)
+test_test_legacy_sapling_LDFLAGS = $(test_test_organiclife_LDFLAGS)
+test_test_legacy_sapling_LDADD = $(test_test_organiclife_LDADD)
+check-sapling: test/test_legacy_sapling$(EXEEXT)
+	./test/test_legacy_sapling$(EXEEXT)
+endif
 
-check-local: check-sapling check-standard
+check-journal-io: test/pqjournal_io_tests$(EXEEXT)
+	./test/pqjournal_io_tests$(EXEEXT)
+
+check-local: check-standard check-journal-io
 
 %.cpp.test: %.cpp $(TEST_BINARY)
 	@echo Running tests: `cat $< | grep -E "(BOOST_FIXTURE_TEST_SUITE\\(|BOOST_AUTO_TEST_SUITE\\()" | cut -d '(' -f 2 | cut -d ',' -f 1 | cut -d ')' -f 1` from $<
@@ -454,3 +514,50 @@ check-local: check-sapling check-standard
 	 echo "};"; \
 	} > "$@.new" && mv -f "$@.new" "$@"
 	@echo "Generated $@"
+
+# Journal parsing pulls in common code that needs the server, and masternode
+# parsing pulls in server code that needs the wallet. Scan both archives
+# before the unit suite's wallet/server/common order on one-pass linkers.
+PQ_FUZZ_LDADD = $(LIBBITCOIN_COMMON) $(LIBBITCOIN_SERVER) $(test_test_organiclife_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_payload
+test_fuzz_pq_payload_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_payload_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_PAYLOAD
+test_fuzz_pq_payload_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_payload_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_payload_LDADD = $(PQ_FUZZ_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_certificate
+test_fuzz_pq_certificate_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_certificate_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_CERTIFICATE
+test_fuzz_pq_certificate_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_certificate_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_certificate_LDADD = $(PQ_FUZZ_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_masternode
+test_fuzz_pq_masternode_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_masternode_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_MASTERNODE
+test_fuzz_pq_masternode_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_masternode_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_masternode_LDADD = $(PQ_FUZZ_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_shielded
+test_fuzz_pq_shielded_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_shielded_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_SHIELDED
+test_fuzz_pq_shielded_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_shielded_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_shielded_LDADD = $(PQ_FUZZ_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_service
+test_fuzz_pq_service_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_service_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_SERVICE
+test_fuzz_pq_service_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_service_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_service_LDADD = $(PQ_FUZZ_LDADD)
+
+EXTRA_PROGRAMS += test/fuzz/pq_journal
+test_fuzz_pq_journal_SOURCES = $(FUZZ_SUITE) test/fuzz/pq.cpp
+test_fuzz_pq_journal_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) -DFUZZ_PQ_JOURNAL
+test_fuzz_pq_journal_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+test_fuzz_pq_journal_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
+test_fuzz_pq_journal_LDADD = $(PQ_FUZZ_LDADD)

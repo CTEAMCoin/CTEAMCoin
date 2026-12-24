@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2020 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -7,6 +7,9 @@
 #include "ui_sendchangeaddressdialog.h"
 
 #include "qtutils.h"
+#include "chainparams.h"
+#include "pqaddress.h"
+#include "walletmodel.h"
 
 SendChangeAddressDialog::SendChangeAddressDialog(QWidget* parent, WalletModel* model, bool isTransparent) : FocusedDialog(parent),
                                                                                                             walletModel(model),
@@ -19,6 +22,7 @@ SendChangeAddressDialog::SendChangeAddressDialog(QWidget* parent, WalletModel* m
         throw std::runtime_error(strprintf("%s: No wallet model set", __func__));
     }
     ui->setupUi(this);
+    connect(model, &QObject::destroyed, this, &QDialog::reject);
     applyParentOrAppStyleSheet(parent);
 
     // Text
@@ -50,8 +54,14 @@ CWDestination SendChangeAddressDialog::getDestination() const
     return dest;
 }
 
+QString SendChangeAddressDialog::getAddress() const
+{
+    return ui->lineEditAddress->text().trimmed();
+}
+
 void SendChangeAddressDialog::showEvent(QShowEvent *event)
 {
+    FocusedDialog::showEvent(event);
     if (ui->lineEditAddress) ui->lineEditAddress->setFocus();
 }
 
@@ -60,12 +70,21 @@ void SendChangeAddressDialog::reset()
     if (!ui->lineEditAddress->text().isEmpty()) {
         ui->lineEditAddress->clear();
         ui->btnCancel->setText(tr("CANCEL"));
+        accept();
+        return;
     }
     close();
 }
 
 void SendChangeAddressDialog::accept()
 {
+    if (!walletModel) return;
+    if (Params().SupportsPQ()) {
+        pq::KeyID id;
+        if (getAddress().isEmpty() || pq::DecodeAddress(getAddress().toStdString(), Params().NetworkIDString(), id)) QDialog::accept();
+        else inform(tr("Enter a valid transparent PQ address for this network"));
+        return;
+    }
     if (ui->lineEditAddress->text().isEmpty()) {
         // no custom change address set
         dest = CNoDestination();

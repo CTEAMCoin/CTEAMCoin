@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build and package CTEAM artifacts for Linux amd64, Linux aarch64 (cross), and Windows.
-# Produces two zips per platform: daemon+cli+tx+params and qt+params.
+# Build and package OrganicLife artifacts for Linux amd64, Linux aarch64 (cross), and Windows.
+# Produces two zips per platform: daemon+cli+tx and qt.
 
 set -euo pipefail
 
@@ -18,13 +18,13 @@ fi
 . "$REPO_ROOT/scripts/version.sh"
 
 DIST_DIR="$REPO_ROOT/dist"
-PARAMS_DIR="$REPO_ROOT/params"
 
 mkdir -p "$DIST_DIR"
 
 DEFAULT_BUILD_JOBS="$( (nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4) | tr -d ' ' )"
 BUILD_JOBS="${BUILD_JOBS:-$DEFAULT_BUILD_JOBS}"
 AARCH64_DEBUG="${AARCH64_DEBUG:-false}"
+SKIP_DEPENDS=false
 
 log() { echo "[build_all] $*"; }
 
@@ -45,18 +45,6 @@ host_matches_target() {
   esac
 }
 
-require_params() {
-  if [ ! -d "$PARAMS_DIR" ]; then
-    echo "params directory not found: $PARAMS_DIR" >&2
-    exit 1
-  fi
-  local count
-  count=$(ls "$PARAMS_DIR"/*.params 2>/dev/null | wc -l | tr -d ' ')
-  if [ "$count" -eq 0 ]; then
-    echo "no *.params found in $PARAMS_DIR" >&2
-    exit 1
-  fi
-}
 
 assert_file_arch() {
   local path="$1"
@@ -81,8 +69,6 @@ make_zip() {
   local tmp
   tmp=$(mktemp -d)
   rm -f "$DIST_DIR/$zip_name"
-  mkdir -p "$tmp/params"
-  cp "$PARAMS_DIR"/*.params "$tmp/params/"
   for f in "$@"; do
     if [ ! -f "$f" ]; then
       echo "missing file for zip: $f" >&2
@@ -97,25 +83,33 @@ make_zip() {
 }
 
 copy_windows_installer() {
-  local version installer_expected
+  local version installer_expected installer_found=""
   version="$(get_client_package_version "$REPO_ROOT/configure.ac")"
-  installer_expected="cteam-${version}-win64-setup.exe"
+  installer_expected="CTEAMCoin-${version}-win64-setup.exe"
 
-  if [ ! -s "$REPO_ROOT/$installer_expected" ]; then
-    echo "missing windows installer: $installer_expected" >&2
+  if [ -f "$REPO_ROOT/$installer_expected" ]; then
+    installer_found="$REPO_ROOT/$installer_expected"
+  fi
+
+  if [ -z "$installer_found" ]; then
+    echo "missing windows installer: expected $installer_expected" >&2
     exit 1
   fi
 
-  cp "$REPO_ROOT/$installer_expected" "$DIST_DIR/$installer_expected"
+  cp "$installer_found" "$DIST_DIR/$installer_expected"
   log "wrote $DIST_DIR/$installer_expected"
 }
 
 build_linux_amd64() {
   log "building linux amd64..."
+  local linux_args=(--jobs "$BUILD_JOBS")
+  if [ "$SKIP_DEPENDS" = true ]; then
+    linux_args+=(--skip-depends)
+  fi
   if host_matches_target linux-amd64; then
-    "$REPO_ROOT/scripts/build-depends.sh" --jobs "$BUILD_JOBS"
+    "$REPO_ROOT/scripts/build-depends.sh" "${linux_args[@]}"
   else
-    "$REPO_ROOT/scripts/build-depends.sh" --jobs "$BUILD_JOBS"
+    "$REPO_ROOT/scripts/build-depends.sh" "${linux_args[@]}"
   fi
 
   local d="$REPO_ROOT/src/cteamd"
@@ -149,6 +143,9 @@ build_linux_aarch64() {
   if [ "$AARCH64_DEBUG" = true ]; then
     aarch64_args+=(--debug)
   fi
+  if [ "$SKIP_DEPENDS" = true ]; then
+    aarch64_args+=(--skip-depends)
+  fi
   "$REPO_ROOT/scripts/build-depends-aarch64.sh" --jobs "$BUILD_JOBS" "${aarch64_args[@]}"
   fi
 
@@ -172,12 +169,16 @@ build_windows() {
   if command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
     windows_args+=(--skip-system-deps)
   fi
+  if [ "$SKIP_DEPENDS" = true ]; then
+    windows_args+=(--skip-depends)
+  fi
   "$REPO_ROOT/scripts/build-depends-windows.sh" --jobs "$BUILD_JOBS" "${windows_args[@]}"
 
-  local d="$REPO_ROOT/src/cteamd.exe"
-  local c="$REPO_ROOT/src/cteam-cli.exe"
-  local t="$REPO_ROOT/src/cteam-tx.exe"
-  local q="$REPO_ROOT/src/qt/cteam-qt.exe"
+  # Package the exact stripped inputs consumed by makensis.
+  local d="$REPO_ROOT/release/cteamd.exe"
+  local c="$REPO_ROOT/release/cteam-cli.exe"
+  local t="$REPO_ROOT/release/cteam-tx.exe"
+  local q="$REPO_ROOT/release/cteam-qt.exe"
 
   assert_file_arch "$d" "PE32\+.*x86-64"
   assert_file_arch "$c" "PE32\+.*x86-64"
@@ -191,7 +192,6 @@ build_windows() {
 }
 
 main() {
-  require_params
 
   local do_linux=true
   local do_aarch64=true
@@ -202,6 +202,7 @@ main() {
       --skip-linux) do_linux=false ;;
       --skip-aarch64) do_aarch64=false ;;
       --skip-windows) do_windows=false ;;
+      --skip-depends) SKIP_DEPENDS=true ;;
       --debug-aarch64|--aarch64-debug) AARCH64_DEBUG=true ;;
       --jobs)
         if [ $# -lt 2 ]; then
@@ -213,7 +214,7 @@ main() {
         ;;
       --help|-h)
         cat <<'USAGE'
-Usage: scripts/build_all.sh [--skip-linux] [--skip-aarch64] [--skip-windows] [--debug-aarch64] [--jobs N]
+Usage: scripts/build_all.sh [--skip-linux] [--skip-aarch64] [--skip-windows] [--skip-depends] [--debug-aarch64] [--jobs N]
 USAGE
         return 0
         ;;

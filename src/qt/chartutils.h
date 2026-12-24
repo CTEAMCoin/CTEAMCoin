@@ -1,5 +1,5 @@
 // Copyright (c) 2026 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -53,9 +53,11 @@ namespace detail {
 
 // Keep these numeric values aligned with TransactionRecord::Type. The
 // Qt-free unit tests include this header without pulling in Qt types.
-static constexpr int TX_TYPE_GENERATED = 1;
-static constexpr int TX_TYPE_MN_REWARD = 7;
-static constexpr int TX_TYPE_BUDGET_PAYMENT = 8;
+static constexpr int TX_TYPE_GENERATED = 1; // TransactionRecord::Generated
+static constexpr int TX_TYPE_STAKE_MINT = 2; // TransactionRecord::StakeMint
+static constexpr int TX_TYPE_MN_REWARD = 6; // TransactionRecord::MNReward
+static constexpr int TX_TYPE_BUDGET_PAYMENT = 7; // TransactionRecord::BudgetPayment
+static constexpr int TX_TYPE_STAKE_DELEGATED = 9; // TransactionRecord::StakeDelegated
 
 inline int ClampInt(const int value, const int low, const int high)
 {
@@ -180,8 +182,13 @@ inline bool ShouldShowEmptyChart(const bool hasVisibleValues, const bool hasFilt
 inline bool IsMasternodeRewardTypeForChart(const int txType)
 {
     return txType == chart::detail::TX_TYPE_MN_REWARD
-            || txType == chart::detail::TX_TYPE_BUDGET_PAYMENT
-            || txType == chart::detail::TX_TYPE_GENERATED;
+            || txType == chart::detail::TX_TYPE_BUDGET_PAYMENT;
+}
+
+inline bool IsStakingRewardTypeForChart(const int txType)
+{
+    return txType == chart::detail::TX_TYPE_STAKE_MINT
+            || txType == chart::detail::TX_TYPE_STAKE_DELEGATED;
 }
 
 inline int ChartBucketForSample(const ChartStakeSample& sample, const ChartBucketMode mode)
@@ -205,16 +212,46 @@ inline ChartRewardAggregation AggregateChartRewards(const std::vector<ChartStake
         const int bucket = ChartBucketForSample(sample, mode);
         if (bucket <= 0) continue;
 
-        const long long amount = std::llabs(sample.amount);
-        auto& values = result.amountsBy[bucket];
         if (IsMasternodeRewardTypeForChart(sample.txType)) {
+            auto& values = result.amountsBy[bucket];
+            const long long amount = std::llabs(sample.amount);
             values.second += amount;
             result.hasMasternodeRewards = true;
-        } else {
+        } else if (IsStakingRewardTypeForChart(sample.txType)) {
+            auto& values = result.amountsBy[bucket];
+            const long long amount = std::llabs(sample.amount);
             values.first += amount;
         }
     }
     return result;
+}
+
+inline std::vector<std::pair<long long, long long>> BuildCumulativeRewardSeries(
+        const std::map<int, std::pair<long long, long long>>& rewards,
+        const int firstBucket,
+        const int lastBucketExclusive)
+{
+    std::vector<std::pair<long long, long long>> series;
+    if (lastBucketExclusive <= firstBucket) return series;
+
+    long long stakingTotal = 0;
+    long long masternodeTotal = 0;
+    for (const auto& reward : rewards) {
+        if (reward.first >= firstBucket) break;
+        stakingTotal += reward.second.first;
+        masternodeTotal += reward.second.second;
+    }
+
+    series.reserve(static_cast<size_t>(lastBucketExclusive - firstBucket));
+    for (int bucket = firstBucket; bucket < lastBucketExclusive; ++bucket) {
+        const auto reward = rewards.find(bucket);
+        if (reward != rewards.end()) {
+            stakingTotal += reward->second.first;
+            masternodeTotal += reward->second.second;
+        }
+        series.emplace_back(stakingTotal, masternodeTotal);
+    }
+    return series;
 }
 
 #endif // PIVX_QT_CHARTUTILS_H

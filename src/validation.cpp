@@ -5,34 +5,40 @@
 // Copyright (c) 2013-2014 The NovaCoin Developers
 // Copyright (c) 2014-2018 The BlackCoin Developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "consensus/legacy_commitment.h"
 #include "validation.h"
 
 #include "addrman.h"
 #include "blocksignature.h"
 #include "budget/budgetmanager.h"
 #include "chainparams.h"
+#include "pqanchors.h"
+#include "pqtransaction.h"
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include <pqshielded.h>
+#endif
 #include "checkpoints.h"
 #include "checkqueue.h"
 #include "consensus/consensus.h"
 #include "consensus/merkle.h"
 #include "consensus/tx_verify.h"
+#include "init.h"
 #include "consensus/validation.h"
-#include "consensus/zerocoin_verify.h"
 #include "evo/evodb.h"
+#include "evo/pqmasternode.h"
+#include "evo/governancevoteindex.h"
 #include "evo/specialtx_validation.h"
 #include "flatfile.h"
 #include "guiinterface.h"
 #include "interfaces/handler.h"
 #include "invalid.h"
 #include "kernel.h"
-#include "legacy/validation_zerocoin_legacy.h"
 #include "llmq/quorums_chainlocks.h"
 #include "masternode-payments.h"
-#include "masternodeman.h"
 #include "net_processing.h"
 #include "policy/policy.h"
 #include "pow.h"
@@ -52,12 +58,11 @@
 #include "utilmoneystr.h"
 #include "validationinterface.h"
 #include "warnings.h"
-#include "zpiv/zpivmodule.h"
 
 #include <future>
 
 #include <boost/algorithm/string/replace.hpp>
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 #include <atomic>
 #include <queue>
 
@@ -132,6 +137,13 @@ struct CBlockIndexWorkComparator {
         if (pa->nChainWork > pb->nChainWork) return false;
         if (pa->nChainWork < pb->nChainWork) return true;
 
+        // Keep deterministic PoW convergence. Use a single ordering for
+        // each height and never rely on mutable block-body flags.
+        if (pa->nHeight != pb->nHeight) return pa->nHeight < pb->nHeight;
+        if (!Params().GetConsensus().NetworkUpgradeActive(pa->nHeight, Consensus::UPGRADE_POS))
+            return UintToArith256(pb->GetBlockHash()) < UintToArith256(pa->GetBlockHash());
+
+        // Arrival order gives a staker no reward for varying the header nonce.
         // ... then by earliest time received, ...
         if (pa->nSequenceId < pb->nSequenceId) return false;
         if (pa->nSequenceId > pb->nSequenceId) return true;
@@ -209,9 +221,7 @@ CBlockIndex* GetChainTip()
 std::unique_ptr<CCoinsViewDB> pcoinsdbview;
 std::unique_ptr<CCoinsViewCache> pcoinsTip;
 std::unique_ptr<CBlockTreeDB> pblocktree;
-std::unique_ptr<CZerocoinDB> zerocoinDB;
 std::unique_ptr<CSporkDB> pSporkDB;
-std::unique_ptr<AccumulatorCache> accumulatorCache;
 
 enum FlushStateMode {
     FLUSH_STATE_NONE,
@@ -266,6 +276,17 @@ void LimitMempoolSize(CTxMemPool& pool, size_t limit, unsigned long age) {
         pcoinsTip->Uncache(removed);
 }
 
+// PQ proofs are large and limited to one per block and a bounded mempool queue.
+// Use the regtest rate for this class unless the operator set an explicit floor.
+CAmount RelayFloor(const CTransaction& tx, unsigned int bytes)
+{
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (pqshielded::IsExperiment(tx) && !gArgs.IsArgSet("-minrelaytxfee"))
+        return CFeeRate(1000).GetFee(bytes);
+#endif
+    return ::minRelayTxFee.GetFee(bytes);
+}
+
 CAmount GetMinRelayFee(const CTransaction& tx, const CTxMemPool& pool, unsigned int nBytes)
 {
     if (tx.IsShieldedTx()) {
@@ -277,7 +298,7 @@ CAmount GetMinRelayFee(const CTransaction& tx, const CTxMemPool& pool, unsigned 
     if (nFeeDelta > 0)
         return 0;
 
-    return GetMinRelayFee(nBytes);
+    return RelayFloor(tx, nBytes);
 }
 
 CAmount GetMinRelayFee(unsigned int nBytes)
@@ -317,6 +338,12 @@ static void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool,
     AssertLockHeld(cs_main);
     AssertLockHeld(mempool.cs);
     std::vector<uint256> vHashUpdate;
+    // Stale PQ operations must not reserve properties against a resurrected registration.
+    mempool.removeInvalidPQMN(*pcoinsTip, chainActive.Height() + 1);
+    mempool.removeInvalidPQGovernance(*pcoinsTip, chainActive.Height() + 1);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    mempool.removeInvalidPQShielded(*pcoinsTip, chainActive.Height() + 1);
+#endif
     // disconnectpool's insertion_order index sorts the entries from
     // oldest to newest, but the oldest entry will be the last tx from the
     // latest mined block that was disconnected.
@@ -369,6 +396,17 @@ static bool IsCurrentForFeeEstimation()
     return true;
 }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+CTransactionRef RestoreReplacedTransaction(CTxMemPool& pool, const CTransactionRef& previous,
+                                           const CTxMemPoolEntry& previousEntry, int64_t minAcceptTime)
+{
+    if (!previous || pool.exists(previous->GetHash()) || previousEntry.GetTime() < minAcceptTime)
+        return nullptr;
+    pool.addUnchecked(previous->GetHash(), previousEntry, false);
+    return previous;
+}
+#endif
+
 static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, const CTransactionRef& _tx, bool fLimitFree,
                               bool* pfMissingInputs, int64_t nAcceptTime, bool fOverrideMempoolLimit, bool fRejectAbsurdFee, bool ignoreFees,
                               std::vector<COutPoint>& coins_to_uncache) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -392,7 +430,7 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         *pfMissingInputs = false;
 
     // Check maintenance mode
-    if (sporkManager.IsSporkActive(SPORK_20_SAPLING_MAINTENANCE) && tx.IsShieldedTx())
+    if (tx.IsShieldedTx())
         return state.DoS(10, error("%s : Shielded transactions are temporarily disabled for maintenance",
                 __func__), REJECT_INVALID, "bad-tx-sapling-maintenance");
 
@@ -401,13 +439,13 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
     int chainHeight = chainActive.Height();
 
     // Check transaction
-    bool fColdStakingActive = !sporkManager.IsSporkActive(SPORK_19_COLDSTAKING_MAINTENANCE);
+    bool fColdStakingActive = false;
     if (!CheckTransaction(tx, state, fColdStakingActive))
         return error("%s : transaction checks for %s failed with %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
 
     int nextBlockHeight = chainHeight + 1;
     // Check transaction contextually against consensus rules at block height
-    if (!ContextualCheckTransaction(_tx, state, params, nextBlockHeight, false /* isMined */, IsInitialBlockDownload())) {
+    if (!ContextualCheckTransaction(_tx, state, params, nextBlockHeight, false /* isMined */, IsInitialBlockDownload(), ParentMedianTime(chainActive.Tip()))) {
         return error("AcceptToMemoryPool: ContextualCheckTransaction failed");
     }
 
@@ -430,6 +468,11 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
     if (pool.exists(hash)) {
         return state.Invalid(false, REJECT_ALREADY_KNOWN, "txn-already-in-mempool");
     }
+    CTransactionRef proofReplacement;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (!pool.CheckPQShielded(tx, *pcoinsTip, nextBlockHeight, reason, &proofReplacement))
+        return state.Invalid(false, REJECT_NONSTANDARD, reason);
+#endif
 
     // Check for conflicts with in-memory transactions
 
@@ -437,8 +480,17 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         LOCK(pool.cs); // protect pool.mapNextTx
         for (const auto& in : tx.vin) {
             COutPoint outpoint = in.prevout;
-            if (pool.mapNextTx.count(outpoint)) {
-                // Disable replacement feature for now
+            const auto parent = pool.get(outpoint.hash);
+            pq::Payload payload;
+            if (parent && pq::DecodePayload(*parent, payload) && payload.mode == pq::GOVERNANCE_LOCK)
+                return state.Invalid(false, REJECT_NONSTANDARD, "unconfirmed-governance-lock");
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            if (parent && pqshielded::IsExperiment(*parent))
+                return state.Invalid(false, REJECT_NONSTANDARD, "unconfirmed-shielded-output");
+#endif
+            const auto conflict = pool.mapNextTx.find(outpoint);
+            if (conflict != pool.mapNextTx.end() && conflict->second != proofReplacement) {
+                // Only a single eligible shielded predecessor may be replaced.
                 return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
             }
         }
@@ -452,6 +504,8 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         }
     }
 
+    CTransactionRef restoredVictim;
+    bool mempoolTrimmed = false;
     {
         CCoinsView dummy;
         CCoinsViewCache view(&dummy);
@@ -503,7 +557,11 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         nValueIn = view.GetValueIn(tx);
 
         // we have all inputs cached now, so switch back to dummy, so we don't need to keep lock on mempool
-        view.SetBackend(dummy);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        // Pool metadata is read by CheckInputs; cs_main and pool.cs remain held.
+        if (!pqshielded::IsExperiment(tx))
+#endif
+            view.SetBackend(dummy);
 
         // Check for non-standard pay-to-script-hash in inputs
         if (fRequireStandard && !AreInputsStandard(tx, view))
@@ -515,6 +573,7 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         // MAX_BLOCK_SIGOPS; we still consider this an invalid rather than
         // merely non-standard transaction.
         unsigned int nSigOps = GetLegacySigOpCount(tx);
+        if (params.PQHardeningActive(nextBlockHeight)) nSigOps += pq::AdditionalSigOpCost(tx);
         unsigned int nMaxSigOps = MAX_TX_SIGOPS_CURRENT;
         nSigOps += GetP2SHSigOpCount(tx, view);
         if(nSigOps > nMaxSigOps)
@@ -538,6 +597,12 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         CTxMemPoolEntry entry(_tx, nFees, nAcceptTime, chainHeight,
                               fSpendsCoinbaseOrCoinstake, nSigOps);
         unsigned int nSize = entry.GetTxSize();
+        const int64_t maxMempoolSize = std::max<int64_t>(0, gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000);
+        const int64_t mempoolExpiry = std::max<int64_t>(0, gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (proofReplacement && nAcceptTime < GetTime() - mempoolExpiry)
+            return state.Invalid(false, REJECT_INVALID, "txn-expired");
+#endif
 
         // Don't accept it if it can't get into a block
         if (!ignoreFees) {
@@ -548,14 +613,14 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
             }
 
             // No transactions are allowed below minRelayTxFee except from disconnected blocks
-            if (fLimitFree && nFees < ::minRelayTxFee.GetFee(nSize)) {
+            if (fLimitFree && nFees < RelayFloor(tx, nSize)) {
                 return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "min relay fee not met");
             }
         }
 
         if (fRejectAbsurdFee) {
             const CAmount nMaxFee = tx.IsShieldedTx() ? GetShieldedTxMinFee(tx) * 100 :
-                                                        GetMinRelayFee(nSize) * 10000;
+                                                        RelayFloor(tx, nSize) * 10000;
             if (nFees > nMaxFee)
                 return state.Invalid(false, REJECT_HIGHFEE, "absurdly-high-fee",
                                      strprintf("%d > %d", nFees, nMaxFee));
@@ -567,6 +632,12 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         size_t nLimitAncestorSize = gArgs.GetArg("-limitancestorsize", DEFAULT_ANCESTOR_SIZE_LIMIT)*1000;
         size_t nLimitDescendants = gArgs.GetArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT);
         size_t nLimitDescendantSize = gArgs.GetArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT)*1000;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshielded::IsExperiment(tx)) {
+            nLimitAncestors = 1;
+            nLimitAncestorSize = pqshielded::MAX_TX_SIZE;
+        }
+#endif
         std::string errString;
         if (!pool.CalculateMemPoolAncestors(entry, setAncestors, nLimitAncestors, nLimitAncestorSize, nLimitDescendants, nLimitDescendantSize, errString)) {
             return state.DoS(0, error("%s : %s", __func__, errString), REJECT_NONSTANDARD, "too-long-mempool-chain", false);
@@ -602,7 +673,7 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
             flags |= SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
         if (exchangeAddrActivated)
             flags |= SCRIPT_VERIFY_EXCHANGEADDR;
-        if (!CheckInputs(tx, state, view, true, flags, true, precomTxData)) {
+        if (tx.nType != CTransaction::PQ && !CheckInputs(tx, state, view, true, flags, true, precomTxData)) {
             return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
                     __func__, hash.ToString(), FormatStateMessage(state));
         }
@@ -613,19 +684,61 @@ static bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState &state, 
         // transactions in the mempool
         bool validForFeeEstimation = IsCurrentForFeeEstimation() && pool.HasNoInputsOf(tx);
 
+        if (!pool.CheckPQMN(tx, *pcoinsTip, nextBlockHeight, reason))
+            return state.Invalid(false, REJECT_NONSTANDARD, reason);
+        if (!pool.CheckPQGovernance(tx, nextBlockHeight, reason))
+            return state.Invalid(false, REJECT_CONFLICT, reason);
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        CTransactionRef previous;
+        std::unique_ptr<CTxMemPoolEntry> previousEntry;
+        if (proofReplacement) {
+            // Recheck the snapshot under the same pool lock as insertion.
+            // VerifyExperiment has now authenticated the public statement.
+            CTransactionRef current;
+            pqshielded::Payload carrier;
+            pqshielded::PublicStatement statement;
+            if (!pool.CheckPQShielded(tx, *pcoinsTip, nextBlockHeight, reason, &current) ||
+                current != proofReplacement || !pqshielded::DecodePayload(tx, carrier) ||
+                !pqshielded::DecodePublicStatement(carrier.statement, statement) || nFees != statement.fee)
+                return state.Invalid(false, REJECT_CONFLICT, "shielded-replacement-changed");
+            if (nFees < pool.GetMinFee(maxMempoolSize).GetFee(nSize))
+                return state.Invalid(false, REJECT_INSUFFICIENTFEE, "mempool min fee not met");
+            if (!pool.ReplacementFits(current, entry, maxMempoolSize))
+                return state.Invalid(false, REJECT_NONSTANDARD, "shielded-experiment-mempool-full");
+            previousEntry = pool.GetEntry(current->GetHash());
+            if (!previousEntry)
+                return state.Invalid(false, REJECT_CONFLICT, "shielded-replacement-changed");
+            if (nAcceptTime < GetTime() - mempoolExpiry)
+                return state.Invalid(false, REJECT_INVALID, "txn-expired");
+            previous = current;
+            pool.removeRecursive(*current, MemPoolRemovalReason::REPLACED);
+        }
+#endif
         // Store transaction in memory
         pool.addUnchecked(hash, entry, setAncestors, validForFeeEstimation);
 
         // trim mempool and check if tx was trimmed
         if (!fOverrideMempoolLimit) {
-            LimitMempoolSize(pool, gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000, gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
-            if (!pool.exists(hash))
-                return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool full");
+            LimitMempoolSize(pool, maxMempoolSize, mempoolExpiry);
+            if (!pool.exists(hash)) {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+                if (previous && previousEntry)
+                    restoredVictim = RestoreReplacedTransaction(pool, previous, *previousEntry,
+                                                                GetTime() - mempoolExpiry);
+#endif
+                mempoolTrimmed = true;
+                state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool full");
+            }
         }
 
-        pool.TrimToSize(gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000);
-        if (!pool.exists(tx.GetHash()))
-            return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool full");
+
+    }
+
+    if (mempoolTrimmed) {
+        if (restoredVictim)
+            GetMainSignals().TransactionAddedToMempool(restoredVictim);
+        return false;
     }
 
     GetMainSignals().TransactionAddedToMempool(_tx);
@@ -821,7 +934,7 @@ CAmount GetBlockValue(int nHeight)
 {
     const auto& consensus = Params().GetConsensus();
 
-    // CTEAM launch monetary policy is applied to public networks.
+    // OrganicLife launch monetary policy is applied to public networks.
     // Keep regtest on the legacy/dev schedule expected by local testing workflows.
     if (!Params().IsRegTestNet() && consensus.nPremineReward > 0) {
         // - Total supply cap: Params().GetConsensus().nMaxMoneyOut
@@ -838,13 +951,14 @@ CAmount GetBlockValue(int nHeight)
 
         const CAmount maxMoneyOut = consensus.nMaxMoneyOut;
         const int64_t rewardBlocksMined = nHeight - 2; // height 2 is the first "normal subsidy" block
+        if (rewardBlocksMined > (maxMoneyOut - premine) / blockSubsidy) return 0;
         const CAmount alreadyMinted = premine + (rewardBlocksMined * blockSubsidy);
         const CAmount remaining = maxMoneyOut - alreadyMinted;
         if (remaining <= 0) return 0;
         return std::min(blockSubsidy, remaining);
     }
 
-    // Default CTEAM regtest schedule (kept for development/testing).
+    // Default OrganicLife regtest schedule (kept for development/testing).
     const int nLast = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight;
 
     // Regtest block reward reduction schedule
@@ -854,9 +968,7 @@ CAmount GetBlockValue(int nHeight)
         return 250 * COIN;
     }
     // Legacy block reward reduction schedule.
-    const int nZerocoinV2 = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_ZC_V2].nActivationHeight;
     if (nHeight > nLast) return 10 * COIN;
-    if (nHeight > nZerocoinV2) return 5 * COIN;
     if (nHeight > 648000) return 4.5 * COIN;
     if (nHeight > 604800) return 9 * COIN;
     if (nHeight > 561600) return 13.5 * COIN;
@@ -873,12 +985,23 @@ CAmount GetBlockValue(int nHeight)
     return 60001 * COIN;
 }
 
-static constexpr int MAINNET_MASTERNODE_PAYMENT_START_HEIGHT = 10500;
-static constexpr int TESTNET_MASTERNODE_PAYMENT_START_HEIGHT = 5041;
-static constexpr int MAINNET_MASTERNODE_RECOVERY_START_HEIGHT = 10562;
-static constexpr int MAINNET_MASTERNODE_RECOVERY_END_HEIGHT = 10622;
+CAmount GetBlockValue(int nHeight, CAmount nChainMinted)
+{
+    const CAmount nominalReward = GetBlockValue(nHeight);
+    if (Params().IsRegTestNet()) return nominalReward;
+
+    const CAmount maxMoneyOut = Params().GetConsensus().nMaxMoneyOut;
+    if (nChainMinted >= maxMoneyOut) return 0;
+    if (nChainMinted < 0) return 0;
+    return std::min(nominalReward, maxMoneyOut - nChainMinted);
+}
 
 int64_t GetMasternodePayment(int nHeight)
+{
+    return GetMasternodePayment(nHeight, GetBlockValue(nHeight));
+}
+
+int64_t GetMasternodePayment(int nHeight, CAmount nBlockValue)
 {
     const Consensus::Params& consensus = Params().GetConsensus();
 
@@ -887,26 +1010,12 @@ int64_t GetMasternodePayment(int nHeight)
     // legacy winner system without requiring a full PoS staking setup.
     if (!Params().IsRegTestNet() && !consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_POS)) return 0;
 
-    // Let the stalled mainnet confirm its first collateral without changing historical payouts.
-    if (Params().NetworkIDString() == CBaseChainParams::MAIN &&
-        nHeight >= MAINNET_MASTERNODE_RECOVERY_START_HEIGHT &&
-        nHeight < MAINNET_MASTERNODE_RECOVERY_END_HEIGHT) return 0;
-
-    // Give a new PoS chain enough confirmed blocks to create and broadcast its
-    // first legacy masternodes before their payouts are required.
-    if (!Params().IsRegTestNet()) {
-        const int paymentStartHeight = Params().IsTestnet() ?
-            TESTNET_MASTERNODE_PAYMENT_START_HEIGHT : MAINNET_MASTERNODE_PAYMENT_START_HEIGHT;
-        if (nHeight < paymentStartHeight) return 0;
-    }
-
     // Cap MN payment to the block subsidy (e.g. if subsidy is 0 after reaching max supply).
-    const CAmount blockValue = GetBlockValue(nHeight);
-    if (blockValue <= 0) return 0;
+    if (nBlockValue <= 0) return 0;
 
     const CAmount mnPayment = consensus.nNewMNBlockReward;
     if (mnPayment <= 0) return 0;
-    return std::min(mnPayment, blockValue);
+    return std::min(mnPayment, nBlockValue);
 }
 
 bool IsInitialBlockDownload()
@@ -1057,14 +1166,13 @@ static bool SkipInvalidUTXOS(int nHeight)
 {
     const Consensus::Params& consensus = Params().GetConsensus();
     return Params().NetworkIDString() == CBaseChainParams::MAIN &&
-           consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZC) &&
            nHeight <= consensus.height_last_invalid_UTXO;
 }
 
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo& txundo, int nHeight, bool fSkipInvalid)
 {
     // mark inputs spent
-    if (!tx.IsCoinBase() && !tx.HasZerocoinSpendInputs()) {
+    if (!tx.IsCoinBase()) {
         txundo.vprevout.reserve(tx.vin.size());
         for (const CTxIn& txin : tx.vin) {
             txundo.vprevout.emplace_back();
@@ -1087,6 +1195,7 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache &inputs, int nHeight, b
 
 bool CScriptCheck::operator()()
 {
+    if (pqCheck) return pqCheck();
     const CScript& scriptSig = ptxTo->vin[nIn].scriptSig;
     return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, cacheStore, *precomTxData), ptxTo->GetRequiredSigVersion(), &error);
 }
@@ -1171,12 +1280,76 @@ bool CheckTxInputs(const CTransaction& tx, CValidationState& state, const CCoins
 }
 }// namespace Consensus
 
-bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheStore, PrecomputedTransactionData& precomTxData, std::vector<CScriptCheck> *pvChecks)
+bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheStore, PrecomputedTransactionData& precomTxData, std::vector<CScriptCheck> *pvChecks) try
 {
-    if (!tx.IsCoinBase() && !tx.HasZerocoinSpendInputs()) {
+    if (!tx.IsCoinBase()) {
+        const int spend_height = GetSpendHeight(inputs);
+        std::string pq_reason;
+        const CBlockIndex* fundingParent = nullptr;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshielded::IsExperiment(tx)) {
+            LOCK(cs_main);
+            fundingParent = LookupBlockIndex(inputs.GetBestBlock());
+        }
+#endif
+        if (!pq::CheckContext(tx, Params(), spend_height, pq_reason, ParentMedianTime(fundingParent)))
+            return state.DoS(100, false, REJECT_INVALID, pq_reason);
 
-        if (!Consensus::CheckTxInputs(tx, state, inputs, GetSpendHeight(inputs)))
+        if (!Consensus::CheckTxInputs(tx, state, inputs, spend_height))
             return false;
+
+        if (governanceVoteIndex) {
+            for (const auto& input : tx.vin) {
+                CGovVoteLockRecord lock;
+                if (governanceVoteIndex->GetLockRecord(input.prevout, lock) &&
+                    static_cast<int64_t>(spend_height) < static_cast<int64_t>(lock.unlockHeight))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-govtx-lock-spend-early");
+            }
+        }
+
+        // Mandatory even when legacy Script checks are skipped. PQ authorizations
+        // require the complete, current UTXO view, including earlier txs in a block.
+        if (tx.nType == CTransaction::PQ) {
+            std::vector<CTxOut> prevouts;
+            prevouts.reserve(tx.vin.size());
+            for (const auto& input : tx.vin) {
+                const Coin& coin = inputs.AccessCoin(input.prevout);
+                prevouts.push_back(coin.out);
+            }
+            std::string reason;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            if (pqshielded::IsExperiment(tx)) {
+                pqshielded::Payload payload;
+                pqshielded::RecordChanges changes;
+                if (!pqshielded::FundingCoins(inputs, tx, Params(), spend_height, prevouts, reason))
+                    return state.DoS(100, false, REJECT_INVALID, reason);
+                if (pqshielded::Active(Params(), spend_height - 1, PreviousMedianTime(fundingParent))) pqshielded::RequirePool(inputs);
+                if (!pqshielded::DecodePayload(tx, payload) ||
+                    !pqshielded::PreparePoolTransition(inputs, payload.statement, changes, reason))
+                    return state.DoS(100, false, REJECT_INVALID, reason.empty() ? "bad-shielded-experiment-carrier" : reason);
+                CAmount balance;
+                if (!pqshielded::VerifyExperiment(tx, prevouts, Params(), balance, reason))
+                    return state.DoS(100, false, REJECT_INVALID, reason);
+                return true;
+            }
+#endif
+            // The queue is disabled below checkpoints. PQ verification is
+            // mandatory there too, so use the synchronous path in that case.
+            if (fScriptChecks && pvChecks) {
+                std::vector<std::function<bool()>> checks;
+                if (!pq::PrepareInputChecks(tx, prevouts, Params(), reason, checks))
+                    return state.DoS(100, false, REJECT_INVALID, reason);
+                for (auto& check : checks) pvChecks->emplace_back(std::move(check));
+            } else if (!pq::VerifyInputs(tx, prevouts, Params(), reason)) {
+                return state.DoS(100, false, REJECT_INVALID, reason);
+            }
+            return true;
+        } else if (Params().SupportsPQ()) {
+            for (const auto& input : tx.vin) {
+                if (pq::HasMarker(inputs.AccessCoin(input.prevout).out.scriptPubKey))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-pq-spend-type");
+            }
+        }
 
         if (pvChecks)
             pvChecks->reserve(tx.vin.size());
@@ -1232,6 +1405,8 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
     }
 
     return true;
+} catch (const std::exception& e) {
+    return state.Error(strprintf("Cannot read transaction input state: %s", e.what()));
 }
 
 /** Abort with a message */
@@ -1281,6 +1456,8 @@ bool UndoWriteToDisk(const CBlockUndo& blockundo, FlatFilePos& pos, const uint25
     return true;
 }
 
+} // anon namespace
+
 bool UndoReadFromDisk(CBlockUndo& blockundo, const FlatFilePos& pos, const uint256& hashBlock)
 {
     // Open history file to read
@@ -1305,8 +1482,6 @@ bool UndoReadFromDisk(CBlockUndo& blockundo, const FlatFilePos& pos, const uint2
 
     return true;
 }
-
-} // anon namespace
 
 enum DisconnectResult
 {
@@ -1382,7 +1557,47 @@ DisconnectResult DisconnectBlock(CBlock& block, const CBlockIndex* pindex, CCoin
         error("%s: block and undo data inconsistent", __func__);
         return DISCONNECT_FAILED;
     }
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (pqshielded::Active(Params(), pindex->nHeight, PreviousMedianTime(pindex))) {
+        const bool changed = !pqshielded::Active(Params(), pindex->nHeight - 1, PreviousMedianTime(pindex->pprev)) ||
+            std::any_of(block.vtx.begin(), block.vtx.end(), [](const auto& tx) { return pqshielded::IsExperiment(*tx); });
+        if (!changed && !blockUndo.shielded.empty()) return DISCONNECT_FAILED;
+        if (changed) {
+            try {
+                if (!(blockUndo.shielded.empty()
+                        ? pqshielded::UndoBlock(view, pindex->GetBlockHash())
+                        : pqshielded::RestoreUndoDelta(view, blockUndo.shielded))) return DISCONNECT_FAILED;
+            } catch (const std::exception& e) {
+                error("DisconnectBlock: shielded undo failed: %s", e.what());
+                return DISCONNECT_FAILED;
+            }
+        }
+    }
+#endif
 
+    if (pq::MasternodesActive(Params(), pindex->nHeight)) {
+        std::string reason;
+        if (!pqmn::Index(*evoDb, Params()).DisconnectBlock(block, *pindex, view,
+                Params().GetConsensus().vUpgrades[Consensus::UPGRADE_PQ_MASTERNODES].nActivationHeight, reason)) {
+            error("DisconnectBlock: %s", reason);
+            return DISCONNECT_FAILED;
+        }
+        std::optional<uint32_t> anchorHeight;
+        if (pq::IsFinality(*block.vtx[0])) {
+            std::vector<pqquorum::Certificate> certificates;
+            if (!pq::DecodeFinalityBundle(*block.vtx[0], certificates)) {
+                error("DisconnectBlock: bad-pq-finality-certificate");
+                return DISCONNECT_FAILED;
+            }
+            anchorHeight = certificates.back().statement.height;
+        }
+        // Undo the committee snapshots and anchor records this block created.
+        // The durable pqanchors/ store is intentionally NOT rolled back.
+        if (!pqanchor::ChainState(*evoDb, Params()).UndoBlock(pindex->nHeight, anchorHeight, reason)) {
+            error("DisconnectBlock: %s", reason);
+            return DISCONNECT_FAILED;
+        }
+    }
     if (!UndoSpecialTxsInBlock(block, pindex)) {
         return DISCONNECT_FAILED;
     }
@@ -1391,18 +1606,15 @@ DisconnectResult DisconnectBlock(CBlock& block, const CBlockIndex* pindex, CCoin
     for (int i = block.vtx.size() - 1; i >= 0; i--) {
         const CTransaction& tx = *block.vtx[i];
 
-        if (!DisconnectZerocoinTx(tx))
-            return DISCONNECT_FAILED;
-
         const uint256& hash = tx.GetHash();
 
-        // if tx is a budget collateral tx, remove relative object
-        g_budgetman.RemoveByFeeTxId(hash);
+        // PQ proposal visibility changes only when the EvoDB transaction commits.
+        if (!Params().SupportsPQ()) g_budgetman.RemoveByFeeTxId(hash);
 
         // Check that all outputs are available and match the outputs in the block itself
         // exactly.
         for (size_t o = 0; o < tx.vout.size(); o++) {
-            if (!tx.vout[o].scriptPubKey.IsUnspendable() && !tx.vout[o].IsZerocoinMint()) {
+            if (!tx.vout[o].scriptPubKey.IsUnspendable()) {
                 COutPoint out(hash, o);
                 Coin coin;
                 view.SpendCoin(out, &coin);
@@ -1412,8 +1624,8 @@ DisconnectResult DisconnectBlock(CBlock& block, const CBlockIndex* pindex, CCoin
             }
         }
 
-        // not coinbases or zerocoinspend because they dont have traditional inputs
-        if (tx.IsCoinBase() || tx.HasZerocoinSpendInputs())
+        // not coinbases because they dont have traditional inputs
+        if (tx.IsCoinBase())
             continue;
 
         // Sapling, update unspent nullifiers
@@ -1435,33 +1647,29 @@ DisconnectResult DisconnectBlock(CBlock& block, const CBlockIndex* pindex, CCoin
         // At this point, all of txundo.vprevout should have been moved out.
     }
 
+#ifndef OLC_PQ_DAEMON
     const Consensus::Params& consensus = Params().GetConsensus();
 
     // set the old best Sapling anchor back
     // We can get this from the `hashFinalSaplingRoot` of the last block
-    // However, this is only reliable if the last block was on or after
-    // the Sapling activation height. Otherwise, the last anchor was the
-    // empty root.
-    if (consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_V5_0)) {
+    // Genesis never connects its transactions or commits a Sapling tree,
+    // including on networks where Sapling activates at height zero.
+    if (pindex->pprev->nHeight > 0 &&
+        consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_V5_0)) {
         view.PopAnchor(pindex->pprev->hashFinalSaplingRoot);
     } else {
         view.PopAnchor(SaplingMerkleTree::empty_root());
     }
+#endif
 
     // move best block pointer to prevout block
     view.SetBestBlock(pindex->pprev->GetBlockHash());
     evoDb->WriteBestBlock(pindex->pprev->GetBlockHash());
 
-    if (consensus.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_ZC_V2) &&
-            pindex->nHeight <= consensus.height_last_ZC_AccumCheckpoint) {
-        // Legacy Zerocoin DB: If Accumulators Checkpoint is changed, remove changed checksums
-        CacheAccChecksum(pindex, false);
-    }
-
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
 }
 
-void static FlushBlockFile(bool fFinalize = false)
+bool static FlushBlockFile(bool fFinalize = false)
 {
     LOCK(cs_LastBlockFile);
 
@@ -1474,6 +1682,7 @@ void static FlushBlockFile(bool fFinalize = false)
     if (!status) {
         AbortNode("Flushing block file to disk failed. This is likely the result of an I/O error.");
     }
+    return status;
 }
 
 bool FindUndoPos(CValidationState& state, int nFile, FlatFilePos& pos, unsigned int nAddSize);
@@ -1482,7 +1691,7 @@ static CCheckQueue<CScriptCheck> scriptcheckqueue(128);
 
 void ThreadScriptCheck()
 {
-    util::ThreadRename("pivx-scriptch");
+    util::ThreadRename("cteam-scriptch");
     scriptcheckqueue.Thread();
 }
 
@@ -1495,8 +1704,91 @@ static int64_t nTimeTotal = 0;
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
-static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+namespace {
+// Ancestor lookup that is safe for the fake candidate index used by
+// TestBlockValidity (which carries no pskip shortcuts).
+const CBlockIndex* FinalityAncestor(const CBlockIndex* block, uint32_t height)
 {
+    if (!block || block->nHeight < int(height)) return nullptr;
+    if (block->pskip) return block->GetAncestor(int(height));
+    const CBlockIndex* walk = block;
+    while (walk && walk->nHeight > int(height)) walk = walk->pprev;
+    return walk && walk->nHeight == int(height) ? walk : nullptr;
+}
+
+// Finality excludes a branch from local fork choice, not from intrinsic block
+// validity. Keep this check on every candidate admission and selection path.
+bool IsAllowedBySavedAnchor(const CBlockIndex* candidate) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+    pqanchor::Record anchor;
+    const auto* store = GetPQAnchorStore();
+    if (!store || !store->Tip(anchor)) return true;
+    if (candidate->nHeight >= int(anchor.height)) {
+        const auto* ancestor = FinalityAncestor(candidate, anchor.height);
+        return ancestor && ancestor->GetBlockHash() == anchor.blockHash;
+    }
+    if (const auto* anchored = LookupBlockIndex(anchor.blockHash)) {
+        const auto* ancestor = FinalityAncestor(anchored, candidate->nHeight);
+        return ancestor && ancestor->GetBlockHash() == candidate->GetBlockHash();
+    }
+    // Retain provisional candidates during full reindex. Fork selection waits
+    // for the saved anchor header before activating any non-genesis block.
+    return true;
+}
+
+// A received certificate can select a lower-work branch, but cannot make its
+// blocks valid. ConnectTip still validates and durably checkpoints the carrier
+// before publishing its anchor. No state is changed by this preference check.
+CBlockIndex* CertifiedForkCandidate(const CBlock& carrier) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+    if (carrier.vtx.empty() || !pq::IsFinality(*carrier.vtx[0]) || !chainActive.Tip()) return nullptr;
+    CBlockIndex* candidate = LookupBlockIndex(carrier.GetHash());
+    if (!candidate || chainActive.Contains(candidate) ||
+        !pq::MasternodesActive(Params(), candidate->nHeight)) return nullptr;
+    // Ordinary work selection already handles better candidates. In particular,
+    // normal certificate carriers must not trigger a full candidate-list refill.
+    if (CBlockIndexWorkComparator()(chainActive.Tip(), candidate)) return nullptr;
+    pqanchor::Record parent;
+    const auto* store = GetPQAnchorStore();
+    if (!store || !store->Tip(parent) || uint64_t(candidate->nHeight) <= uint64_t(parent.height) + 1 ||
+        !IsAllowedBySavedAnchor(candidate)) return nullptr;
+    for (const auto* walk = candidate; !chainActive.Contains(walk); walk = walk->pprev) {
+        if (!walk || !walk->IsValid(BLOCK_VALID_TRANSACTIONS) || !(walk->nStatus & BLOCK_HAVE_DATA))
+            return nullptr;
+    }
+    std::vector<pqquorum::Certificate> certificates;
+    if (!pq::DecodeFinalityBundle(*carrier.vtx[0], certificates)) return nullptr;
+    auto next = std::find_if(certificates.begin(), certificates.end(), [&](const auto& cert) {
+        return cert.statement.height == parent.height + 1;
+    });
+    if (next == certificates.end()) return nullptr;
+    const auto& certificate = *next;
+    const auto* target = FinalityAncestor(candidate, parent.height + 1);
+    if (!target) return nullptr;
+    pqquorum::Statement expected;
+    expected.purpose = pqquorum::Purpose::PRECOMMIT;
+    expected.genesis = Params().GetConsensus().hashGenesisBlock;
+    expected.anchor = pqanchor::ID(parent.height, parent.blockHash, parent.committee);
+    expected.committee = parent.committee;
+    expected.height = parent.height + 1;
+    expected.round = certificate.statement.round;
+    expected.value = target->GetBlockHash();
+    std::vector<pqquorum::Member> committee;
+    std::string reason;
+    if (!evoDb || !pqanchor::ChainState(*evoDb, Params()).CommitteeAt(parent.height, committee) ||
+        !pqquorum::Verify(certificate, expected, committee, reason)) return nullptr;
+    return candidate;
+}
+} // namespace
+
+using PQFinalized = std::vector<std::pair<pqanchor::Record, pqquorum::Certificate>>;
+
+static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view,
+                         bool fJustCheck = false, PQFinalized* finalized = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main) try
+{
+    if (finalized) finalized->clear();
     AssertLockHeld(cs_main);
     // Check it again in case a previous version let a bad block in
     if (!CheckBlock(block, state, !fJustCheck, !fJustCheck, !fJustCheck)) {
@@ -1509,9 +1801,6 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         return error("%s: CheckBlock failed for %s: %s", __func__, block.GetHash().ToString(), FormatStateMessage(state));
     }
 
-    if (pindex->pprev && pindex->phashBlock && llmq::chainLocksHandler->HasConflictingChainLock(pindex->nHeight, pindex->GetBlockHash())) {
-        return state.DoS(10, error("%s: conflicting with chainlock", __func__), REJECT_INVALID, "bad-chainlock");
-    }
     // verify that the view's current state corresponds to the previous block
     uint256 hashPrevBlock = pindex->pprev == nullptr ? UINT256_ZERO : pindex->pprev->GetBlockHash();
     if (hashPrevBlock != view.GetBestBlock())
@@ -1525,7 +1814,8 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     const bool isV6UpgradeEnforced = consensus.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_V6_0);
 
     // Coinbase output should be empty if proof-of-stake block (before v6 enforcement)
-    if (!isV6UpgradeEnforced && isPoSBlock && (block.vtx[0]->vout.size() != 1 || !block.vtx[0]->vout[0].IsEmpty()))
+    if (!isV6UpgradeEnforced && !pq::MasternodesActive(Params(), pindex->nHeight) && isPoSBlock &&
+        (block.vtx[0]->vout.size() != 1 || !block.vtx[0]->vout[0].IsEmpty()))
         return state.DoS(100, false, REJECT_INVALID, "bad-cb-pos", false, "coinbase output not empty for proof-of-stake block");
 
     if (pindex->pprev) {
@@ -1541,6 +1831,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     if (block.GetHash() == consensus.hashGenesisBlock) {
         if (!fJustCheck) {
             view.SetBestBlock(pindex->GetBlockHash());
+            evoDb->WriteBestBlock(pindex->GetBlockHash());
         }
         return true;
     }
@@ -1579,6 +1870,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         exchangeAddrActivated = consensus.NetworkUpgradeActive(pindex->pprev->nHeight, Consensus::UPGRADE_V5_6);
     }
 
+    bool onlyPQChecks = true;
     CCheckQueueControl<CScriptCheck> control(fScriptChecks && nScriptCheckThreads ? &scriptcheckqueue : nullptr);
 
     int64_t nTimeStart = GetTimeMicros();
@@ -1587,27 +1879,182 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     unsigned int nSigOps = 0;
     CDiskTxPos pos(pindex->GetBlockPos(), GetSizeOfCompactSize(block.vtx.size()));
     std::vector<std::pair<uint256, CDiskTxPos> > vPos;
-    std::vector<std::pair<CBigNum, uint256> > vSpends;
     vPos.reserve(block.vtx.size());
     CBlockUndo blockundo;
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    pqshielded::RecordUndo shielded_undo;
+    if (!pqshielded::BeginBlock(view, Params(), pindex->nHeight, shielded_undo, PreviousMedianTime(pindex), PreviousMedianTime(pindex->pprev)))
+        return state.Error("Failed to initialize experimental shielded pool");
+#endif
     CAmount nValueOut = 0;
     CAmount nValueIn = 0;
     unsigned int nMaxBlockSigOps = MAX_BLOCK_SIGOPS_CURRENT;
+    PQFinalized pqFinalized;
 
+#ifndef OLC_PQ_DAEMON
     // Sapling
     SaplingMerkleTree sapling_tree;
     assert(view.GetSaplingAnchorAt(view.GetBestAnchor(), sapling_tree));
+#else
+    if (view.GetBestAnchor() != EmptyLegacyCommitment()) return state.Error("Unexpected legacy commitment in chainstate");
+#endif
+
+    // The registry needs the parent's pre-spend view. Its temporary updates are
+    // owned by the caller's EvoDB transaction, including validation-only rollback.
+    // All ordinary input, maturity, issuance and governance checks still follow.
+    std::vector<CTxOut> pqMasternodePayments;
+    if (pq::MasternodesActive(Params(), pindex->nHeight)) {
+        // Finality enforcement: refuse any block whose ancestry conflicts with a
+        // locally validated finalized anchor. No-op while no anchors exist.
+        if (GetPQAnchorStore()) {
+            pqanchor::Record anchorTip;
+            if (GetPQAnchorStore()->Tip(anchorTip)) {
+                if (pindex->nHeight >= int(anchorTip.height)) {
+                    const CBlockIndex* ancestor = FinalityAncestor(pindex, anchorTip.height);
+                    if (!ancestor || ancestor->GetBlockHash() != anchorTip.blockHash)
+                        return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-ancestry");
+                } else if (const auto* anchored = LookupBlockIndex(anchorTip.blockHash)) {
+                    // Historical replay: compare against the saved anchor's
+                    // ancestors rather than asking an earlier block for a future ancestor.
+                    const auto* ancestor = FinalityAncestor(anchored, pindex->nHeight);
+                    if (!ancestor || ancestor->GetBlockHash() != block.GetHash())
+                        return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-ancestry");
+                } else {
+                    // Full reindex has not loaded the anchor header yet. Check
+                    // every stored height as it is replayed; import reconciliation
+                    // must reach the saved tip before this node can start voting.
+                    if (!fReindex) return state.Error("PQ finalized anchor header unavailable; reindex required");
+                    pqanchor::Record saved;
+                    if (GetPQAnchorStore()->Read(pindex->nHeight, saved) && saved.blockHash != block.GetHash())
+                        return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-ancestry");
+                }
+            }
+        }
+        if (!GetPQMasternodePayment(pindex->pprev, pqMasternodePayments))
+            return state.Error("PQ masternode payment state unavailable");
+        const auto& outputs = block.vtx[0]->vout;
+        const size_t offset = isPoSBlock ? 0 : 1;
+        if (outputs.size() < offset + pqMasternodePayments.size() ||
+            !std::equal(pqMasternodePayments.begin(), pqMasternodePayments.end(), outputs.begin() + offset))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pqmn-payee");
+        if (isPoSBlock && (pqMasternodePayments.empty() ?
+                (outputs.size() != 1 || !outputs[0].IsEmpty()) : outputs != pqMasternodePayments))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pqmn-payee");
+        CAmount paid{0};
+        for (const auto& output : pqMasternodePayments) paid += output.nValue;
+        std::string reason;
+        if (!pqmn::Index(*evoDb, Params()).ConnectBlock(block, *pindex, view,
+                consensus.vUpgrades[Consensus::UPGRADE_PQ_MASTERNODES].nActivationHeight, reason, paid,
+                /*verifyInputs=*/false))
+            return state.DoS(100, false, REJECT_INVALID, reason);
+        // Finality chain state: capture committee snapshots and validate the
+        // in-block FINALITY certificate, if any. An absent certificate is
+        // always valid; finality stalling never invalidates PoS production.
+        pqanchor::ChainState pqAnchors(*evoDb, Params());
+        if (!pqAnchors.CaptureCommittee(pqmn::Index(*evoDb, Params()), pindex->nHeight, reason))
+            return state.DoS(100, false, REJECT_INVALID, reason);
+        if (pq::IsFinality(*block.vtx[0])) {
+            const bool automatic = pqanchor::UsesAutomaticBootstrap(Params());
+            if (!automatic && !pqanchor::GetBootstrap())
+                return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-inactive");
+            pqanchor::Bootstrap bootstrap;
+            if (!pqAnchors.ResolveBootstrap(pindex->pprev, bootstrap, reason)) {
+                if (automatic) {
+                    // Corrupt local evidence is not a peer fault. A certificate
+                    // before any eligible committee, however, has no valid root.
+                    if (!reason.empty()) return state.Error(reason);
+                    return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-no-anchor");
+                }
+                return state.DoS(100, false, REJECT_INVALID, "bad-pq-bootstrap");
+            }
+            std::vector<pqquorum::Certificate> certificates;
+            if (!pq::DecodeFinalityBundle(*block.vtx[0], certificates) ||
+                (certificates.size() > 1 && !Params().PQHardeningActive(pindex->nHeight)))
+                return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-certificate");
+            for (auto& certificate : certificates) {
+                pqanchor::Record parent;
+                bool hasParent = pqAnchors.TipAnchor(parent);
+                if (!hasParent) {
+                    if (certificate.statement.height != bootstrap.height + 1) {
+                        // Testnet can start later than its deterministic root only
+                        // when that root's committee stayed unchanged and the cert
+                        // signs the exact locally derived predecessor anchor below.
+                        if (!automatic || Params().NetworkIDString() != CBaseChainParams::TESTNET ||
+                            certificate.statement.height == 0 ||
+                            !pqAnchors.ResolveDelayedBootstrap(pindex->pprev,
+                                                               certificate.statement.height - 1,
+                                                               bootstrap, reason))
+                            return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-no-anchor");
+                    }
+                    parent.height = bootstrap.height;
+                    parent.blockHash = bootstrap.blockHash;
+                    parent.committee = pqquorum::Commitment(bootstrap.members);
+                }
+                // No skipping: the certificate finalizes exactly the parent anchor + 1.
+                if (certificate.statement.height != parent.height + 1)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-height");
+                std::vector<pqquorum::Member> committee;
+                if (!pqAnchors.CommitteeAt(parent.height, committee))
+                    return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-committee");
+                const CBlockIndex* finalized = FinalityAncestor(pindex, uint32_t(parent.height) + 1);
+                if (!finalized)
+                    return state.DoS(100, false, REJECT_INVALID, "bad-pq-finality-ancestry");
+                pqquorum::Statement expected;
+                expected.purpose = pqquorum::Purpose::PRECOMMIT;
+                expected.genesis = Params().GetConsensus().hashGenesisBlock;
+                expected.anchor = pqanchor::ID(parent.height, parent.blockHash, parent.committee);
+                expected.committee = parent.committee;
+                expected.height = certificate.statement.height;
+                expected.round = certificate.statement.round;
+                expected.value = finalized->GetBlockHash();
+                if (!pqquorum::Verify(certificate, expected, committee, reason))
+                    return state.DoS(100, false, REJECT_INVALID, reason);
+                // Endorsement is for a locally validated ancestor block only.
+                std::vector<uint256> signers;
+                signers.reserve(certificate.signatures.size());
+                for (const auto& signature : certificate.signatures)
+                    signers.push_back(committee.at(signature.member).registration);
+                if (!pqAnchors.RecordAnchor(certificate.statement.height, finalized->GetBlockHash(),
+                                            std::move(signers), reason, pindex->nHeight))
+                    return state.DoS(100, false, REJECT_INVALID, reason);
+                // Stage the irreversible write until ALL block checks succeed.
+                // The EvoDB mirror above belongs to the caller's rollbackable batch.
+                if (GetPQAnchorStore()) {
+                    pqanchor::Record durable;
+                    if (!pqAnchors.TipAnchor(durable))
+                        return state.Error("PQ finalized anchor state unavailable");
+                    pqFinalized.emplace_back(std::move(durable), std::move(certificate));
+                }
+            }
+        }
+    }
+
+    if (pq::MasternodesActive(Params(), pindex->nHeight) && GetPQAnchorStore()) {
+        std::string reason;
+        // Reindex replays administrator approvals only at their exact block,
+        // after normal certificate validation. No peer/configured new root is
+        // created here, and durable anchor protection forbids undo below it.
+        if (!pqanchor::ChainState(*evoDb, Params()).RestoreRecovery(
+                *GetPQAnchorStore(), pindex->nHeight, pindex, reason)) return state.Error(reason);
+    }
 
     std::vector<PrecomputedTransactionData> precomTxData;
     precomTxData.reserve(block.vtx.size()); // Required so that pointers to individual precomTxData don't get invalidated
     bool fInitialBlockDownload = IsInitialBlockDownload();
-    bool fSaplingMaintenance =  (block.nTime > sporkManager.GetSporkValue(SPORK_20_SAPLING_MAINTENANCE));
+    bool fSaplingMaintenance =  true;
     for (unsigned int i = 0; i < block.vtx.size(); i++) {
         const CTransaction& tx = *block.vtx[i];
 
+        // Recheck height-dependent PQ rules on disk reconnect/reindex too,
+        // including coinbase outputs (which never pass through CheckInputs).
+        std::string pq_reason;
+        if (!pq::CheckContext(tx, Params(), pindex->nHeight, pq_reason, PreviousMedianTime(pindex)))
+            return state.DoS(100, false, REJECT_INVALID, pq_reason);
+
         nInputs += tx.vin.size();
         nSigOps += GetLegacySigOpCount(tx);
+        if (Params().PQHardeningActive(pindex->nHeight)) nSigOps += pq::AdditionalSigOpCost(tx);
         if (nSigOps > nMaxBlockSigOps)
             return state.DoS(100, error("ConnectBlock() : too many sigops"), REJECT_INVALID, "bad-blk-sigops");
 
@@ -1616,13 +2063,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
             return state.DoS(100, error("%s : shielded transactions are currently in maintenance mode", __func__));
         }
 
-        // When v5 is enforced ContextualCheckTransaction rejects zerocoin transactions.
-        // Therefore no need to call HasZerocoinSpendInputs after the enforcement.
-        if (!isV5UpgradeEnforced && tx.HasZerocoinSpendInputs()) {
-            if (!ParseAndValidateZerocoinSpends(consensus, tx, pindex->nHeight, state, vSpends)) {
-                return false; // Invalidity/DoS is handled by the function.
-            }
-        } else if (!tx.IsCoinBase()) {
+        if (!tx.IsCoinBase()) {
             if (!view.HaveInputs(tx)) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-missingorspent");
             }
@@ -1660,9 +2101,22 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, precomTxData[i], nScriptCheckThreads ? &vChecks : nullptr))
                 return error("%s: Check inputs on %s failed with %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
+            if (!vChecks.empty() && tx.nType != CTransaction::PQ) onlyPQChecks = false;
             control.Add(vChecks);
         }
         nValueOut += txValueOut;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshielded::IsExperiment(tx)) {
+            pqshielded::Payload payload;
+            pqshielded::RecordChanges changes;
+            std::string reason;
+            if (!pqshielded::DecodePayload(tx, payload) ||
+                !pqshielded::PreparePoolTransition(view, payload.statement, changes, reason))
+                return state.DoS(100, false, REJECT_INVALID, reason);
+            if (!pqshielded::ApplyChanges(view, changes, shielded_undo))
+                return state.Error("Failed to apply experimental shielded pool");
+        }
+#endif
 
         CTxUndo undoDummy;
         if (i > 0) {
@@ -1671,25 +2125,33 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         const bool fSkipInvalid = SkipInvalidUTXOS(pindex->nHeight);
         UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight, fSkipInvalid);
 
+#ifndef OLC_PQ_DAEMON
         // Sapling update tree
         if (tx.IsShieldedTx() && !tx.sapData->vShieldedOutput.empty()) {
             for(const OutputDescription &outputDescription : tx.sapData->vShieldedOutput) {
                 sapling_tree.append(outputDescription.cmu);
             }
         }
+#endif
 
         vPos.emplace_back(tx.GetHash(), pos);
         pos.nTxOffset += ::GetSerializeSize(tx, CLIENT_VERSION);
     }
 
+#ifndef OLC_PQ_DAEMON
     // Push new tree anchor
     view.PushAnchor(sapling_tree);
+#endif
 
     // Verify header correctness
     if (isV5UpgradeEnforced) {
         // If Sapling is active, block.hashFinalSaplingRoot must be the
         // same as the root of the Sapling tree
+#ifndef OLC_PQ_DAEMON
         if (block.hashFinalSaplingRoot != sapling_tree.root()) {
+#else
+        if (block.hashFinalSaplingRoot != EmptyLegacyCommitment()) {
+#endif
             return state.DoS(100,
                              error("ConnectBlock(): block's hashFinalSaplingRoot is incorrect (should be Sapling tree root)"),
                              REJECT_INVALID, "bad-sapling-root-in-block");
@@ -1699,44 +2161,50 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     // track mint amount info
     assert(nFees >= 0);
     const int64_t nMint = (nValueOut - nValueIn) + nFees;
+    const CAmount nParentChainMinted = pindex->pprev ? pindex->pprev->nChainMinted : 0;
+    // During PoW, transaction fees are recycled through the coinbase and are
+    // already included in nMint. They are not new issuance. During PoS fees
+    // are burned, so nMint already equals the gross consensus issuance.
+    const CAmount nBlockIssuance = std::max<CAmount>(0, nMint - (isPoSBlock ? 0 : nFees));
 
     int64_t nTime1 = GetTimeMicros();
     nTimeConnect += nTime1 - nTimeStart;
     LogPrint(BCLog::BENCHMARK, "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime1 - nTimeStart), 0.001 * (nTime1 - nTimeStart) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime1 - nTimeStart) / (nInputs - 1), nTimeConnect * 0.000001);
 
     //PoW phase redistributed fees to miner. PoS stage destroys fees.
-    CAmount nExpectedMint = GetBlockValue(pindex->nHeight);
+    CAmount nExpectedMint = GetBlockValue(pindex->nHeight, nParentChainMinted);
     if (!isPoSBlock)
         nExpectedMint += nFees;
 
     //Check that the block does not overmint
     CAmount nBudgetAmt = 0;     // If this is a superblock, amount to be paid to the winning proposal, otherwise 0
-    if (!IsBlockValueValid(pindex->nHeight, nExpectedMint, nMint, nBudgetAmt)) {
+    if (!IsBlockValueValid(pindex->nHeight, nExpectedMint, nMint, nBudgetAmt, nParentChainMinted,
+                           isPoSBlock ? 0 : nFees)) {
         return state.DoS(100, error("%s: invalid block reward amount (actual=%s vs expected/limit=%s)",
                                     __func__, FormatMoney(nMint), FormatMoney(nExpectedMint)),
                          REJECT_INVALID, "bad-blk-amount");
     }
-
-    // Masternode/Budget payments
-    // !TODO: after transition to DMN is complete, check this also during IBD
-    if (!fInitialBlockDownload) {
-        if (!IsBlockPayeeValid(block, pindex->pprev)) {
-            mapRejectedBlocks.emplace(block.GetHash(), GetTime());
-            return state.DoS(0, false, REJECT_INVALID, "bad-cb-payee", false, "Couldn't find masternode/budget payment");
-        }
-    }
-
-    // After v6 enforcement: Check that the coinbase pays the exact amount.
-    // Skip during IBD, like the payee check above: the masternode list and
-    // payment winners are not available while syncing, so the expected payee
-    // cannot be determined for historical blocks.
-    if (!fInitialBlockDownload && isPoSBlock && isV6UpgradeEnforced && !IsCoinbaseValueValid(block.vtx[0], nBudgetAmt, state, pindex->pprev)) {
-        // pass the state returned by the function above
-        return false;
+    if (pq::MasternodesActive(Params(), pindex->nHeight) && !isPoSBlock &&
+        block.vtx[0]->vout.size() != 1 + pqMasternodePayments.size() + (nBudgetAmt > 0 ? 1 : 0))
+        return state.DoS(100, false, REJECT_INVALID, "bad-pqmn-payee");
+    if (nBudgetAmt > 0) {
+        CScript expectedPayee;
+        CAmount expectedAmount{0};
+        uint256 proposalHash;
+        const CTransaction& paymentTx = isPoSBlock ? *block.vtx[1] : *block.vtx[0];
+        if (!g_budgetman.GetPQPayment(pindex->nHeight, expectedPayee, expectedAmount, proposalHash) ||
+            expectedAmount != nBudgetAmt ||
+            std::none_of(paymentTx.vout.begin() + (!isPoSBlock && pq::MasternodesActive(Params(), pindex->nHeight) ?
+                                                   1 + pqMasternodePayments.size() : 0), paymentTx.vout.end(),
+                         [&](const CTxOut& out) {
+                             return out.nValue == expectedAmount && out.scriptPubKey == expectedPayee;
+                         }))
+            return state.DoS(100, false, REJECT_INVALID, "bad-pq-governance-payee");
     }
 
     if (!control.Wait())
-        return state.DoS(100, error("%s: CheckQueue failed", __func__), REJECT_INVALID, "block-validation-failed");
+        return state.DoS(100, error("%s: CheckQueue failed", __func__), REJECT_INVALID,
+                         onlyPQChecks ? "bad-pq-signature" : "block-validation-failed");
     int64_t nTime2 = GetTimeMicros();
     nTimeVerify += nTime2 - nTimeStart;
     LogPrint(BCLog::BENCHMARK, "    - Verify %u txins: %.2fms (%.3fms/txin) [%.2fs]\n", nInputs - 1, 0.001 * (nTime2 - nTimeStart), nInputs <= 1 ? 0 : 0.001 * (nTime2 - nTimeStart) / (nInputs - 1), nTimeVerify * 0.000001);
@@ -1751,6 +2219,28 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     //IMPORTANT NOTE: Nothing before this point should actually store to disk (or even memory)
     if (fJustCheck)
         return true;
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (!shielded_undo.entries.empty()) {
+        if (!pqshielded::EncodeUndoDelta(shielded_undo, blockundo.shielded))
+            return state.Error("Failed to encode shielded undo");
+        const auto pos = pindex->GetUndoPos();
+        if (!pos.IsNull()) {
+            CBlockUndo existing;
+            if (!UndoReadFromDisk(existing, pos, pindex->pprev->GetBlockHash()))
+                return state.Error("Failed to read existing shielded undo");
+            if (existing.shielded.empty()) {
+                if (!pqshielded::SaveBlockUndo(view, pindex->GetBlockHash(), shielded_undo))
+                    return state.Error("Failed to save legacy shielded undo");
+            } else if (existing.shielded != blockundo.shielded) {
+                return state.Error("Inconsistent shielded undo, reindex required");
+            }
+        }
+    }
+#endif
+
+    pindex->nChainMinted = nParentChainMinted + nBlockIssuance;
+    setDirtyBlockIndex.insert(pindex);
 
     // Write undo information to disk
     if (pindex->GetUndoPos().IsNull() || !pindex->IsValid(BLOCK_VALID_SCRIPTS)) {
@@ -1771,9 +2261,6 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     }
 
     // Flush spend/mint info to disk
-    if (!vSpends.empty() && !zerocoinDB->WriteCoinSpendBatch(vSpends))
-        return AbortNode(state, "Failed to record coin serials to database");
-
     if (fTxIndex)
         if (!pblocktree->WriteTxIndex(vPos))
             return AbortNode(state, "Failed to write transaction index");
@@ -1786,27 +2273,18 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     nTimeIndex += nTime4 - nTime3;
     LogPrint(BCLog::BENCHMARK, "    - Index writing: %.2fms [%.2fs]\n", 0.001 * (nTime4 - nTime3), nTimeIndex * 0.000001);
 
-    if (consensus.NetworkUpgradeActive(pindex->nHeight, Consensus::UPGRADE_ZC_V2) &&
-            pindex->nHeight < consensus.height_last_ZC_AccumCheckpoint) {
-        // Legacy Zerocoin DB: If Accumulators Checkpoint is changed, cache the checksums
-        CacheAccChecksum(pindex, true);
-        // Clean coinspends cache every 50k blocks, so it does not grow unnecessarily
-        if (pindex->nHeight % 50000 == 0) {
-            ZPIVModule::CleanCoinSpendsCache();
-        }
-    } else if (accumulatorCache && pindex->nHeight > consensus.height_last_ZC_AccumCheckpoint + 100) {
-        // 100 blocks After last Checkpoint block, wipe the checksum database and cache
-        accumulatorCache->Wipe();
-        accumulatorCache.reset();
-        ZPIVModule::CleanCoinSpendsCache();
-    }
-
     // 100 blocks after the last invalid out, clean the map contents
     if (pindex->nHeight == consensus.height_last_invalid_UTXO + 100) {
         invalid_out::setInvalidOutPoints.clear();
     }
 
+    // Only ConnectTip may publish this, after committing and flushing the
+    // outer state. VerifyDB and fJustCheck never persist irreversible anchors.
+    if (finalized) *finalized = std::move(pqFinalized);
+
     return true;
+} catch (const std::exception& e) {
+    return state.Error(strprintf("Cannot read block state: %s", e.what()));
 }
 
 /**
@@ -1851,7 +2329,10 @@ bool static FlushStateToDisk(CValidationState& state, FlushStateMode mode)
         // It's been very long since we flushed the cache. Do this infrequently, to optimize cache usage.
         bool fPeriodicFlush = mode == FLUSH_STATE_PERIODIC && nNow > nLastFlush + (int64_t)DATABASE_FLUSH_INTERVAL * 1000000;
         // Combine all conditions that result in a full cache flush.
-        bool fDoFullFlush = (mode == FLUSH_STATE_ALWAYS) || fCacheLarge || fCacheCritical || fEvoDbCacheCritical || fPeriodicFlush;
+        // Bound memory used by the single atomic PQ coin write and staged delta.
+        const bool atomicBatchFull = Params().SupportsPQ() && mode == FLUSH_STATE_IF_NEEDED &&
+            (cacheSize >= (32 << 20) || (evoDb && evoDb->GetMemoryUsage() >= (16 << 20)));
+        bool fDoFullFlush = atomicBatchFull || (mode == FLUSH_STATE_ALWAYS) || fCacheLarge || fCacheCritical || fEvoDbCacheCritical || fPeriodicFlush;
         // Write blocks and block index to disk.
         if (fDoFullFlush || fPeriodicWrite) {
             // Depend on nMinDiskSpace to ensure we can write block index
@@ -1859,7 +2340,7 @@ bool static FlushStateToDisk(CValidationState& state, FlushStateMode mode)
                 return AbortNode(state, "Disk space is low!", _("Error: Disk space is low!"));
             }
             // First make sure all block and undo data is flushed to disk.
-            FlushBlockFile();
+            if (!FlushBlockFile()) return state.Error("Failed to flush block files");
             // Then update all block file information (which may refer to block and undo files).
             {
                 std::vector<std::pair<int, const CBlockFileInfo*> > vFiles;
@@ -1878,8 +2359,6 @@ bool static FlushStateToDisk(CValidationState& state, FlushStateMode mode)
                     return AbortNode(state, "Files to write to block index database");
                 }
             }
-            // Flush zerocoin accumulator checkpoints cache
-            if (accumulatorCache) accumulatorCache->Flush();
 
             nLastWrite = nNow;
         }
@@ -1894,12 +2373,19 @@ bool static FlushStateToDisk(CValidationState& state, FlushStateMode mode)
             if (!CheckDiskSpace(GetDataDir(), 48 * 2 * 2 * pcoinsTip->GetCacheSize())) {
                 return AbortNode(state, "Disk space is low!", _("Error: Disk space is low!"));
             }
-            // Flush the chainstate (which may refer to block index entries).
+            // Stage the exact EvoDB delta durably before the coin tip decides
+            // which side of this flush must be visible after a crash.
+            if (Params().SupportsPQ() && !evoDb->PrepareFlush(pcoinsdbview->GetBestBlock(), pcoinsTip->GetBestBlock()))
+                return AbortNode(state, "Failed to prepare EvoDB flush");
             if (!pcoinsTip->Flush())
                 return AbortNode(state, "Failed to write to coin database");
             if (!evoDb->CommitRootTransaction()) {
                 return AbortNode(state, "Failed to commit EvoDB");
             }
+            // Explicit checkpoints precede irreversible finality. Draining
+            // caches alone does not sync either database's write-ahead log.
+            if (mode == FLUSH_STATE_ALWAYS && (!pcoinsdbview->Sync() || !evoDb->GetRawDB().Sync()))
+                return AbortNode(state, "Failed to sync chainstate or EvoDB");
             nLastFlush = nNow;
             // Update money supply on memory, reading data from disk
             if (!ShutdownRequested() && !IsInitialBlockDownload()) {
@@ -1918,10 +2404,10 @@ bool static FlushStateToDisk(CValidationState& state, FlushStateMode mode)
     return true;
 }
 
-void FlushStateToDisk()
+bool FlushStateToDisk()
 {
     CValidationState state;
-    FlushStateToDisk(state, FLUSH_STATE_ALWAYS);
+    return FlushStateToDisk(state, FLUSH_STATE_ALWAYS);
 }
 
 /** Update chainActive and related internal data structures. */
@@ -1988,6 +2474,15 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
     AssertLockHeld(mempool.cs);
     CBlockIndex* pindexDelete = chainActive.Tip();
     assert(pindexDelete);
+    // Finality: refuse to disconnect at or below the highest locally validated
+    // anchor. Reorging below finalized history is never permitted, and the
+    // guard is a no-op while no anchors exist.
+    if (GetPQAnchorStore()) {
+        pqanchor::Record anchorTip;
+        if (GetPQAnchorStore()->Tip(anchorTip) && pindexDelete->nHeight <= int(anchorTip.height))
+            return error("DisconnectTip(): refusing to disconnect at or below the PQ finalized anchor at height %d",
+                         anchorTip.height);
+    }
     // Read block from disk.
     std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
     CBlock& block = *pblock;
@@ -2006,6 +2501,7 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        if (governanceVoteIndex) governanceVoteIndex->SyncCommittedBlock(block);
     }
     LogPrint(BCLog::BENCHMARK, "- Disconnect block: %.2fms\n", (GetTimeMicros() - nStart) * 0.001);
     const uint256& saplingAnchorAfterDisconnect = pcoinsTip->GetBestAnchor();
@@ -2036,16 +2532,6 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     GetMainSignals().BlockDisconnected(pblock, pindexDelete->GetBlockHash(), pindexDelete->nHeight, pindexDelete->GetBlockTime());
-
-    // Update MN manager cache
-    deterministicMNManager->SetTipIndex(pindexDelete->pprev);
-    // replace the cached hash of pindexDelete with the hash of the block
-    // at depth CACHED_BLOCK_HASHES if it exists, or empty hash otherwise.
-    if ((unsigned) pindexDelete->nHeight >= CACHED_BLOCK_HASHES) {
-        mnodeman.CacheBlockHash(chainActive[pindexDelete->nHeight - CACHED_BLOCK_HASHES]);
-    } else {
-        mnodeman.UncacheBlockHash(pindexDelete);
-    }
 
     return true;
 }
@@ -2126,11 +2612,12 @@ bool static ConnectTip(CValidationState& state, CBlockIndex* pindexNew, const st
     nTimeReadFromDisk += nTime2 - nTime1;
     int64_t nTime3;
     LogPrint(BCLog::BENCHMARK, "  - Load block from disk: %.2fms [%.2fs]\n", (nTime2 - nTime1) * 0.001, nTimeReadFromDisk * 0.000001);
+    PQFinalized pqFinalized;
     {
         auto dbTx = evoDb->BeginTransaction();
 
         CCoinsViewCache view(pcoinsTip.get());
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, false);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, false, &pqFinalized);
         GetMainSignals().BlockChecked(blockConnecting, state);
         if (!rv) {
             if (state.IsInvalid())
@@ -2143,17 +2630,23 @@ bool static ConnectTip(CValidationState& state, CBlockIndex* pindexNew, const st
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        if (governanceVoteIndex) governanceVoteIndex->SyncCommittedBlock(blockConnecting);
     }
     int64_t nTime4 = GetTimeMicros();
     nTimeFlush += nTime4 - nTime3;
     LogPrint(BCLog::BENCHMARK, "  - Flush: %.2fms [%.2fs]\n", (nTime4 - nTime3) * 0.001, nTimeFlush * 0.000001);
 
     // Write the chain state to disk, if necessary. Always write to disk if this is the first of a new file.
-    FlushStateMode flushMode = FLUSH_STATE_IF_NEEDED;
+    FlushStateMode flushMode = !pqFinalized.empty() ? FLUSH_STATE_ALWAYS : FLUSH_STATE_IF_NEEDED;
     if (pindexNew->pprev && (pindexNew->GetBlockPos().nFile != pindexNew->pprev->GetBlockPos().nFile))
         flushMode = FLUSH_STATE_ALWAYS;
     if (!FlushStateToDisk(state, flushMode))
         return false;
+    for (const auto& entry : pqFinalized) {
+        std::string reason;
+        if (!GetPQAnchorStore()->Write(entry.first, entry.second, reason))
+            return AbortNode(state, "Failed to persist PQ finalized anchor: " + reason);
+    }
     int64_t nTime5 = GetTimeMicros();
     nTimeChainState += nTime5 - nTime4;
     LogPrint(BCLog::BENCHMARK, "  - Writing chainstate: %.2fms [%.2fs]\n", (nTime5 - nTime4) * 0.001, nTimeChainState * 0.000001);
@@ -2163,14 +2656,6 @@ bool static ConnectTip(CValidationState& state, CBlockIndex* pindexNew, const st
     disconnectpool.removeForBlock(blockConnecting.vtx);
     // Update chainActive & related variables.
     UpdateTip(pindexNew);
-    // Update TierTwo managers
-    mnodeman.SetBestHeight(pindexNew->nHeight);
-    g_budgetman.SetBestHeight(pindexNew->nHeight);
-    // Update MN manager cache
-    mnodeman.CacheBlockHash(pindexNew);
-    mnodeman.CheckSpentCollaterals(blockConnecting.vtx);
-    deterministicMNManager->SetTipIndex(pindexNew);
-
     int64_t nTime6 = GetTimeMicros();
     nTimePostConnect += nTime6 - nTime5;
     nTimeTotal += nTime6 - nTime1;
@@ -2187,6 +2672,18 @@ bool static ConnectTip(CValidationState& state, CBlockIndex* pindexNew, const st
  */
 static CBlockIndex* FindMostWorkChain()
 {
+    pqanchor::Record anchor;
+    const auto* store = GetPQAnchorStore();
+    if ((fReindex || fImporting) && store && store->Tip(anchor) &&
+        !LookupBlockIndex(anchor.blockHash)) {
+        // Block files can interleave competing historical branches. Retain
+        // candidates until their ancestry is known, including the final import
+        // activation after fReindex is cleared. Genesis must still initialize
+        // the coin database so an incomplete import can shut down safely.
+        auto* genesis = LookupBlockIndex(Params().GetConsensus().hashGenesisBlock);
+        return !chainActive.Tip() && genesis && setBlockIndexCandidates.count(genesis) ? genesis : nullptr;
+    }
+
     do {
         CBlockIndex* pindexNew = nullptr;
 
@@ -2196,6 +2693,11 @@ static CBlockIndex* FindMostWorkChain()
             if (it == setBlockIndexCandidates.rend())
                 return nullptr;
             pindexNew = *it;
+        }
+
+        if (!IsAllowedBySavedAnchor(pindexNew)) {
+            setBlockIndexCandidates.erase(pindexNew);
+            continue;
         }
 
         // Check whether all blocks on the path between the currently active chain and the candidate are valid.
@@ -2243,6 +2745,9 @@ static CBlockIndex* FindMostWorkChain()
 /** Delete all entries in setBlockIndexCandidates that are worse than the current tip. */
 static void PruneBlockIndexCandidates()
 {
+    // A certified branch may have been selected outside the work candidates.
+    // Only its now fully validated active tip joins the ordinary candidate set.
+    setBlockIndexCandidates.insert(chainActive.Tip());
     // Note that we can't delete the current block itself, as we may need to return to it later in case a
     // reorganization to a better block fails.
     std::set<CBlockIndex*, CBlockIndexWorkComparator>::iterator it = setBlockIndexCandidates.begin();
@@ -2251,6 +2756,19 @@ static void PruneBlockIndexCandidates()
     }
     // Either the current tip or a successor of it we're working towards is left in setBlockIndexCandidates.
     assert(!setBlockIndexCandidates.empty());
+}
+
+// Moving to a lower-work tip can make previously pruned branches eligible
+// again. Rebuild admissions before resuming ordinary fork selection.
+static void RepopulateBlockIndexCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+    for (const auto& entry : mapBlockIndex) {
+        CBlockIndex* candidate = entry.second;
+        if (candidate->IsValid(BLOCK_VALID_TRANSACTIONS) && candidate->nChainTx &&
+            !setBlockIndexCandidates.value_comp()(candidate, chainActive.Tip()) && IsAllowedBySavedAnchor(candidate))
+            setBlockIndexCandidates.insert(candidate);
+    }
 }
 
 /**
@@ -2328,10 +2846,15 @@ static bool ActivateBestChainStep(CValidationState& state, CBlockIndex* pindexMo
         }
     }
 
+    const int pq_activation_height = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_PQ].nActivationHeight;
     if (fBlocksDisconnected) {
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
         UpdateMempoolForReorg(disconnectpool, true);
+    } else if (Params().SupportsPQ() && pindexOldTip &&
+               pindexOldTip->nHeight + 1 < pq_activation_height && chainActive.Height() + 1 >= pq_activation_height) {
+        // Activation invalidates every pending non-PQ transaction and its descendants.
+        mempool.removeForReorg(pcoinsTip.get(), chainActive.Height() + 1, STANDARD_LOCKTIME_VERIFY_FLAGS);
     }
     mempool.check(pcoinsTip.get());
 
@@ -2366,6 +2889,8 @@ bool ActivateBestChain(CValidationState& state, std::shared_ptr<const CBlock> pb
 
     CBlockIndex* pindexNewTip = nullptr;
     CBlockIndex* pindexMostWork = nullptr;
+    CBlockIndex* preferredCertified = nullptr;
+    bool considerCertificate = true;
     do {
         boost::this_thread::interruption_point();
 
@@ -2381,11 +2906,20 @@ bool ActivateBestChain(CValidationState& state, std::shared_ptr<const CBlock> pb
             LOCK(mempool.cs); // Lock transaction pool for at least as long as it takes for connectTrace to be consumed
             CBlockIndex* starting_tip = chainActive.Tip();
             bool blocks_connected = false;
+            if (considerCertificate) {
+                if (pblock) preferredCertified = pindexMostWork = CertifiedForkCandidate(*pblock);
+                considerCertificate = false;
+            }
             do {
                 // We absolutely may not unlock cs_main until we've made forward progress
                 // (with the exception of shutdown due to hardware issues, low disk space, etc).
                 ConnectTrace connectTrace; // Destructed before cs_main is unlocked
 
+                // Finality may advance while cs_main is released between steps.
+                if (pindexMostWork && !IsAllowedBySavedAnchor(pindexMostWork)) {
+                    setBlockIndexCandidates.erase(pindexMostWork);
+                    pindexMostWork = nullptr;
+                }
                 if (pindexMostWork == nullptr) {
                     pindexMostWork = FindMostWorkChain();
                 }
@@ -2401,6 +2935,11 @@ bool ActivateBestChain(CValidationState& state, std::shared_ptr<const CBlock> pb
                     return false;
                 blocks_connected = true;
 
+                if (preferredCertified && (fInvalidFound || chainActive.Contains(preferredCertified))) {
+                    RepopulateBlockIndexCandidates();
+                    preferredCertified = nullptr;
+                    pindexMostWork = nullptr;
+                }
                 if (fInvalidFound) {
                     // Wipe cache, we may need another branch now.
                     pindexMostWork = nullptr;
@@ -2449,6 +2988,13 @@ bool ActivateBestChain(CValidationState& state, std::shared_ptr<const CBlock> pb
 bool InvalidateBlock(CValidationState& state, const CChainParams& chainparams, CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
+    // Refuse before touching flags, candidates or any unfinalized descendants.
+    // A failed manual rollback must leave the active chain restartable.
+    pqanchor::Record anchor;
+    if (chainActive.Contains(pindex) && GetPQAnchorStore() &&
+        GetPQAnchorStore()->Tip(anchor) && pindex->nHeight <= int(anchor.height))
+        return state.Error("Cannot invalidate a block at or below the PQ finalized anchor");
+
     // Mark the block itself as invalid.
     pindex->nStatus |= BLOCK_FAILED_VALID;
     setDirtyBlockIndex.insert(pindex);
@@ -2477,13 +3023,7 @@ bool InvalidateBlock(CValidationState& state, const CChainParams& chainparams, C
 
     // The resulting new best tip may not be in setBlockIndexCandidates anymore, so
     // add it again.
-    BlockMap::iterator it = mapBlockIndex.begin();
-    while (it != mapBlockIndex.end()) {
-        if (it->second->IsValid(BLOCK_VALID_TRANSACTIONS) && it->second->nChainTx && !setBlockIndexCandidates.value_comp()(it->second, chainActive.Tip())) {
-            setBlockIndexCandidates.insert(it->second);
-        }
-        it++;
-    }
+    RepopulateBlockIndexCandidates();
 
     InvalidChainFound(pindex);
     return true;
@@ -2501,7 +3041,7 @@ bool ReconsiderBlock(CValidationState& state, CBlockIndex* pindex)
         if (!it->second->IsValid() && it->second->GetAncestor(nHeight) == pindex) {
             it->second->nStatus &= ~BLOCK_FAILED_MASK;
             setDirtyBlockIndex.insert(it->second);
-            if (it->second->IsValid(BLOCK_VALID_TRANSACTIONS) && it->second->nChainTx && setBlockIndexCandidates.value_comp()(chainActive.Tip(), it->second)) {
+            if (it->second->IsValid(BLOCK_VALID_TRANSACTIONS) && it->second->nChainTx && setBlockIndexCandidates.value_comp()(chainActive.Tip(), it->second) && IsAllowedBySavedAnchor(it->second)) {
                 setBlockIndexCandidates.insert(it->second);
             }
             if (it->second == pindexBestInvalid) {
@@ -2553,7 +3093,7 @@ static CBlockIndex* AddToBlockIndex(const CBlock& block) EXCLUSIVE_LOCKS_REQUIRE
             // compute and set new V1 stake modifier (entropy bits)
             pindexNew->SetNewStakeModifier();
 
-        } else {
+        } else if (block.IsProofOfStake()) {
             // compute and set new V2 stake modifier (hash of prevout and prevModifier)
             pindexNew->SetNewStakeModifier(block.vtx[1]->vin[0].prevout.hash);
         }
@@ -2620,7 +3160,7 @@ bool ReceivedBlockTransactions(const CBlock& block, CValidationState& state, CBl
                 LOCK(cs_nBlockSequenceId);
                 pindex->nSequenceId = nBlockSequenceId++;
             }
-            if (chainActive.Tip() == nullptr || !setBlockIndexCandidates.value_comp()(pindex, chainActive.Tip())) {
+            if ((chainActive.Tip() == nullptr || !setBlockIndexCandidates.value_comp()(pindex, chainActive.Tip())) && IsAllowedBySavedAnchor(pindex)) {
                 setBlockIndexCandidates.insert(pindex);
             }
             std::pair<std::multimap<CBlockIndex*, CBlockIndex*>::iterator, std::multimap<CBlockIndex*, CBlockIndex*>::iterator> range = mapBlocksUnlinked.equal_range(pindex);
@@ -2664,7 +3204,7 @@ bool FindBlockPos(CValidationState& state, FlatFilePos& pos, unsigned int nAddSi
         if (!fKnown) {
             LogPrintf("Leaving block file %i: %s\n", nFile, vinfoBlockFile[nFile].ToString());
         }
-        FlushBlockFile(!fKnown);
+        if (!FlushBlockFile(!fKnown)) return state.Error("Failed to flush previous block file");
         nLastBlockFile = nFile;
     }
 
@@ -2745,14 +3285,16 @@ bool CheckColdStakeFreeOutput(const CTransaction& tx, const int nHeight)
             return true;
         }
 
+#ifndef OLC_PQ_DAEMON
         // Check that this is indeed a superblock.
         if (g_budgetman.IsBudgetPaymentBlock(nHeight)) {
             // if superblocks are not enabled, reject
-            if (!sporkManager.IsSporkActive(SPORK_13_ENABLE_SUPERBLOCKS))
+            if (!Params().SupportsPQ() && !sporkManager.IsSporkActive(SPORK_13_ENABLE_SUPERBLOCKS))
                 return error("%s: superblocks are not enabled", __func__);
             return true;
         }
 
+#endif
         // wrong free output
         return error("%s: Wrong cold staking outputs: vout[%d].scriptPubKey (%s) != vout[%d].scriptPubKey (%s) - value: %s",
                 __func__, outs-1, HexStr(lastOut.scriptPubKey), outs-2, HexStr(tx.vout[outs-2].scriptPubKey), FormatMoney(lastOut.nValue).c_str());
@@ -2813,6 +3355,10 @@ bool CheckBlock(const CBlock& block, CValidationState& state, bool fCheckPOW, bo
     // Check shielded txes limits (no need to check if the block size is already under 750kB)
     if (nBlockSize > MAX_BLOCK_SHIELDED_TXES_SIZE && GetTotalShieldedTxSize(block) > MAX_BLOCK_SHIELDED_TXES_SIZE)
         return state.DoS(100, false, REJECT_INVALID, "bad-blk-shielded-size", false, "shielded size limits failed");
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (std::count_if(block.vtx.begin(), block.vtx.end(), [](const CTransactionRef& tx) { return pqshielded::IsExperiment(*tx); }) > 1)
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-shielded-experiment-count");
+#endif
 
     // First transaction must be coinbase, the rest must not be
     if (block.vtx.empty() || !block.vtx[0]->IsCoinBase())
@@ -2846,7 +3392,7 @@ bool CheckBlock(const CBlock& block, CValidationState& state, bool fCheckPOW, bo
         }
         nHeight = pindexPrev->nHeight + 1;
 
-        // CTEAM
+        // OrganicLife
         // It is entirely possible that we don't have enough data and this could fail
         // (i.e. the block could indeed be valid). Store the block for later consideration
         // but issue an initial reject message.
@@ -2860,7 +3406,7 @@ bool CheckBlock(const CBlock& block, CValidationState& state, bool fCheckPOW, bo
             }
 
             // set Cold Staking Spork
-            fColdStakingActive = !sporkManager.IsSporkActive(SPORK_19_COLDSTAKING_MAINTENANCE);
+            fColdStakingActive = false;
 
         } else {
             LogPrintf("%s: Masternode/Budget payment checks skipped on sync\n", __func__);
@@ -2886,7 +3432,7 @@ bool CheckBlock(const CBlock& block, CValidationState& state, bool fCheckPOW, bo
     for (const auto& tx : block.vtx) {
         nSigOps += GetLegacySigOpCount(*tx);
     }
-    unsigned int nMaxBlockSigOps = block.GetBlockTime() > Params().GetConsensus().ZC_TimeStart ? MAX_BLOCK_SIGOPS_CURRENT : MAX_BLOCK_SIGOPS_LEGACY;
+    unsigned int nMaxBlockSigOps = MAX_BLOCK_SIGOPS_CURRENT;
     if (nSigOps > nMaxBlockSigOps)
         return state.DoS(100, error("%s : out-of-bounds SigOpCount", __func__),
             REJECT_INVALID, "bad-blk-sigops", true);
@@ -2915,7 +3461,7 @@ bool CheckWork(const CBlock& block, const CBlockIndex* const pindexPrev)
         const Consensus::Params& consensus = Params().GetConsensus();
         if ((block.nTime == (uint32_t) consensus.nPivxBadBlockTime) &&
                 (block.nBits == (uint32_t) consensus.nPivxBadBlockBits)) {
-            // accept CTEAM block minted with incorrect proof of work threshold
+            // accept OrganicLife block minted with incorrect proof of work threshold
             return true;
         }
 
@@ -2969,6 +3515,19 @@ static const CBlockIndex* GetLastCheckpoint() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     return nullptr;
 }
 
+static bool CheckLaunchTime(const CBlockHeader& block, CValidationState& state)
+{
+    const auto& consensus = Params().GetConsensus();
+    if (!consensus.nLaunchTime || block.GetHash() == consensus.hashGenesisBlock) return true;
+    // Use the local clock, not a peer-adjusted clock that could advance launch.
+    // Temporal refusal carries no peer penalty and must not poison block history.
+    if (GetTime() < consensus.nLaunchTime)
+        return state.Invalid(false, REJECT_INVALID, "mainnet-not-launched");
+    if (block.GetBlockTime() < consensus.nLaunchTime)
+        return state.DoS(100, false, REJECT_INVALID, "time-before-launch");
+    return true;
+}
+
 bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& state, CBlockIndex* const pindexPrev)
 {
     AssertLockHeld(cs_main);
@@ -2979,19 +3538,15 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
     if (hash == consensus.hashGenesisBlock)
         return true;
 
+    if (!CheckLaunchTime(block, state)) return false;
+
     assert(pindexPrev);
 
     const int nHeight = pindexPrev->nHeight + 1;
     const int chainHeight = chainActive.Height();
 
     //If this is a reorg, check that it is not too deep
-    int nDefaultMaxReorg = DEFAULT_MAX_REORG_DEPTH;
-    if (Params().IsTestnet()) {
-        nDefaultMaxReorg = DEFAULT_MAX_REORG_DEPTH_TESTNET;
-    } else {
-        nDefaultMaxReorg = DEFAULT_MAX_REORG_DEPTH_MAINNET;
-    }
-    int nMaxReorgDepth = gArgs.GetArg("-maxreorg", nDefaultMaxReorg);
+    const int nMaxReorgDepth = GetMaxReorgDepth(Params());
     if (chainHeight - nHeight >= nMaxReorgDepth)
         return state.DoS(1, error("%s: forked chain older than max reorganization depth (height %d)", __func__, chainHeight - nHeight));
 
@@ -3011,7 +3566,6 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
 
     // Reject outdated version blocks
     if ((block.nVersion < 3 && nHeight >= 1) ||
-        (block.nVersion < 4 && consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZC)) ||
         (block.nVersion < 5 && consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_BIP65)) ||
         (block.nVersion < 6 && consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V3_4)) ||
         (block.nVersion < 7 && consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V4_0)) ||
@@ -3033,7 +3587,7 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, CBlockIn
     for (const auto& tx : block.vtx) {
 
         // Check transaction contextually against consensus rules at block height
-        if (!ContextualCheckTransaction(tx, state, chainparams, nHeight, true /* isMined */, IsInitialBlockDownload())) {
+        if (!ContextualCheckTransaction(tx, state, chainparams, nHeight, true /* isMined */, IsInitialBlockDownload(), ParentMedianTime(pindexPrev))) {
             return false;
         }
 
@@ -3052,6 +3606,8 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, CBlockIn
     }
 
     if (block.IsProofOfStake()) {
+        if (Params().PQHardeningActive(nHeight) && block.nNonce != 0)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pos-nonce");
         CTransactionRef csTx = block.vtx[1];
         if (csTx->vin.size() > 1) {
             return state.DoS(100, false, REJECT_INVALID, "bad-cs-multi-inputs", false,
@@ -3103,6 +3659,7 @@ static bool GetPrevIndex(const CBlock& block, CBlockIndex** pindexPrevRet, CVali
 bool AcceptBlockHeader(const CBlock& block, CValidationState& state, CBlockIndex** ppindex, CBlockIndex* pindexPrev)
 {
     AssertLockHeld(cs_main);
+    if (!CheckLaunchTime(block, state)) return false;
     // Check for duplicate
     const uint256& hash = block.GetHash();
     CBlockIndex* pindex = LookupBlockIndex(hash);
@@ -3125,12 +3682,6 @@ bool AcceptBlockHeader(const CBlock& block, CValidationState& state, CBlockIndex
     if (!ContextualCheckBlockHeader(block, state, pindexPrev))
         return error("%s: ContextualCheckBlockHeader failed for block %s: %s", __func__, hash.ToString(), FormatStateMessage(state));
 
-    // Check for conflicting chainlocks UNLESS that's the genesis block
-    if (block.GetHash() != Params().GetConsensus().hashGenesisBlock) {
-        if (llmq::chainLocksHandler->HasConflictingChainLock(pindexPrev->nHeight + 1, hash)) {
-            return state.DoS(10, error("%s: conflicting with chainlock", __func__), REJECT_INVALID, "bad-chainlock");
-        }
-    }
     if (pindex == nullptr)
         pindex = AddToBlockIndex(block);
 
@@ -3145,57 +3696,23 @@ bool AcceptBlockHeader(const CBlock& block, CValidationState& state, CBlockIndex
 }
 
 /*
- * Collect the sets of the inputs (either regular utxos or zerocoin serials) spent
+ * Collect the set of the inputs (regular utxos) spent
  * by in-block txes.
  * Also, check that there are no in-block double spends.
  */
-static bool CheckInBlockDoubleSpends(const CBlock& block, int nHeight, CValidationState& state,
-                                     std::unordered_set<COutPoint, SaltedOutpointHasher>& spent_outpoints,
-                                     std::set<CBigNum>& spent_serials)
+static bool CheckInBlockDoubleSpends(const CBlock& block, CValidationState& state,
+                                     std::unordered_set<COutPoint, SaltedOutpointHasher>& spent_outpoints)
 {
-    const Consensus::Params& consensus = Params().GetConsensus();
-    libzerocoin::ZerocoinParams* params = consensus.Zerocoin_Params(false);
-    const bool zpivActive = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZC);
-    const bool publicZpivActive = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZC_PUBLIC);
-    const bool v5Active = consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V5_0);
-
     // First collect the tx inputs, and check double spends
     for (size_t i = 1; i < block.vtx.size(); i++) {
         // skip coinbase
         CTransactionRef tx = block.vtx[i];
         for (const CTxIn& in: tx->vin) {
-            bool isPublicSpend = in.IsZerocoinPublicSpend();
-            if (isPublicSpend && (!publicZpivActive || v5Active)) {
-                return state.DoS(100, error("%s: public zerocoin spend at height %d", __func__, nHeight));
+            // regular utxo
+            if (spent_outpoints.find(in.prevout) != spent_outpoints.end()) {
+                return state.DoS(100, error("%s: inputs double spent in the same block", __func__));
             }
-            bool isPrivZerocoinSpend = !isPublicSpend && in.IsZerocoinSpend();
-            if (isPrivZerocoinSpend && (!zpivActive || publicZpivActive)) {
-                return state.DoS(100, error("%s: private zerocoin spend at height %d", __func__, nHeight));
-            }
-            if (isPrivZerocoinSpend || isPublicSpend) {
-                libzerocoin::CoinSpend spend;
-                if (isPublicSpend) {
-                    PublicCoinSpend publicSpend(params);
-                    if (!ZPIVModule::ParseZerocoinPublicSpend(in, *tx, state, publicSpend)){
-                        return false;
-                    }
-                    spend = publicSpend;
-                } else {
-                    spend = ZPIVModule::TxInToZerocoinSpend(in);
-                }
-                // Check for serials double spending in the same block
-                const CBigNum& s = spend.getCoinSerialNumber();
-                if (spent_serials.find(s) != spent_serials.end()) {
-                    return state.DoS(100, error("%s: serials double spent in the same block", __func__));
-                }
-                spent_serials.insert(s);
-            } else {
-                // regular utxo
-                if (spent_outpoints.find(in.prevout) != spent_outpoints.end()) {
-                    return state.DoS(100, error("%s: inputs double spent in the same block", __func__));
-                }
-                spent_outpoints.insert(in.prevout);
-            }
+            spent_outpoints.insert(in.prevout);
         }
     }
 
@@ -3227,11 +3744,11 @@ static bool CheckInBlockDoubleSpends(const CBlock& block, int nHeight, CValidati
 }
 
 /*
- * Check whether ALL the provided inputs (outpoints and zerocoin serials) are UNSPENT on
+ * Check whether ALL the provided inputs (outpoints) are UNSPENT on
  * a forked (non currently active) chain.
  * Start from startIndex and go backwards on the forked chain, down to the split block.
- * Return false if any block contains a tx spending an input included in the provided sets
- * 'outpoints' and/or 'serials'.
+ * Return false if any block contains a tx spending an input included in the provided set
+ * 'outpoints'.
  * Return false also when the fork is longer than -maxreorg.
  * Return true otherwise.
  * Save in pindexFork the index of the pre-split block (last common block with the active chain).
@@ -3239,7 +3756,6 @@ static bool CheckInBlockDoubleSpends(const CBlock& block, int nHeight, CValidati
  * need to check that it was unspent on the active chain before the split).
  */
 static bool IsUnspentOnFork(std::unordered_set<COutPoint, SaltedOutpointHasher>& outpoints,
-                            const std::set<CBigNum>& serials,
                             const CBlockIndex* startIndex, CValidationState& state, const CBlockIndex*& pindexFork)
 {
     // Go backwards on the forked chain up to the split
@@ -3247,7 +3763,7 @@ static bool IsUnspentOnFork(std::unordered_set<COutPoint, SaltedOutpointHasher>&
     pindexFork = startIndex;
     for ( ; !chainActive.Contains(pindexFork); pindexFork = pindexFork->pprev) {
         // Check if the forked chain is longer than the max reorg limit
-        if (++readBlock == gArgs.GetArg("-maxreorg", DEFAULT_MAX_REORG_DEPTH)) {
+        if (++readBlock == GetMaxReorgDepth(Params())) {
             // TODO: Remove this chain from disk.
             return error("%s: forked chain longer than maximum reorg limit", __func__);
         }
@@ -3256,7 +3772,7 @@ static bool IsUnspentOnFork(std::unordered_set<COutPoint, SaltedOutpointHasher>&
         }
 
         // if there are no coins left, don't read the block
-        if (outpoints.empty() && serials.empty()) continue;
+        if (outpoints.empty()) continue;
 
         // read block
         CBlock bl;
@@ -3269,18 +3785,9 @@ static bool IsUnspentOnFork(std::unordered_set<COutPoint, SaltedOutpointHasher>&
             CTransactionRef tx = *it;
             // Loop through every input of this tx
             for (const CTxIn& in: tx->vin) {
-                // check if any of the provided outpoints/serials is being spent
-                if (!in.IsZerocoinSpend()) {
-                    // regular utxo
-                    if (outpoints.find(in.prevout) != outpoints.end()) {
-                        return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-spent-fork-post-split");
-                    }
-                } else {
-                    // zerocoin serial
-                    const CBigNum& s = ZPIVModule::TxInToZerocoinSpend(in).getCoinSerialNumber();
-                    if (serials.find(s) != serials.end()) {
-                        return state.DoS(100, false, REJECT_INVALID, "bad-txns-serials-spent-fork-post-split");
-                    }
+                // check if any of the provided outpoints is being spent
+                if (outpoints.find(in.prevout) != outpoints.end()) {
+                    return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-spent-fork-post-split");
                 }
             }
             // Then remove from the outpoints set, any coin created by this tx
@@ -3292,7 +3799,7 @@ static bool IsUnspentOnFork(std::unordered_set<COutPoint, SaltedOutpointHasher>&
         }
     }
 
-    // All the provided outpoints/serials are not spent on the fork,
+    // All the provided outpoints are not spent on the fork,
     // and this fork is below the max reorg depth
     return true;
 }
@@ -3382,8 +3889,7 @@ static bool AcceptBlock(const CBlock& block, CValidationState& state, CBlockInde
 
         // Collect spent_outpoints and check for in-block double spends
         std::unordered_set<COutPoint, SaltedOutpointHasher> spent_outpoints;
-        std::set<CBigNum> spent_serials;
-        if (!CheckInBlockDoubleSpends(block, nHeight, state, spent_outpoints, spent_serials)) {
+        if (!CheckInBlockDoubleSpends(block, state, spent_outpoints)) {
             return false;
         }
 
@@ -3391,25 +3897,15 @@ static bool AcceptBlock(const CBlock& block, CValidationState& state, CBlockInde
         // Start at the block we're adding on to.
         // Also remove from spent_outpoints any coin that was created in the fork
         const CBlockIndex* pindexFork{nullptr}; // index of the split block (last common block between fork and active chain)
-        if (isBlockFromFork && !IsUnspentOnFork(spent_outpoints, spent_serials, pindexPrev, state, pindexFork)) {
+        if (isBlockFromFork && !IsUnspentOnFork(spent_outpoints, pindexPrev, state, pindexFork)) {
             return false;
         }
         assert(!isBlockFromFork || pindexFork != nullptr);
 
         // Reject forks below maxdepth
-        if (isBlockFromFork && chainActive.Height() - pindexFork->nHeight > gArgs.GetArg("-maxreorg", DEFAULT_MAX_REORG_DEPTH)) {
+        if (isBlockFromFork && chainActive.Height() - pindexFork->nHeight > GetMaxReorgDepth(Params())) {
             // TODO: Remove this chain from disk.
             return error("%s: forked chain longer than maximum reorg limit", __func__);
-        }
-
-        // Check that the serials were unspent on the active chain before the fork
-        for (const CBigNum& s : spent_serials) {
-            int nHeightTx = 0;
-            if (IsSerialInBlockchain(s, nHeightTx)) {
-                // if the height is nHeightTx > chainSplit means that the spent occurred after the chain split
-                if (nHeightTx <= pindexFork->nHeight)
-                    return state.DoS(100, error("%s: serials double spent on main chain", __func__));
-            }
         }
 
         // Check that all tx inputs were unspent on the active chain before the fork
@@ -3442,17 +3938,6 @@ static bool AcceptBlock(const CBlock& block, CValidationState& state, CBlockInde
             // either already spent before the chain split, or non-existent.
             if (!IsSpentOnActiveChain(spent_outpoints, pindexFork)) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-spent-fork-pre-split");
-            }
-        }
-
-        // ZPOS contextual checks
-        const CTransaction& coinstake = *block.vtx[1];
-        const CTxIn& coinstake_in = coinstake.vin[0];
-        if (coinstake_in.IsZerocoinSpend()) {
-            libzerocoin::CoinSpend spend = ZPIVModule::TxInToZerocoinSpend(coinstake_in);
-            if (!ContextualCheckZerocoinSpend(coinstake, &spend, pindex->nHeight)) {
-                return state.DoS(100,error("%s: main chain ContextualCheckZerocoinSpend failed for tx %s", __func__,
-                        coinstake.GetHash().GetHex()), REJECT_INVALID, "bad-txns-invalid-zpiv");
             }
         }
 
@@ -3553,12 +4038,10 @@ bool TestBlockValidity(CValidationState& state, const CBlock& block, CBlockIndex
         LogPrintf("%s : No longer working on chain tip\n", __func__);
         return false;
     }
-    if (llmq::chainLocksHandler->HasConflictingChainLock(pindexPrev->nHeight + 1, block.GetHash())) {
-        return state.DoS(10, error("%s: conflicting with chainlock", __func__), REJECT_INVALID, "bad-chainlock");
-    }
-
     CCoinsViewCache viewNew(pcoinsTip.get());
     CBlockIndex indexDummy(block);
+    const uint256 blockHash = block.GetHash();
+    indexDummy.phashBlock = &blockHash;
     indexDummy.pprev = pindexPrev;
     indexDummy.nHeight = pindexPrev->nHeight + 1;
 
@@ -3674,14 +4157,22 @@ bool static LoadBlockIndexDB(std::string& strError) EXCLUSIVE_LOCKS_REQUIRED(cs_
                 pindex->nChainSaplingValue = pindex->nSaplingValue;
             }
         }
-        if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->nChainTx || pindex->pprev == nullptr))
-            setBlockIndexCandidates.insert(pindex);
         if (pindex->nStatus & BLOCK_FAILED_MASK && (!pindexBestInvalid || pindex->nChainWork > pindexBestInvalid->nChainWork))
             pindexBestInvalid = pindex;
         if (pindex->pprev)
             pindex->BuildSkip();
         if (pindex->IsValid(BLOCK_VALID_TREE) && (pindexBestHeader == nullptr || CBlockIndexWorkComparator()(pindexBestHeader, pindex)))
             pindexBestHeader = pindex;
+    }
+
+    // Older candidates are checked by walking back from the saved anchor.
+    // Build every skip link first, or each such walk starts at an unindexed
+    // descendant and repeats a linear scan of the chain on every restart.
+    for (const auto& item : vSortedByHeight) {
+        if (ShutdownRequested()) return false;
+        CBlockIndex* pindex = item.second;
+        if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->nChainTx || pindex->pprev == nullptr) && IsAllowedBySavedAnchor(pindex))
+            setBlockIndexCandidates.insert(pindex);
     }
 
     // Load block file info
@@ -3908,15 +4399,47 @@ static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs,
     return true;
 }
 
-bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
+bool ReplayBlocks(const CChainParams& params, CCoinsView* view, bool& requiresReindex)
 {
     LOCK(cs_main);
+    requiresReindex = false;
 
-    CCoinsViewCache cache(view);
-
-    std::vector<uint256> hashHeads = view->GetHeadBlocks();
-    if (hashHeads.empty()) return true; // We're already in a consistent state.
-    if (hashHeads.size() != 2) return error("%s: unknown inconsistent state", __func__);
+    const auto requireReindex = [&](const char* reason) {
+        requiresReindex = true;
+        return error("ReplayBlocks: %s; restart with -reindex", reason);
+    };
+    const auto registryMatches = [&](const CBlockIndex* tip) {
+        try {
+            return pqmn::Index(*evoDb, params).MatchesChainTip(tip);
+        } catch (const std::exception&) {
+            return false; // Unreadable markers require the same explicit rebuild.
+        }
+    };
+    const std::vector<uint256> hashHeads = view->GetHeadBlocks();
+    if (hashHeads.empty()) {
+        const uint256 best = view->GetBestBlock();
+        if (!evoDb->RecoverFlush(best)) return requireReindex("Unrecoverable EvoDB flush record");
+        const CBlockIndex* tip = best.IsNull() ? nullptr : LookupBlockIndex(best);
+        if (!best.IsNull() && !tip) return requireReindex("Unknown chainstate tip");
+        if (!registryMatches(tip)) return requireReindex("PQ registry tip or activation does not match chainstate");
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        try {
+            pqshielded::Bytes bytes;
+            if (tip && pqshielded::Active(params, tip->nHeight, PreviousMedianTime(tip))) pqshielded::RequirePool(*view);
+            else if (view->GetPQShieldedRecord({'s'}, bytes) || view->GetPQShieldedRecord({'i'}, bytes))
+                return requireReindex("Shielded pool exists before local activation");
+        } catch (const std::exception&) { return requireReindex("Experimental shielded pool is missing or corrupt"); }
+#endif
+        if (best.IsNull()) {
+            if (evoDb->Exists(EVODB_BEST_BLOCK)) return requireReindex("Empty chainstate with an existing EvoDB tip");
+            return true; // Cold start or explicitly rebuilt databases.
+        }
+        if ((pq::PaymentsActive(params, tip->nHeight) ||
+             params.GetConsensus().NetworkUpgradeActive(tip->nHeight, Consensus::UPGRADE_V6_0)) &&
+            !evoDb->VerifyBestBlock(best)) return requireReindex("Chainstate and EvoDB tips do not match");
+        return true;
+    }
+    if (hashHeads.size() != 2) return requireReindex("Unknown inconsistent chainstate");
 
     uiInterface.ShowProgress(_("Replaying blocks..."), 0);
     LogPrintf("Replaying blocks\n");
@@ -3927,17 +4450,26 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
 
     pindexNew = LookupBlockIndex(hashHeads[0]);
     if (!pindexNew) {
-        return error("%s: reorganization to unknown block requested", __func__);
+        return requireReindex("Reorganization to unknown block requested");
     }
 
     if (!hashHeads[1].IsNull()) { // The old tip is allowed to be 0, indicating it's the first flush.
         pindexOld = LookupBlockIndex(hashHeads[1]);
         if (!pindexOld) {
-            return error("%s: reorganization from unknown block requested", __func__);
+            return requireReindex("Reorganization from unknown block requested");
         }
         pindexFork = LastCommonAncestor(pindexOld, pindexNew);
         assert(pindexFork != nullptr);
     }
+
+    // Coin batch replay is idempotent; PQ index updates are not. Do not apply them
+    // against a partially flushed UTXO view, including rollback from an active branch.
+    // Existing registry markers also forbid replay if local activation settings moved later.
+    if (pq::PaymentsActive(params, pindexNew->nHeight) ||
+        (pindexOld && pq::PaymentsActive(params, pindexOld->nHeight)) || !registryMatches(nullptr))
+        return requireReindex("PQ chainstate update is incomplete");
+
+    CCoinsViewCache cache(view);
 
     // Rollback along the old branch.
     while (pindexOld != pindexFork) {
@@ -4057,8 +4589,9 @@ bool LoadGenesisBlock()
 }
 
 
-bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
+bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp, bool headersOnly)
 {
+    assert(!headersOnly || (fReindex && dbp));
     // Map of disk positions for blocks with unknown parent (only used for reindex)
     static std::multimap<uint256, FlatFilePos> mapBlocksUnknownParent;
     int64_t nStart = GetTimeMillis();
@@ -4066,6 +4599,19 @@ bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
     // Block checked event listener
     BlockStateCatcherWrapper stateCatcher(UINT256_ZERO);
     stateCatcher.registerEvent();
+
+    const auto process = [&](const std::shared_ptr<const CBlock>& block, const FlatFilePos* pos) {
+        if (!headersOnly || block->GetHash() == Params().GetConsensus().hashGenesisBlock)
+            return ProcessNewBlock(block, pos);
+        LOCK(cs_main);
+        CValidationState state;
+        // The full block commits the stake metadata used by its index. Check
+        // that commitment, but leave kernel/UTXO validation to the body pass.
+        // Header-only entries are never marked as having transaction data.
+        if (!CheckBlock(*block, state) || !AcceptBlockHeader(*block, state))
+            return error("%s: header import failed: %s", __func__, FormatStateMessage(state));
+        return true;
+    };
 
     int nLoaded = 0;
     try {
@@ -4111,7 +4657,9 @@ bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
                 {
                     LOCK(cs_main);
                     // detect out of order blocks, and store them for later
-                    if (hash != Params().GetConsensus().hashGenesisBlock && !LookupBlockIndex(block.hashPrevBlock)) {
+                    const auto* parent = LookupBlockIndex(block.hashPrevBlock);
+                    if (hash != Params().GetConsensus().hashGenesisBlock &&
+                        (!parent || (dbp && !headersOnly && !(parent->nStatus & BLOCK_HAVE_DATA)))) {
                         LogPrint(BCLog::REINDEX, "%s: Out of order block %s, parent %s not known\n", __func__,
                                 hash.ToString(), block.hashPrevBlock.ToString());
                         if (dbp)
@@ -4126,7 +4674,7 @@ bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
                 if (!pindex || (pindex->nStatus & BLOCK_HAVE_DATA) == 0) {
                     std::shared_ptr<const CBlock> block_ptr = std::make_shared<const CBlock>(block);
                     stateCatcher.get().setBlockHash(block_ptr->GetHash());
-                    if (ProcessNewBlock(block_ptr, dbp)) {
+                    if (process(block_ptr, dbp)) {
                         nLoaded++;
                     }
                     if (stateCatcher.get().stateErrorFound()) {
@@ -4149,7 +4697,7 @@ bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
                             LogPrint(BCLog::REINDEX, "%s: Processing out of order child %s of %s\n", __func__, block.GetHash().ToString(),
                                 head.ToString());
                             std::shared_ptr<const CBlock> block_ptr = std::make_shared<const CBlock>(block);
-                            if (ProcessNewBlock(block_ptr, &it->second)) {
+                            if (process(block_ptr, &it->second)) {
                                 nLoaded++;
                                 queue.emplace_back(block.GetHash());
                             }
@@ -4166,7 +4714,8 @@ bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp)
         AbortNode(std::string("System error: ") + e.what());
     }
     if (nLoaded > 0)
-        LogPrintf("Loaded %i blocks from external file in %dms\n", nLoaded, GetTimeMillis() - nStart);
+        LogPrintf("Loaded %i %s from external file in %dms\n", nLoaded,
+                  headersOnly ? "headers" : "blocks", GetTimeMillis() - nStart);
     return nLoaded > 0;
 }
 
@@ -4241,7 +4790,9 @@ void static CheckBlockIndex()
             assert((pindex->nStatus & BLOCK_FAILED_MASK) == 0); // The failed mask cannot be set for blocks without invalid parents.
         }
         if (!CBlockIndexWorkComparator()(pindex, chainActive.Tip()) && pindexFirstMissing == nullptr) {
-            if (pindexFirstInvalid == nullptr) { // If this block sorts at least as good as the current tip and is valid, it must be in setBlockIndexCandidates.
+            // A saved anchor may exclude an otherwise valid higher-work branch.
+            // Older candidates are removed lazily when selected after finality advances.
+            if (pindexFirstInvalid == nullptr && IsAllowedBySavedAnchor(pindex)) {
                 assert(setBlockIndexCandidates.count(pindex));
             }
         } else { // If this block sorts worse than the current tip, it cannot be in setBlockIndexCandidates.
@@ -4319,15 +4870,14 @@ void static CheckBlockIndex()
 //       it was the one which was commented out
 int ActiveProtocol()
 {
-    // SPORK_14 is used for 70926 (v5.5.0), commented out now.
-    //if (sporkManager.IsSporkActive(SPORK_14_NEW_PROTOCOL_ENFORCEMENT))
-    //        return MIN_PEER_PROTO_VERSION_AFTER_ENFORCEMENT;
+    return MIN_PEER_PROTO_VERSION_AFTER_ENFORCEMENT;
+}
 
-    // SPORK_15 is used for 70927 (v5.6.0), commented out now.
-    if (sporkManager.IsSporkActive(SPORK_15_NEW_PROTOCOL_ENFORCEMENT_2))
-            return MIN_PEER_PROTO_VERSION_AFTER_ENFORCEMENT;
-
-    return MIN_PEER_PROTO_VERSION_BEFORE_ENFORCEMENT;
+int GetMaxReorgDepth(const CChainParams& params)
+{
+    const int limit = params.IsTestnet() ? DEFAULT_MAX_REORG_DEPTH_TESTNET :
+                      params.IsRegTestNet() ? DEFAULT_MAX_REORG_DEPTH : DEFAULT_MAX_REORG_DEPTH_MAINNET;
+    return std::clamp<int64_t>(gArgs.GetArg("-maxreorg", limit), 1, INT_MAX);
 }
 
 std::string CBlockFileInfo::ToString() const

@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -52,8 +52,10 @@ void ProposalInfoDialog::setProposal(const ProposalInfo& _info)
     ui->textName->setText(QString::fromStdString(info.name));
     ui->textUrl->setText(QString::fromStdString(info.url));
     ui->textRecipient->setText(QString::fromStdString(info.recipientAdd));
-    ui->textNegVotes->setText(QString::number(info.votesNo));
-    ui->textPosVotes->setText(QString::number(info.votesYes));
+    ui->labelNegVotes->hide();
+    ui->textNegVotes->hide();
+    ui->labelPosVotes->hide();
+    ui->textPosVotes->hide();
     ui->textNegCoinVotes->setText(QString::number(info.coinVotesNo));
     ui->textPosCoinVotes->setText(QString::number(info.coinVotesYes));
     ui->textAmount->setText(GUIUtil::formatBalance(info.amount));

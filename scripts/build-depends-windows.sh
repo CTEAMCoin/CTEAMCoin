@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build CTEAM Windows binaries on Ubuntu VPS
+# Build OrganicLifeCoin Windows binaries on Ubuntu VPS
 # Usage: ./build-depends-windows.sh
 # This script installs dependencies, builds the Windows depends, configures, and compiles everything
 
@@ -19,6 +19,9 @@ if [ -z "$REPO_ROOT" ]; then
 fi
 DEPENDS_DIR="$REPO_ROOT/depends"
 BUILD_DIR="$REPO_ROOT/build-windows"
+
+# shellcheck source=scripts/version.sh
+. "$REPO_ROOT/scripts/version.sh"
 
 # Colors
 RED='\033[0;31m'
@@ -195,16 +198,16 @@ build_depends() {
     cd "$DEPENDS_DIR"
     
     # Check if already built
-    if [ -f "$HOST/lib/libQt6Core.a" ]; then
+    if [ -f "$HOST/lib/libQt6Core.a" ] && [ -f "$HOST/lib/libwinpthread.a" ]; then
         log_info "Dependencies already built, skipping..."
         log_info "To rebuild, delete: rm -rf $HOST"
     else
         # Build with appropriate parallelism
         # Use -j1 if parallel builds fail (some packages have issues)
         log_info "Building with $JOBS parallel jobs..."
-        if ! make HOST=$HOST CARGO_MANIFEST="$REPO_ROOT/Cargo.toml" -j$JOBS; then
+        if ! make HOST=$HOST -j$JOBS; then
             log_warn "Parallel build failed, retrying with -j4..."
-            make HOST=$HOST CARGO_MANIFEST="$REPO_ROOT/Cargo.toml" -j4
+            make HOST=$HOST -j4
         fi
         log_info "Dependencies built successfully!"
     fi
@@ -215,6 +218,12 @@ build_depends() {
 # Configure the project
 configure_project() {
     log_step "Configuring project..."
+
+    # The system runtime lacks the TLS-destructor fix needed for Qt shutdown.
+    if [ ! -f "$DEPENDS_DIR/$HOST/lib/libwinpthread.a" ]; then
+        log_error "Missing patched winpthreads in depends. Rebuild Windows depends before compiling."
+        return 1
+    fi
     
     # Clean previous configure/build artifacts to avoid mixed toolchains
     log_info "Cleaning previous configuration..."
@@ -277,6 +286,10 @@ configure_project() {
     
     # Configure with Windows settings
     log_info "Running configure..."
+    # Resolve Rust before Qt and config.site prepend a cached native/bin.
+    # Older depends prefixes can contain Cargo without lockfile v4 support.
+    export RUSTC="${RUSTC:-$(command -v rustc)}"
+    export CARGO="${CARGO:-$(command -v cargo)}"
     local depends_prefix="$DEPENDS_DIR/$HOST"
     local target_bin="$depends_prefix/bin"
     # Ensure native Qt tools (moc/uic/rcc/...) are used during configure & build.
@@ -335,6 +348,7 @@ configure_project() {
                 --host="$HOST" \
                 --with-qt-bindir="$qt_bindir" \
                 --with-gui=qt6 \
+                --enable-mining-rpc \
                 --disable-tests \
                 --disable-bench \
                 --disable-gui-tests \
@@ -349,7 +363,7 @@ configure_project() {
 
 # Build the project
 build_project() {
-    log_step "Building CTEAM..."
+    log_step "Building OrganicLifeCoin..."
     log_info "Building with $JOBS parallel jobs..."
     
     make -j$JOBS
@@ -370,34 +384,25 @@ build_installer() {
 }
 
 # Package the binaries
-package_binaries() {
+package_binaries() (
     log_step "Packaging binaries..."
-    
-    VERSION=$(git describe --tags --dirty 2>/dev/null || echo "unknown")
-    PACKAGE_DIR="cteam-windows-$VERSION"
-    
-    mkdir -p "$PACKAGE_DIR"
+    local VERSION PACKAGE_DIR staging exe
+    VERSION="$(get_client_package_version "$REPO_ROOT/configure.ac")" || return 1
+    PACKAGE_DIR="CTEAMCoin-windows-$VERSION"
 
-    # Copy Windows executables
-    cp src/cteamd.exe "$PACKAGE_DIR/" 2>/dev/null || true
-    cp src/cteam-cli.exe "$PACKAGE_DIR/" 2>/dev/null || true
-    cp src/cteam-tx.exe "$PACKAGE_DIR/" 2>/dev/null || true
-    cp src/qt/cteam-qt.exe "$PACKAGE_DIR/" 2>/dev/null || true
-
-    # Include Sapling params so the wallet can copy them to %APPDATA%\\CTEAMParams on first run
-    if [ -f "params/sapling-spend.params" ] && [ -f "params/sapling-output.params" ]; then
-        mkdir -p "$PACKAGE_DIR/params"
-        cp params/sapling-spend.params "$PACKAGE_DIR/params/"
-        cp params/sapling-output.params "$PACKAGE_DIR/params/"
-    else
-        log_warn "Sapling params not found in ./params; Windows wallet may fail to start shielded features without manual params installation."
-    fi
-    
-    # Create archive
-    zip -r "$PACKAGE_DIR.zip" "$PACKAGE_DIR"
-    
+    # Package only this build's stripped installer inputs, even on a rebuild.
+    staging=$(mktemp -d ./.windows-zip.XXXXXXXX) || return 1
+    trap 'rm -rf "$staging"' EXIT
+    local paths=()
+    mkdir -p "$PACKAGE_DIR" || return 1
+    for exe in cteamd.exe cteam-cli.exe cteam-tx.exe cteam-qt.exe; do
+        cp "release/$exe" "$PACKAGE_DIR/" || return 1
+        paths+=("$PACKAGE_DIR/$exe")
+    done
+    zip -q "$staging/package.zip" "${paths[@]}" || return 1
+    mv -f "$staging/package.zip" "$PACKAGE_DIR.zip" || return 1
     log_info "Binaries packaged: $PACKAGE_DIR.zip"
-}
+)
 
 # Print summary
 print_summary() {
@@ -414,17 +419,17 @@ print_summary() {
     echo "  2. Run it (no installation needed)"
     echo ""
     echo "Package location:"
-    ls -lh cteam-windows-*.zip 2>/dev/null || true
+    ls -lh CTEAMCoin-windows-*.zip 2>/dev/null || true
     echo ""
     echo "Installer:"
-    ls -lh cteam-*-win64-setup*.exe 2>/dev/null || true
+    ls -lh CTEAMCoin-*-win64-setup*.exe 2>/dev/null || true
     echo ""
 }
 
 # Main function
 main() {
     echo "========================================"
-    echo "  CTEAM Windows Build Script"
+    echo "  OrganicLifeCoin Windows Build Script"
     echo "========================================"
     echo ""
 
@@ -432,7 +437,7 @@ main() {
     
     # Check if running from correct directory
     if [ ! -f "configure.ac" ] || [ ! -d "src" ]; then
-        log_error "Please run this script from the CTEAM source directory"
+        log_error "Please run this script from the OrganicLifeCoin source directory"
         exit 1
     fi
     

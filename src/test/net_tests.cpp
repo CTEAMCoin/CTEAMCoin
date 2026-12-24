@@ -10,11 +10,12 @@
 #include "serialize.h"
 #include "span.h"
 #include "streams.h"
+#include "validation.h"
 #include "version.h"
 
 #include <atomic>
 #include <cstdint>
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include <ios>
 #include <string>
@@ -210,6 +211,22 @@ BOOST_AUTO_TEST_CASE(cnode_simple_test)
     BOOST_CHECK(pnode2->fFeeler == false);
 }
 
+BOOST_AUTO_TEST_CASE(cnode_disconnect_old_protocol_preserves_disconnect)
+{
+    in_addr ipv4Addr;
+    ipv4Addr.s_addr = 0xa0b0c001;
+    CAddress addr = CAddress(CService(ipv4Addr, 7777), NODE_NETWORK);
+    CNode node(/*idIn=*/101, NODE_NETWORK, /*height=*/0, INVALID_SOCKET, addr, 0, 0, "", false);
+    node.fDisconnect = true;
+    BOOST_CHECK(node.DisconnectOldProtocol(ActiveProtocol(), ActiveProtocol()));
+    BOOST_CHECK(node.fDisconnect);
+    node.fDisconnect = false;
+    BOOST_CHECK(!node.DisconnectOldProtocol(ActiveProtocol(), ActiveProtocol()));
+    BOOST_CHECK(!node.fDisconnect);
+    BOOST_CHECK(node.DisconnectOldProtocol(ActiveProtocol() - 1, ActiveProtocol()));
+    BOOST_CHECK(node.fDisconnect);
+}
+
 BOOST_AUTO_TEST_CASE(cnode_askfor_thread_safety_stress)
 {
     ClearAskedForForTest();
@@ -230,7 +247,7 @@ BOOST_AUTO_TEST_CASE(cnode_askfor_thread_safety_stress)
         workers.emplace_back([&, worker]() {
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < kIterations; ++i) {
-                const CInv inv(MSG_MASTERNODE_WINNER, AskForStressHash(worker + 1, i));
+                const CInv inv(MSG_TX, AskForStressHash(worker + 1, i));
                 node.AskFor(inv);
                 if ((i % 2) == 0) {
                     node.AskForInvReceived(inv.hash);

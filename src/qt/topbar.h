@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -17,9 +17,10 @@
 #include <QWidget>
 
 class BalanceBubble;
-class PIVXGUI;
+class OrganicLifeGUI;
 class WalletModel;
 class ClientModel;
+enum class ChainSyncState;
 class ExpandableButton;
 class QLabel;
 class QGraphicsOpacityEffect;
@@ -33,11 +34,12 @@ class TopBar : public PWidget
     Q_OBJECT
 
 public:
-    explicit TopBar(PIVXGUI* _mainWindow, QWidget *parent = nullptr);
+    explicit TopBar(OrganicLifeGUI* _mainWindow, QWidget *parent = nullptr);
     ~TopBar();
 
     void showTop();
     void showBottom();
+    void showDashboard();
 
     void loadWalletModel() override;
     void clearWalletModel() override;
@@ -51,6 +53,9 @@ public:
     void unlockWallet();
 
 public Q_SLOTS:
+    void toggleTheme();
+    void toggleWalletLock(QWidget* anchor);
+    void showWalletSelector();
     void updateBalances(const interfaces::WalletBalances& newBalance);
     void updateDisplayUnit();
 
@@ -65,9 +70,12 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void themeChanged(bool isLight);
-    void walletSynced(bool isSync);
+    void chainSyncChanged(ChainSyncState state);
     void tierTwoSynced(bool isSync);
     void onShowHideColdStakingChanged(bool show);
+    void connectionCountChanged(int count);
+    void stakingStatusChanged(bool active);
+    void blockHeightChanged(int height);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -78,10 +86,8 @@ private Q_SLOTS:
     void onThemeClicked();
     void onBtnLockClicked();
     void onWalletButtonClicked();
-    void lockDropdownMouseLeave();
     void lockDropdownClicked(const StateClicked&);
     void refreshStatus();
-    void openLockUnlock();
     void onColdStakingClicked();
     void refreshButtonLayouts();
     void onStatusButtonHover();

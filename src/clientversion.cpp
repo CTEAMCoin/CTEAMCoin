@@ -1,6 +1,6 @@
 // Copyright (c) 2012-2017 The Bitcoin Core developers
 // Copyright (c) 2016-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -85,7 +85,7 @@ std::string FormatFullVersion()
 
 std::string FormatVersionFriendly()
 {
-    return FormatVersion(CLIENT_VERSION);
+    return FormatVersion(CLIENT_DISPLAY_VERSION);
 }
 
 /** 

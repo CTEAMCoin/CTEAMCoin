@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -18,14 +18,27 @@
 #include "walletmodel.h"
 
 #include <atomic>
+#include <functional>
+#include <string>
+#include <vector>
 
 static const int MAX_SEND_POPUP_ENTRIES = 8;
 
-class PIVXGUI;
+class OrganicLifeGUI;
 class ClientModel;
+class CWallet;
 class OperationResult;
 class WalletModel;
 class WalletModelTransaction;
+class uint256;
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+// Preflight and start a private proof job without broadcasting. Exposed so the
+// Qt wallet can test fee/dust/backup rollback paths before proving.
+bool PreparePrivatePayment(CWallet& wallet, bool transparent, const std::string& address,
+                           CAmount amount, CAmount shieldedFee, uint256& job, std::string& reason,
+                           const std::function<bool()>& backup);
+#endif
 
 namespace Ui {
 class send;
@@ -37,7 +50,7 @@ class SendWidget : public PWidget
     Q_OBJECT
 
 public:
-    explicit SendWidget(PIVXGUI* parent);
+    explicit SendWidget(OrganicLifeGUI* parent);
     ~SendWidget();
     static bool shouldRequirePeerConnections(bool hasClientModel, int peersCount);
     static bool shouldAutoAbandonFailedCommit(const WalletModel::SendCoinsReturn& sendStatus);
@@ -46,6 +59,7 @@ public:
 
     void loadClientModel() override;
     void loadWalletModel() override;
+    void clearWalletModel() override;
 
 Q_SIGNALS:
     /** Signal raised when a URI was entered or dragged to the GUI */
@@ -89,10 +103,12 @@ private Q_SLOTS:
     void onResetSettings();
 
 private:
+    friend class PQWidgetTests;
     Ui::send *ui;
 
     SendCustomFeeDialog* customFeeDialog = nullptr;
     bool isCustomFeeSelected = false;
+    CAmount shieldedFee = 2 * CENT;
     bool fDelegationsChecked = false;
 
     int nDisplayUnit;
@@ -115,8 +131,13 @@ private:
     SendMultiRow* focusedEntry = nullptr;
 
     bool isTransparent = true;
+    QString pqBackupDirectory;
+    QPointer<WalletModel> pqPreparationWallet;
+    std::vector<std::string> pqAddressesBeforePrepare;
+    bool pqPreparationTracked{false};
     void resizeMenu();
     SendMultiRow* createEntry();
+    void sendPrivatePayment(const SendCoinsRecipient& recipient);
     void ProcessSend(QList<SendCoinsRecipient>& recipients, bool hasShieldedOutput,
                      const std::function<bool(QList<SendCoinsRecipient>&)>& func = nullptr);
     OperationResult prepareShielded(WalletModelTransaction* tx, bool fromTransparent);
@@ -131,6 +152,8 @@ private:
     void resetChangeAddress();
     void hideContactsMenu();
     void tryRefreshAmounts();
+    void beginPQPreparation();
+    bool cleanupNewPQKeys();
 };
 
 #endif // PIVX_QT_SEND_H

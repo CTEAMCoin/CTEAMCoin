@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <compat.h> // Set Windows socket definitions before libevent includes Winsock.
 #include <event2/event.h>
 
 #ifdef EVENT_SET_MEM_FUNCTIONS_IMPLEMENTED
@@ -12,7 +13,7 @@
 
 #include "support/events.h"
 
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include <boost/test/unit_test.hpp>
 

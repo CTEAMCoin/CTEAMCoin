@@ -1,11 +1,12 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #if defined(HAVE_CONFIG_H)
+#include <support/cleanse.h>
 #include "config/pivx-config.h"
 #endif
 
@@ -14,8 +15,6 @@
 
 #include "defaultdialog.h"
 #include "guiconstants.h"
-#include "guiutil.h"
-#include "loadingdialog.h"
 #include "qtutils.h"
 #include "walletmodel.h"
 
@@ -36,31 +35,37 @@ AskPassphraseDialog::AskPassphraseDialog(Mode mode, QWidget* parent, WalletModel
                                                                                                             btnWatch(nullptr)
 {
     ui->setupUi(this);
+    if (model) connect(model, &QObject::destroyed, this, &QDialog::reject);
     applyParentOrAppStyleSheet(parent);
 
-    ui->labelTitle->setText("Change passphrase");
     setCssProperty(ui->labelTitle, "text-title-dialog", true);
 
     ui->warningLabel->setProperty("cssClass", "text-subtitle");
 
     initDialogCloseButton(ui->btnEsc);
-    initDraggableHeaderChrome(ui->left, ui->labelTitle, ui->btnEsc, 16);
+    if (initDraggableHeaderChrome(ui->left, ui->labelTitle, ui->btnEsc, 16))
+        ui->widget->hide(); // The title and close button now live in the header.
 
-    ui->pushButtonOk->setText("OK");
+    ui->pushButtonOk->setText(tr("OK"));
     ui->pushButtonOk->setProperty("cssClass", "btn-primary");
 
     initCssEditLine(ui->passEdit1);
     initCssEditLine(ui->passEdit2);
     initCssEditLine(ui->passEdit3);
 
-    ui->passLabel1->setText("Current passphrase");
+    ui->passLabel1->setText(tr("Current passphrase"));
     ui->passLabel1->setProperty("cssClass", "text-title");
 
-    ui->passLabel2->setText("New passphrase");
+    ui->passLabel2->setText(tr("New passphrase"));
     ui->passLabel2->setProperty("cssClass", "text-title");
 
-    ui->passLabel3->setText("Repeat passphrase");
+    ui->passLabel3->setText(tr("Repeat passphrase"));
     ui->passLabel3->setProperty("cssClass", "text-title");
+    ui->passLabel1->setBuddy(ui->passEdit1);
+    ui->passLabel2->setBuddy(ui->passEdit2);
+    ui->passLabel3->setBuddy(ui->passEdit3);
+    for (QLabel* label : {ui->passLabel1, ui->passLabel2, ui->passLabel3, ui->warningLabel})
+        label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
     setCssProperty(ui->passWarningLabel, "text-warning-small");
     ui->passWarningLabel->setVisible(false);
@@ -91,20 +96,25 @@ AskPassphraseDialog::AskPassphraseDialog(Mode mode, QWidget* parent, WalletModel
         ui->passEdit1->hide();
         ui->layoutEdit->hide();
         title = tr("Encrypt wallet");
+        ui->pushButtonOk->setText(title);
         initWatch(ui->layoutEdit2);
         break;
     case Mode::UnlockAnonymize:
-        ui->warningLabel->setText(tr("This operation needs your wallet passphrase to unlock the wallet."));
+        ui->warningLabel->setText(tr("Allow staking while keeping payments locked."));
+        ui->pushButtonOk->setText(tr("Unlock for staking"));
         ui->passLabel2->hide();
         ui->passEdit2->hide();
         ui->layoutEdit2->hide();
         ui->passLabel3->hide();
         ui->passEdit3->hide();
-        title = tr("Unlock wallet\nfor staking");
+        title = tr("Unlock for staking");
         initWatch(ui->layoutEdit);
         break;
     case Mode::Unlock: // Ask passphrase
-        ui->warningLabel->setText(tr("This operation needs your wallet passphrase to unlock the wallet."));
+        ui->warningLabel->setText(context == Context::ToggleLock
+            ? tr("Allow payments and staking until you lock the wallet again.")
+            : tr("Enter your wallet passphrase to continue."));
+        ui->pushButtonOk->setText(tr("Unlock wallet"));
         ui->passLabel2->hide();
         ui->passEdit2->hide();
         ui->layoutEdit2->hide();
@@ -140,6 +150,11 @@ AskPassphraseDialog::AskPassphraseDialog(Mode mode, QWidget* parent, WalletModel
     const bool compactContent = visiblePassphraseFields <= 1;
 
     // Let compact unlock/decrypt prompts consume less space than multi-field flows.
+    if (compactContent) {
+        ui->left_3->setSpacing(14);
+        ui->warningLabel->setTextFormat(Qt::PlainText);
+        ui->warningLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    }
     ui->warningLabel->setMinimumWidth(compactContent ? 340 : 400);
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
     setMinimumWidth(compactContent ? 460 : 520);
@@ -186,11 +201,14 @@ void AskPassphraseDialog::accept()
     oldpass.reserve(MAX_PASSPHRASE_SIZE);
     newpass1.reserve(MAX_PASSPHRASE_SIZE);
     newpass2.reserve(MAX_PASSPHRASE_SIZE);
-    // TODO: get rid of this .c_str() by implementing SecureString::operator=(std::string)
-    // Alternately, find a way to make this input mlock()'d to begin with.
-    oldpass.assign(ui->passEdit1->text().toStdString().c_str());
-    newpass1.assign(ui->passEdit2->text().toStdString().c_str());
-    newpass2.assign(ui->passEdit3->text().toStdString().c_str());
+    const auto readPassword = [](const QString& text, SecureString& password) {
+        auto bytes = text.toUtf8();
+        password.assign(bytes.constData(), bytes.size());
+        memory_cleanse(bytes.data(), bytes.size());
+    };
+    readPassword(ui->passEdit1->text(), oldpass);
+    readPassword(ui->passEdit2->text(), newpass1);
+    readPassword(ui->passEdit3->text(), newpass2);
 
     switch (mode) {
     case Mode::Encrypt: {
@@ -205,16 +223,14 @@ void AskPassphraseDialog::accept()
                 " <b>" + tr("LOSE ALL OF YOUR COINS") + "</b>!<br><br>" + tr("Are you sure you wish to encrypt your wallet?"),
                 tr("ENCRYPT"), tr("CANCEL")
         );
-        if (ret) {
-            newpassCache = newpass1;
-            PIVXGUI* window = static_cast<PIVXGUI*>(parentWidget());
-            LoadingDialog::Content loadingContent;
-            loadingContent.eyebrow = tr("Security");
-            loadingContent.title = tr("Encrypting wallet");
-            loadingContent.supportText = tr("Applying encryption and securing your wallet data.");
-            LoadingDialog *dialog = new LoadingDialog(window, loadingContent);
-            dialog->execute(this, 1);
-            openDialogWithOpaqueBackgroundFullScreen(dialog, window);
+        if (ret && model) {
+            hide();
+            if (model->setWalletEncrypted(true, newpass1)) {
+                warningMessage();
+            } else {
+                errorEncryptingWallet();
+            }
+            QDialog::accept();
         } else {
             QDialog::reject(); // Cancelled
         }
@@ -331,7 +347,7 @@ bool AskPassphraseDialog::eventFilter(QObject* object, QEvent* event)
 
 bool AskPassphraseDialog::openStandardDialog(QString title, QString body, QString okBtn, QString cancelBtn)
 {
-    PIVXGUI* gui = static_cast<PIVXGUI*>(parentWidget());
+    OrganicLifeGUI* gui = static_cast<OrganicLifeGUI*>(parentWidget());
     DefaultDialog *confirmDialog = new DefaultDialog(gui);
     confirmDialog->setText(title, body, okBtn, cancelBtn);
     confirmDialog->adjustSize();
@@ -364,7 +380,7 @@ void AskPassphraseDialog::updateWarningsLabel()
 void AskPassphraseDialog::warningMessage()
 {
     hide();
-    static_cast<PIVXGUI*>(parentWidget())->showHide(true);
+    static_cast<OrganicLifeGUI*>(parentWidget())->showHide(true);
     openStandardDialog(
             tr("Wallet encrypted"),
             "<qt>" +
@@ -372,10 +388,9 @@ void AskPassphraseDialog::warningMessage()
                "Remember that encrypting your wallet cannot fully protect "
                "your CTEAM from being stolen by malware infecting your computer.") +
             "<br><br><b>" +
-            tr("IMPORTANT: Any previous backups you have made of your wallet file "
-               "should be replaced with the newly generated, encrypted wallet file. "
-               "For security reasons, previous backups of the unencrypted wallet file "
-               "will become useless as soon as you start using the new, encrypted wallet.") +
+            tr("IMPORTANT: Create a new encrypted wallet backup. "
+               "Older backup files are not encrypted by this operation and can still expose your private keys. "
+               "Keep all backups in a private, safe location.") +
             "</b></qt>",
             tr("OK")
             );
@@ -387,34 +402,15 @@ void AskPassphraseDialog::errorEncryptingWallet()
                           tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));
 }
 
-void AskPassphraseDialog::run(int type)
-{
-    if (type == 1) {
-        if (!newpassCache.empty()) {
-            QMetaObject::invokeMethod(this, "hide", Qt::QueuedConnection);
-            if (model->setWalletEncrypted(true, newpassCache)) {
-                QMetaObject::invokeMethod(this, "warningMessage", Qt::QueuedConnection);
-            } else {
-                QMetaObject::invokeMethod(this, "errorEncryptingWallet", Qt::QueuedConnection);
-            }
-            newpassCache.clear();
-            QDialog::accept(); // Success
-        }
-    }
-}
-void AskPassphraseDialog::onError(QString error, int type)
-{
-    newpassCache.clear();
-    LogPrintf("Error encrypting wallet, %s\n", error.toStdString());
-    QMetaObject::invokeMethod(this, "errorEncryptingWallet", Qt::QueuedConnection);
-}
-
 void AskPassphraseDialog::initWatch(QWidget *parent)
 {
     if (!parent) return;
 
     btnWatch = new QCheckBox(parent);
     btnWatch->setObjectName("btnWatchPassword");
+#if QT_CONFIG(accessibility)
+    btnWatch->setAccessibleName(tr("Show passphrase"));
+#endif
     setCssProperty(btnWatch, "btn-watch-password", true);
     btnWatch->setChecked(false);
     const QSize watchButtonSize(28, 28);

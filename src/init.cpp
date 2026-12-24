@@ -5,7 +5,7 @@
 // Copyright (c) 2013-2014 The NovaCoin Developers
 // Copyright (c) 2014-2018 The BlackCoin Developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -13,20 +13,24 @@
 #include "config/pivx-config.h"
 #endif
 
+#include <sodium.h>
 #include "init.h"
 
-#include "activemasternode.h"
 #include "addrman.h"
 #include "amount.h"
-#include "bls/bls_wrapper.h"
 #include "checkpoints.h"
 #include "compat/sanity.h"
 #include "consensus/upgrades.h"
+#include "evo/evodb.h"
+#include "evo/governancevoteindex.h"
+#include "evo/pqmnauth.h"
+#include "wallet/pqkey.h"
+#include "pqanchors.h"
+#include "pqfinality.h"
 #include "fs.h"
 #include "httpserver.h"
 #include "httprpc.h"
 #include "invalid.h"
-#include "key.h"
 #include "mapport.h"
 #include "miner.h"
 #include "netbase.h"
@@ -39,9 +43,6 @@
 #include "script/standard.h"
 #include "scheduler.h"
 #include "shutdown.h"
-#include "spork.h"
-#include "sporkdb.h"
-#include "tiertwo/init.h"
 #include "txdb.h"
 #include "torcontrol.h"
 #include "guiinterface.h"
@@ -76,7 +77,7 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/algorithm/string/replace.hpp>
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 
 #if ENABLE_ZMQ
 #include "zmq/zmqnotificationinterface.h"
@@ -91,6 +92,19 @@ static const bool DEFAULT_STOPAFTERBLOCKIMPORT = false;
 
 std::unique_ptr<CConnman> g_connman;
 std::unique_ptr<PeerLogicValidation> peerLogic;
+static std::unique_ptr<pqmnauth::LocalOperator> pqOperator;
+static std::unique_ptr<pqanchor::Store> pqAnchorStore;
+
+const pqmnauth::LocalOperator* GetPQOperator()
+{
+    AssertLockHeld(cs_main);
+    return pqOperator.get();
+}
+
+pqanchor::Store* GetPQAnchorStore()
+{
+    return pqAnchorStore.get();
+}
 
 #if ENABLE_ZMQ
 static CZMQNotificationInterface* pzmqNotificationInterface = nullptr;
@@ -181,7 +195,6 @@ public:
 };
 
 static std::unique_ptr<CCoinsViewErrorCatcher> pcoinscatcher;
-static std::unique_ptr<ECCVerifyHandle> globalVerifyHandle;
 
 static boost::thread_group threadGroup;
 static CScheduler scheduler;
@@ -258,7 +271,6 @@ void Interrupt()
     InterruptREST();
     InterruptTorControl();
     InterruptMapPort();
-    InterruptTierTwo();
     if (g_connman)
         g_connman->Interrupt();
 }
@@ -276,13 +288,12 @@ void Shutdown()
     /// for example if the data directory was found to be locked.
     /// Be sure that anything that writes files or flushes caches only does this if the respective
     /// module was initialized.
-    util::ThreadRename("cteam-shutoff");
+    util::ThreadRename("organiclife-shutoff");
     mempool.AddTransactionsUpdated(1);
     StopHTTPRPC();
     StopREST();
     StopRPC();
     StopHTTPServer();
-    StopTierTwoThreads();
 #ifdef ENABLE_WALLET
     StopAllWalletStakingThreads();
     for (CWalletRef pwallet : vpwallets) {
@@ -309,8 +320,12 @@ void Shutdown()
     // destruct and reset all to nullptr.
     g_connman.reset();
     peerLogic.reset();
+    // The finality driver must be stopped before the operator credentials,
+    // anchor store and EvoDB are torn down.
+    pqfinality::Manager::Get().Stop();
+    { LOCK(cs_main); pqOperator.reset(); }
+    pqAnchorStore.reset(); // after all finality users stopped; never wiped
 
-    DumpTierTwo();
     if (::mempool.IsLoaded() && gArgs.GetBoolArg("-persistmempool", DEFAULT_PERSIST_MEMPOOL)) {
         DumpMempool(::mempool);
     }
@@ -352,19 +367,14 @@ void Shutdown()
         pcoinscatcher.reset();
         pcoinsdbview.reset();
         pblocktree.reset();
-        zerocoinDB.reset();
-        accumulatorCache.reset();
-        pSporkDB.reset();
-        DeleteTierTwo();
+        governanceVoteIndex.reset();
+        evoDb.reset();
     }
 #ifdef ENABLE_WALLET
     for (CWalletRef pwallet : vpwallets) {
         pwallet->Flush(true);
     }
 #endif
-
-    // Tier two
-    ResetTierTwoInterfaces();
 
 #if ENABLE_ZMQ
     if (pzmqNotificationInterface) {
@@ -394,8 +404,6 @@ void Shutdown()
     }
     vpwallets.clear();
 #endif
-    globalVerifyHandle.reset();
-    ECC_Stop();
     LogPrintf("%s: done\n", __func__);
 }
 
@@ -474,14 +482,13 @@ std::string HelpMessage(HelpMessageMode mode)
     }
     strUsage += HelpMessageOpt("-datadir=<dir>", "Specify data directory");
     if (showDebug) {
-        strUsage += HelpMessageOpt("-dbbatchsize", strprintf("Maximum database write batch size in bytes (default: %u)", nDefaultDbBatchSize));
+        strUsage += HelpMessageOpt("-dbbatchsize", strprintf("Legacy database write batch size in bytes, outside atomic PQ flushes (default: %u)", nDefaultDbBatchSize));
     }
-    strUsage += HelpMessageOpt("-paramsdir=<dir>", strprintf("Specify zk params directory (default: %s)", ZC_GetParamsDir().string()));
     strUsage += HelpMessageOpt("-debuglogfile=<file>", strprintf("Specify location of debug log file: this can be an absolute path or a path relative to the data directory (default: %s)", DEFAULT_DEBUGLOGFILE));
     strUsage += HelpMessageOpt("-disablesystemnotifications", strprintf("Disable OS notifications for incoming transactions (default: %u)", 0));
     strUsage += HelpMessageOpt("-dbcache=<n>", strprintf("Set database cache size in megabytes (%d to %d, default: %d)", nMinDbCache, nMaxDbCache, nDefaultDbCache));
     strUsage += HelpMessageOpt("-loadblock=<file>", "Imports blocks from external blk000??.dat file on startup");
-    strUsage += HelpMessageOpt("-maxreorg=<n>", strprintf("Set the Maximum reorg depth (default: %u)", DEFAULT_MAX_REORG_DEPTH));
+    strUsage += HelpMessageOpt("-maxreorg=<n>", strprintf("Set the Maximum reorg depth (default: %u mainnet, %u testnet, %u regtest)", DEFAULT_MAX_REORG_DEPTH_MAINNET, DEFAULT_MAX_REORG_DEPTH_TESTNET, DEFAULT_MAX_REORG_DEPTH));
     strUsage += HelpMessageOpt("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS));
     strUsage += HelpMessageOpt("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (default: %u)", DEFAULT_MAX_MEMPOOL_SIZE));
     strUsage += HelpMessageOpt("-mempoolexpiry=<n>", strprintf("Do not keep transactions in the mempool longer than <n> hours (default: %u)", DEFAULT_MEMPOOL_EXPIRY));
@@ -492,7 +499,7 @@ std::string HelpMessage(HelpMessageMode mode)
 #endif
     strUsage += HelpMessageOpt("-reindex-chainstate", "Rebuild chain state from the currently indexed blocks");
     strUsage += HelpMessageOpt("-reindex", "Rebuild block chain index from current blk000??.dat files on startup");
-    strUsage += HelpMessageOpt("-resync", "Delete blockchain folders and resync from scratch on startup");
+    strUsage += HelpMessageOpt("-resync", "Rebuild chain databases on startup. Replay local blocks if a finalized anchor exists, otherwise delete local blocks and download again.");
 #if !defined(WIN32)
     strUsage += HelpMessageOpt("-sysperms", "Create new files with system default permissions, instead of umask 077 (only effective with disabled wallet functionality)");
 #endif
@@ -553,6 +560,10 @@ std::string HelpMessage(HelpMessageMode mode)
 
     strUsage += HelpMessageGroup("Debugging/Testing options:");
     strUsage += HelpMessageOpt("-uacomment=<cmt>", "Append comment to the user agent string");
+    strUsage += HelpMessageOpt("-pqtransport", "Require experimental ML-KEM-768 encrypted transport on every connection (default off, no plaintext fallback). Use -connect with upgraded peers.");
+    strUsage += HelpMessageOpt("-pqoperatorcredentials=<dir>", "Load operator credentials from a private absolute directory (scheduled PQ masternodes only; requires -disablewallet and -pqoperatorid). Credentials alone do not establish registry eligibility or finality.");
+    strUsage += HelpMessageOpt("-pqoperatorconfig=<hex>", "Load bounded inline PQ operator credentials from the config file only (requires -disablewallet and -pqoperatorid). Never pass this secret on the command line.");
+    strUsage += HelpMessageOpt("-pqoperatorid=<txid>", "Registration identity for pending PQ operator credentials (64 hexadecimal characters, nonzero)");
     if (showDebug) {
         strUsage += HelpMessageOpt("-checkblockindex", strprintf("Do a full consistency check for mapBlockIndex, setBlockIndexCandidates, chainActive and mapBlocksUnlinked occasionally. Also sets -checkmempool (default: %u)", defaultChainParams->DefaultConsistencyChecks()));
         strUsage += HelpMessageOpt("-checkmempool=<n>", strprintf("Run checks every <n> transactions (default: %u)", defaultChainParams->DefaultConsistencyChecks()));
@@ -572,7 +583,6 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-forkguardstablesamples=<n>", "Override ForkGuard stable samples required to leave recovery");
         strUsage += HelpMessageOpt("-forkguardrecoverytimeoutsamples=<n>", "Override ForkGuard recovery timeout in update samples");
         strUsage += HelpMessageOpt("-forkguardminpeerevidence=<n>", "Override minimum peers required before ForkGuard can leave caution mode");
-        strUsage += HelpMessageOpt("-sporkkey=<privkey>", "Enable spork administration functionality with the appropriate private key.");
         strUsage += HelpMessageOpt("-nuparams=upgradeName:activationHeight", "Use given activation height for specified network upgrade (regtest-only)");
     }
     strUsage += HelpMessageOpt("-debug=<category>", strprintf("Output debugging information (default: %u, supplying <category> is optional)", 0) + ". " +
@@ -599,7 +609,6 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-shrinkdebugfile", "Shrink debug.log file on client startup (default: 1 when no -debug)");
     AppendParamsHelpMessages(strUsage, showDebug);
 
-    strUsage += GetTierTwoHelpString(showDebug);
 
     strUsage += HelpMessageGroup("Node relay options:");
     if (showDebug) {
@@ -711,23 +720,38 @@ struct CImportingNow {
 
 void ThreadImport(const std::vector<fs::path>& vImportFiles)
 {
-    util::ThreadRename("cteam-loadblk");
+    util::ThreadRename("organiclife-loadblk");
     CImportingNow imp;
     ScheduleBatchPriority();
 
     // -reindex
     if (fReindex) {
-        int nFile = 0;
-        while (true) {
-            FlatFilePos pos(nFile, 0);
-            if (!fs::exists(GetBlockPosFilename(pos)))
-                break; // No block files left to reindex
-            FILE* file = OpenBlockFile(pos, true);
-            if (!file)
-                break; // This error is logged in OpenBlockFile
-            LogPrintf("Reindexing block file blk%05u.dat...\n", (unsigned int)nFile);
-            LoadExternalBlockFile(file, &pos);
-            nFile++;
+        pqanchor::Record anchor;
+        const bool anchored = pqAnchorStore && pqAnchorStore->Tip(anchor);
+        // Resolve finalized ancestry before replaying coins. PoS admission needs
+        // the active parent's UTXOs, so merely deferring activation until the
+        // last saved anchor arrives would prevent long PoS histories replaying.
+        for (int pass = anchored ? 0 : 1; pass < 2; ++pass) {
+            const bool headersOnly = pass == 0;
+            int nFile = 0;
+            while (true) {
+                FlatFilePos pos(nFile, 0);
+                if (!fs::exists(GetBlockPosFilename(pos)))
+                    break; // No block files left to reindex
+                FILE* file = OpenBlockFile(pos, true);
+                if (!file)
+                    break; // This error is logged in OpenBlockFile
+                LogPrintf("Reindexing %s file blk%05u.dat...\n",
+                          headersOnly ? "header" : "block", (unsigned int)nFile);
+                LoadExternalBlockFile(file, &pos, headersOnly);
+                nFile++;
+            }
+            if (headersOnly) {
+                LOCK(cs_main);
+                // Missing ancestry must reach startup reconciliation without
+                // attempting PoS validation against a genesis-only coin view.
+                if (!LookupBlockIndex(anchor.blockHash)) break;
+            }
         }
         pblocktree->WriteReindexing(false);
         fReindex = false;
@@ -775,8 +799,69 @@ void ThreadImport(const std::vector<fs::path>& vImportFiles)
         StartShutdown();
     }
 
-    // tier two
-    InitTierTwoChainTip();
+    // Startup reconciliation: the durable anchor store must be an ancestor of
+    // the active chain. Incompatible local history refuses to start with an
+    // explicit error; finality protection is never silently discarded.
+    {
+        LOCK(cs_main);
+        if (pqAnchorStore) {
+            std::string reason;
+            pqanchor::ChainState anchors(*evoDb, Params());
+            if (!anchors.RecoverCarrier(*pqAnchorStore, chainActive.Tip(), reason)) {
+                UIError("PQ certificate recovery failed: " + reason);
+                StartShutdown();
+                return;
+            }
+            const auto* recovery = pqanchor::GetRecovery();
+            if (recovery) {
+                if (!pqanchor::ValidateRecovery(anchors, *pqAnchorStore, chainActive.Tip(), reason)) {
+                    UIError("PQ emergency checkpoint rejected: " + reason);
+                    StartShutdown();
+                    return;
+                }
+                pqanchor::Record record;
+                record.height = recovery->height; record.blockHash = recovery->blockHash;
+                std::vector<pqquorum::Member> members;
+                anchors.CommitteeAt(record.height, members);
+                record.committee = pqquorum::Commitment(members);
+                // History must be durable before the irreversible marker.
+                if (!FlushStateToDisk() || !pqAnchorStore->WriteRecovery(record, reason)) {
+                    UIError("PQ emergency checkpoint persistence failed: " + reason);
+                    StartShutdown();
+                    return;
+                }
+            }
+            pqanchor::Record tipRecord;
+            if (pqAnchorStore->Tip(tipRecord)) {
+                const CBlockIndex* ancestor =
+                    chainActive.Tip() ? chainActive.Tip()->GetAncestor(int(tipRecord.height)) : nullptr;
+                if (!ancestor || ancestor->GetBlockHash() != tipRecord.blockHash) {
+                    UIError(strprintf(
+                        _("PQ finalized anchor at height %d (%s) is not an ancestor of the active chain. "
+                          "Finality protection cannot be silently discarded; resolve the local history "
+                          "manually before restarting.\n"),
+                        tipRecord.height, tipRecord.blockHash.ToString()));
+                    StartShutdown();
+                    return;
+                }
+                // Complete a checkpoint interrupted between durable marker and
+                // mirror flush, even if its one-time argument was removed.
+                auto transaction = evoDb->BeginTransaction();
+                if (!anchors.RestoreRecovery(*pqAnchorStore, tipRecord.height, chainActive.Tip(), reason) ||
+                    (recovery && !anchors.RestoreRecovery(*pqAnchorStore, recovery->height, chainActive.Tip(), reason))) {
+                    UIError("PQ emergency checkpoint mirror failed: " + reason);
+                    StartShutdown();
+                    return;
+                }
+                transaction->Commit();
+                if (!FlushStateToDisk()) {
+                    UIError("PQ emergency checkpoint mirror flush failed");
+                    StartShutdown();
+                    return;
+                }
+            }
+        }
+    }
 
     if (gArgs.GetBoolArg("-persistmempool", DEFAULT_PERSIST_MEMPOOL)) {
         LoadMempool(::mempool);
@@ -785,16 +870,11 @@ void ThreadImport(const std::vector<fs::path>& vImportFiles)
 }
 
 /** Sanity checks
- *  Ensure that CTEAM is running in a usable environment with all
+ *  Ensure that OrganicLife is running in a usable environment with all
  *  necessary library support.
  */
 bool InitSanityCheck(void)
 {
-    if (!ECC_InitSanityCheck()) {
-        UIError(_("Elliptic curve cryptography sanity check failure. Aborting."));
-        return false;
-    }
-
     if (!glibc_sanity_test() || !glibcxx_sanity_test()) {
         return false;
     }
@@ -804,41 +884,7 @@ bool InitSanityCheck(void)
         return false;
     }
 
-    if (!BLSInit()) {
-        return false;
-    }
-
     return true;
-}
-
-static void LoadSaplingParams()
-{
-    struct timeval tv_start{}, tv_end{};
-    float elapsed;
-    gettimeofday(&tv_start, nullptr);
-
-    try {
-        initZKSNARKS();
-    } catch (std::runtime_error &e) {
-        std::string strError = strprintf(_("Cannot find the Sapling parameters in the following directory:\n%s"), ZC_GetParamsDir());
-        std::string strErrorPosix =
-            _("If you are running from the source tree, run params/install-params.sh and then restart.\n"
-              "On macOS, you can also build and run the .app bundle (make deploy), which includes these files.");
-        std::string strErrorWin = strprintf(_("Please copy the included params files to the %s directory."), ZC_GetParamsDir());
-        uiInterface.ThreadSafeMessageBox(strError + "\n"
-#ifndef WIN32
-                      + strErrorPosix,
-#else
-                      + strErrorWin,
-#endif
-                                            "", CClientUIInterface::MSG_ERROR);
-        StartShutdown();
-        return;
-    }
-
-    gettimeofday(&tv_end, nullptr);
-    elapsed = float(tv_end.tv_sec-tv_start.tv_sec) + (tv_end.tv_usec-tv_start.tv_usec)/float(1000000);
-    LogPrintf("Loaded Sapling parameters in %fs seconds.\n", elapsed);
 }
 
 bool AppInitServers()
@@ -883,6 +929,7 @@ namespace { // Variables internal to initialization process only
 
 bool AppInitBasicSetup()
 {
+    if (sodium_init() < 0) return UIError("Failed to initialize libsodium");
 // ********************************************************* Step 1: setup
 #ifdef _MSC_VER
     // Turn off Microsoft heap dump noise
@@ -1116,12 +1163,6 @@ bool AppInitParameterInteraction()
     // Check for -tor - as this is a privacy risk to continue, exit here
     if (gArgs.GetBoolArg("-tor", false))
         return UIError(strprintf(_("Error: Unsupported argument %s found, use %s."), "-tor", "-onion"));
-    // Check level must be 4 for zerocoin checks
-    if (gArgs.IsArgSet("-checklevel"))
-        return UIError(strprintf(_("Error: Unsupported argument %s found. Checklevel must be level 4."), "-checklevel"));
-    // Exit early if -masternode=1 and -listen=0
-    if (gArgs.GetBoolArg("-masternode", DEFAULT_MASTERNODE) && !gArgs.GetBoolArg("-listen", DEFAULT_LISTEN))
-        return UIError(strprintf(_("Error: %s must be true if %s is set."), "-listen", "-masternode"));
     if (gArgs.GetBoolArg("-benchmark", false))
         UIWarning(strprintf(_("Warning: Unsupported argument %s ignored, use %s"), "-benchmark", "-debug=bench."));
 
@@ -1199,6 +1240,9 @@ bool AppInitParameterInteraction()
         return false;
 #endif // ENABLE_WALLET
 
+    if (gArgs.GetBoolArg("-pqtransport", false))
+        LogPrintf("Experimental encrypted transport required on all connections. Plaintext peers will be unreachable. Ordinary peer identity is unauthenticated.\n");
+
     fIsBareMultisigStd = gArgs.GetBoolArg("-permitbaremultisig", DEFAULT_PERMIT_BAREMULTISIG);
     nMaxDatacarrierBytes = gArgs.GetArg("-datacarriersize", nMaxDatacarrierBytes);
 
@@ -1220,7 +1264,7 @@ bool AppInitParameterInteraction()
 
 static bool LockDataDirectory(bool probeOnly)
 {
-    // Make sure only a single CTEAM process is using the data directory.
+    // Make sure only a single OrganicLife process is using the data directory.
     fs::path datadir = GetDataDir();
     if (!DirIsWritable(datadir)) {
         return UIError(strprintf(_("Cannot write to data directory '%s'; check permissions."), datadir.string()));
@@ -1235,10 +1279,7 @@ bool AppInitSanityChecks()
 {
     // ********************************************************* Step 4: sanity checks
 
-    // Initialize elliptic curve code
     RandomInit();
-    ECC_Start();
-    globalVerifyHandle.reset(new ECCVerifyHandle());
 
     // Sanity check
     if (!InitSanityCheck())
@@ -1291,18 +1332,51 @@ bool AppInitMain()
             gArgs.GetArg("-datadir", ""), fs::current_path().string());
     }
 
+    assert(!pqOperator);
+    if (gArgs.HasRejectedCommandLineSecret())
+        return UIError(_("PQ operator inline credentials must be supplied in the config file, never on the command line."));
+    if (gArgs.IsArgSet("-pqoperatorcredentials") || gArgs.IsArgSet("-pqoperatorconfig") || gArgs.IsArgSet("-pqoperatorid")) {
+        if (gArgs.IsArgSetOnCommandLine("-pqoperatorconfig"))
+            return UIError(_("PQ operator inline credentials must be supplied in the config file, never on the command line."));
+        const auto credential_dirs = gArgs.GetArgs("-pqoperatorcredentials");
+        const auto inline_configs = gArgs.GetArgs("-pqoperatorconfig");
+        const auto ids = gArgs.GetArgs("-pqoperatorid");
+        if (ids.size() != 1 || (credential_dirs.size() + inline_configs.size()) != 1)
+            return UIError(_("Specify exactly one PQ operator credential source and one pqoperatorid."));
+        const std::string id = gArgs.GetArg("-pqoperatorid", "");
+        if (id.size() != 64 || !IsHex(id) || uint256S(id).IsNull())
+            return UIError(_("PQ operator registration must be 64 hexadecimal characters and nonzero."));
+#ifdef ENABLE_WALLET
+        if (!gArgs.GetBoolArg("-disablewallet", false))
+            return UIError(_("PQ operator credentials require -disablewallet; use a separate controller wallet."));
+#endif
+        std::string reason;
+        if (!inline_configs.empty()) {
+            if (!pqwallet::IsPrivateOperatorConfigFile(gArgs.ConfigFilePath(), gArgs.ConfigFileContents()))
+                return UIError(_("PQ operator inline credentials require a private owner-only config file."));
+            pqOperator = pqmnauth::LocalOperator::LoadConfig(inline_configs.front(), Params(), uint256S(id), reason);
+        } else
+            pqOperator = pqmnauth::LocalOperator::Load(credential_dirs.front(), Params(), uint256S(id), reason);
+        if (!pqOperator) return UIError(reason);
+    }
+
+    // Durable finalized-anchor store (never reset by reindex) and the pinned
+    // test-chain bootstrap checkpoint. Failure here fails startup closed.
+    assert(!pqAnchorStore);
+    {
+        std::string reason;
+        pqAnchorStore = pqanchor::Store::Open(GetDataDir(), reason);
+        if (!pqAnchorStore) return UIError(reason);
+        if (!pqanchor::InitBootstrap(Params(), reason)) return UIError(reason);
+        if (!pqanchor::InitRecovery(Params(), reason)) return UIError(reason);
+    }
+
     InitSignatureCache();
 
     LogPrintf("Using %u threads for script verification\n", nScriptCheckThreads);
     if (nScriptCheckThreads) {
         for (int i = 0; i < nScriptCheckThreads - 1; i++)
             threadGroup.create_thread(&ThreadScriptCheck);
-    }
-
-    if (gArgs.IsArgSet("-sporkkey")) // spork priv key
-    {
-        if (!sporkManager.SetPrivKey(gArgs.GetArg("-sporkkey", "")))
-            return UIError(_("Unable to sign spork message, wrong key?"));
     }
 
     // Start the lightweight task scheduler thread
@@ -1315,9 +1389,6 @@ bool AppInitMain()
     }, 60000);
 
     GetMainSignals().RegisterBackgroundSignalScheduler(scheduler);
-
-    // Initialize Sapling circuit parameters
-    LoadSaplingParams();
 
     /* Register RPC commands regardless of -server setting so they will be
      * available in the GUI RPC console even if external calls are disabled.
@@ -1338,27 +1409,24 @@ bool AppInitMain()
             return UIError(_("Unable to start HTTP server. See debug log for details."));
     }
 
-    if (gArgs.GetBoolArg("-resync", false)) {
+    const bool resync = gArgs.GetBoolArg("-resync", false);
+    if (resync) {
         uiInterface.InitMessage(_("Preparing for resync..."));
-        // Delete the local blockchain folders to force a resync from scratch to get a consistent blockchain-state
-        fs::path blocksDir = GetBlocksDir();
-        fs::path chainstateDir = GetDataDir() / "chainstate";
-        fs::path sporksDir = GetDataDir() / "sporks";
-        fs::path zerocoinDir = GetDataDir() / "zerocoin";
-        fs::path evoDir = GetDataDir() / "evodb";
-
-        LogPrintf("Deleting blockchain folders blocks, chainstate, sporks, zerocoin and evodb\n");
-        std::vector<fs::path> removeDirs{blocksDir, chainstateDir, sporksDir, zerocoinDir, evoDir};
-        // We delete in 5 individual steps in case one of the folder is missing already
-        try {
-            for (const auto& dir : removeDirs) {
-                if (fs::exists(dir)) {
-                    fs::remove_all(dir);
-                    LogPrintf("-resync: folder deleted: %s\n", dir.string().c_str());
-                }
+        // Startup must prove finalized ancestry before accepting network blocks.
+        // Never discard its source history or treat an unreadable tip as empty.
+        if (!pqAnchorStore->IsEmpty()) {
+            pqanchor::Record anchor;
+            if (!pqAnchorStore->Tip(anchor)) {
+                return UIError(_("Cannot read the finalized anchor. Resync stopped before deleting any blocks."));
             }
-        } catch (const fs::filesystem_error& error) {
-            LogPrintf("Failed to delete blockchain folders %s\n", error.what());
+            LogPrintf("-resync: retaining block files to replay finalized anchor at height %d\n", anchor.height);
+        } else {
+            try {
+                fs::remove_all(GetBlocksDir());
+                fs::create_directories(GetBlocksDir());
+            } catch (const fs::filesystem_error& error) {
+                return UIError(strprintf(_("Failed to reset block files for resync: %s"), error.what()));
+            }
         }
     }
 
@@ -1391,7 +1459,7 @@ bool AppInitMain()
     }
 
     // format user agent, check total size
-    strSubVersion = FormatSubVersion(CLIENT_NAME, CLIENT_VERSION, uacomments);
+    strSubVersion = FormatSubVersion(CLIENT_NAME, CLIENT_DISPLAY_VERSION, uacomments);
     if (strSubVersion.size() > MAX_SUBVERSION_LENGTH) {
         return UIError(strprintf(_("Total length of network version string (%i) exceeds maximum length (%i). Reduce the number or size of %s."),
             strSubVersion.size(), MAX_SUBVERSION_LENGTH, "-uacomment"));
@@ -1507,11 +1575,10 @@ bool AppInitMain()
     }
 #endif
 
-    InitTierTwoInterfaces();
-
     // ********************************************************* Step 7: load block chain
 
-    fReindex = gArgs.GetBoolArg("-reindex", false);
+    // Reset the block index, chainstate and EvoDB together, also with -blocksdir.
+    fReindex = resync || gArgs.GetBoolArg("-reindex", false);
     bool fReindexChainState = gArgs.GetBoolArg("-reindex-chainstate", false);
 
     // cache size calculations
@@ -1553,15 +1620,10 @@ bool AppInitMain()
                 // potentially wipe/reopen it (avoid self-deadlocking on the LOCK file).
                 pblocktree.reset();
                 pblocktree.reset(new CBlockTreeDB(nBlockTreeDBCache, false, fReset));
-
-                //CTEAM specific: zerocoin and spork DB's
-                zerocoinDB.reset();
-                zerocoinDB.reset(new CZerocoinDB(0, false, fReindex));
-                pSporkDB.reset();
-                pSporkDB.reset(new CSporkDB(0, false, false));
-                accumulatorCache.reset(new AccumulatorCache(zerocoinDB.get()));
-
-                InitTierTwoPreChainLoad(fReindex);
+                governanceVoteIndex.reset();
+                evoDb.reset();
+                evoDb.reset(new CEvoDB(64 << 20, false, fReset || fReindexChainState));
+                governanceVoteIndex.reset(new CGovernanceVoteIndex(*evoDb));
 
                 if (fReset) {
                     pblocktree->WriteReindexing(true);
@@ -1569,10 +1631,6 @@ bool AppInitMain()
 
                 // End loop if shutdown was requested
                 if (ShutdownRequested()) break;
-
-                // CTEAM: load previous sessions sporks if we have them.
-                uiInterface.InitMessage(_("Loading sporks..."));
-                sporkManager.LoadSporksFromDB();
 
                 // LoadBlockIndex will load fTxIndex from the db, or set it if
                 // we're reindexing. It will also load fHavePruned if we've
@@ -1624,15 +1682,17 @@ bool AppInitMain()
                 }
 
                 // ReplayBlocks is a no-op if we cleared the coinsviewdb with -reindex or -reindex-chainstate
-                if (!ReplayBlocks(chainparams, pcoinsdbview.get())) {
+                bool requiresReindex{false};
+                if (!ReplayBlocks(chainparams, pcoinsdbview.get(), requiresReindex)) {
+                    if (requiresReindex)
+                        return UIError(_("Inconsistent block databases. Please restart with -reindex to rebuild; no automatic rebuild was attempted."));
                     strLoadError = strprintf(_("Unable to replay blocks. You will need to rebuild the database using %s."), "-reindex");
                     break;
                 }
 
+                governanceVoteIndex->LoadProposals();
                 // The on-disk coinsdb is now in a good state, create the cache
                 pcoinsTip.reset(new CCoinsViewCache(pcoinscatcher.get()));
-
-                InitTierTwoPostCoinsCacheLoad(&scheduler);
 
                 bool is_coinsview_empty = fReset || fReindexChainState || pcoinsTip->GetBestBlock().IsNull();
                 if (!is_coinsview_empty) {
@@ -1668,33 +1728,20 @@ bool AppInitMain()
                 }
 
                 if (Params().NetworkIDString() == CBaseChainParams::MAIN) {
-                    // Prune zerocoin invalid outs if they were improperly stored in the coins database
-                    int chainHeight = chainActive.Height();
-                    bool fZerocoinActive = chainHeight > 0 && consensus.NetworkUpgradeActive(chainHeight, Consensus::UPGRADE_ZC);
-
-                    uiInterface.InitMessage(_("Loading/Pruning invalid outputs..."));
-                    if (fZerocoinActive) {
-                        if (!pcoinsTip->PruneInvalidEntries()) {
-                            strLoadError = _("System error while flushing the chainstate after pruning invalid entries. Possible corrupt database.");
-                            break;
-                        }
-                        MoneySupply.Update(pcoinsTip->GetTotalAmount(), chainHeight);
-                        // No need to keep the invalid outs in memory. Clear the map 100 blocks after the last invalid UTXO
-                        if (chainHeight > consensus.height_last_invalid_UTXO + 100) {
-                            invalid_out::setInvalidOutPoints.clear();
-                        }
-                    } else {
-                        // Populate list of invalid/fraudulent outpoints that are banned from the chain
-                        // They will not be added to coins view
-                        invalid_out::LoadOutpoints();
-                    }
+                    // Populate list of invalid/fraudulent outpoints that are banned from the chain
+                    // They will not be added to coins view
+                    uiInterface.InitMessage(_("Loading invalid outputs..."));
+                    invalid_out::LoadOutpoints();
                 }
 
                 if (!is_coinsview_empty) {
                     uiInterface.InitMessage(_("Verifying blocks..."));
                     CBlockIndex *tip = chainActive.Tip();
                     RPCNotifyBlockChange(true, tip);
-                    if (tip && tip->nTime > GetAdjustedTime() + 2 * 60 * 60) {
+                    const auto& consensus = Params().GetConsensus();
+                    const bool scheduledGenesis = tip && tip->nHeight == 0 && consensus.nLaunchTime > 0 &&
+                        tip->GetBlockHash() == consensus.hashGenesisBlock;
+                    if (tip && !scheduledGenesis && tip->nTime > GetAdjustedTime() + 2 * 60 * 60) {
                         strLoadError = _("The block database contains a block which appears to be from the future. "
                                          "This may be due to your computer's date and time being set incorrectly. "
                                          "Only rebuild the block database if you are sure that your computer's date and time are correct");
@@ -1842,26 +1889,6 @@ bool AppInitMain()
     }
 
 
-    // ********************************************************* Step 10: setup layer 2 data
-
-    bool load_cache_files = !(fReindex || fReindexChainState);
-    {
-        LOCK(cs_main);
-        // was blocks/chainstate deleted?
-        if (chainActive.Tip() == nullptr) {
-            load_cache_files = false;
-        }
-    }
-
-    LoadTierTwo(chain_active_height, load_cache_files);
-    RegisterTierTwoValidationInterface();
-
-    // set the mode of budget voting for this node
-    SetBudgetFinMode(gArgs.GetArg("-budgetvotemode", "auto"));
-
-    // Start tier two threads and jobs
-    StartTierTwoThreadsAndScheduleJobs(threadGroup, scheduler);
-
     if (ShutdownRequested()) {
         LogPrintf("Shutdown requested. Exiting.\n");
         return false;
@@ -1951,6 +1978,15 @@ bool AppInitMain()
         return false;
     }
 
+    // PQ finality runtime: automatic on mainnet, configured on existing test chains.
+    // It never gates ordinary PoS production. Stopped before credential or
+    // EvoDB teardown in Shutdown().
+    {
+        std::string reason;
+        if (!pqfinality::Manager::Get().Start(reason) && !reason.empty())
+            LogPrintf("pqfinality: not started: %s\n", reason);
+    }
+
 #ifdef ENABLE_WALLET
     // Generate coins in the background (disabled on mainnet. use only wallet 0)
     if (!vpwallets.empty())
@@ -1969,9 +2005,6 @@ bool AppInitMain()
         }
     }
 #endif
-
-    // Enable active MN
-    if (!InitActiveMN()) return false;
 
     // ********************************************************* Step 12: finished
 

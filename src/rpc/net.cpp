@@ -1,17 +1,23 @@
 // Copyright (c) 2009-2015 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "rpc/server.h"
 
 #include "clientversion.h"
+#include "evo/pqmnauth.h"
+#include "init.h"
+#include "pqaddress.h"
 #include "net.h"
 #include "netbase.h"
 #include "net_processing.h"
 #include "optional.h"
+#include "pqanchors.h"
+#include "pqfinality.h"
+#include "pqservice.h"
 #include "protocol.h"
 #include "sync.h"
 #include "timedata.h"
@@ -21,8 +27,183 @@
 #include "validation.h"
 #include "warnings.h"
 
+#include <algorithm>
+#include <map>
+
 #include <univalue.h>
 
+
+UniValue getpqfinalityinfo(const JSONRPCRequest& request)
+{
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("getpqfinalityinfo\n"
+            "Report the local PQ finality runtime state. A merely configured bootstrap or node is never\n"
+            "reported as operational: \"validated\" is false until the pinned checkpoint verifies against\n"
+            "the active chain. The voting round is runtime progress, not proof of a signature.\n"
+            "Result:\n"
+            "  configured       (boolean) pinned bootstrap checkpoint present (test chains only)\n"
+            "  validated        (boolean) checkpoint verified against the active chain\n"
+            "  anchor_height    (numeric) highest locally finalized height\n"
+            "  anchor_hash      (string)  block hash finalized at anchor_height\n"
+            "  committee_size   (numeric) committee size at the anchor\n"
+            "  voting_height    (numeric) next height the runtime votes on\n"
+            "  voting_round     (numeric) current runtime round at voting_height\n"
+            "  locked           (boolean) this identity holds a journaled lock at voting_height\n"
+            "  locked_value     (string)  locked block hash, if locked\n"
+            "  member           (boolean) the local operator is in the voting committee\n");
+    if (!Params().SupportsPQ())
+        throw JSONRPCError(RPC_MISC_ERROR, "PQ finality is not active on this network");
+    bool configured, validated, hasLock, isMember;
+    uint32_t anchorHeight, committeeSize, votingHeight, votingRound;
+    uint256 anchorHash, lockedValue;
+    pqfinality::Manager::Get().GetStatus(configured, validated, anchorHeight, anchorHash, committeeSize,
+                                         votingHeight, votingRound, hasLock, lockedValue, isMember);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("configured", configured);
+    result.pushKV("validated", validated);
+    result.pushKV("anchor_height", uint64_t(anchorHeight));
+    result.pushKV("anchor_hash", anchorHash.GetHex());
+    result.pushKV("committee_size", uint64_t(committeeSize));
+    result.pushKV("voting_height", uint64_t(votingHeight));
+    result.pushKV("voting_round", uint64_t(votingRound));
+    result.pushKV("locked", hasLock);
+    result.pushKV("locked_value", lockedValue.GetHex());
+    result.pushKV("member", isMember);
+    return result;
+}
+
+UniValue initpqjournal(const JSONRPCRequest& request)
+{
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("initpqjournal\n"
+            "Initialize this configured walletless operator's finality journal for FIRST USE only.\n"
+            "Initialize before finality voting, then restart. Testnet also needs its approved checkpoint. Existing or partial\n"
+            "state is never overwritten. Do not use after losing signing history or restoring an old\n"
+            "backup: rotate the operator key through the controller instead. Returns true.\n");
+    LOCK(cs_main);
+    const auto* local = GetPQOperator();
+    if (!local || !evoDb || !pq::MasternodesActive(Params(), chainActive.Height()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Requires a configured walletless operator on an active test chain");
+    if (pqanchor::GetBootstrap())
+        throw JSONRPCError(RPC_MISC_ERROR, "Initialize before configuring -pqbootstrap");
+    pqmn::Index index(*evoDb, Params());
+    pqmn::Record record;
+    if (!index.MatchesChainTip(chainActive.Tip()) || !index.Get(local->Registration(), record) ||
+        record.revoked || record.operatorKey != local->PublicKey() ||
+        !record.MatureAt(chainActive.Height(), Params().GetConsensus().MasternodeCollateralMinConf()))
+        throw JSONRPCError(RPC_MISC_ERROR, "Requires a current mature operator registration");
+    std::string reason;
+    if (!pqjournal::Journal::Initialize(GetDataDir(), Params().GetConsensus().hashGenesisBlock,
+                                      local->Registration(), local->PublicKey(), reason))
+        throw JSONRPCError(RPC_MISC_ERROR, reason);
+    return true;
+}
+
+UniValue getpqoperatorinfo(const JSONRPCRequest& request)
+{
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("getpqoperatorinfo\nReturns the local operator credential identity and, when the\n"
+                                 "finality runtime runs, its journaled voting state. Credential presence is pending status,\n"
+                                 "never service readiness, authentication or finality authority. No secrets are returned.\n"
+                                 "Result: configured (boolean), registration (hex), publickey (ML-DSA-44 hex),\n"
+                                 "journal_available (boolean, when a bootstrap is configured), journal_finalized_height\n"
+                                 "(numeric), journal_voted_height (highest retained vote, zero if none),\n"
+                                 "journal_locked (boolean).");
+    LOCK(cs_main);
+    UniValue result(UniValue::VOBJ);
+    const auto* pending = GetPQOperator();
+    result.pushKV("configured", pending != nullptr);
+    if (pending) {
+        result.pushKV("registration", pending->Registration().GetHex());
+        result.pushKV("publickey", HexStr(pending->PublicKey()));
+    }
+    if ((pqanchor::UsesAutomaticBootstrap(Params()) || pqanchor::GetBootstrap()) && pending) {
+        // Narrowly typed journal introspection only; no key material.
+        LOCK(cs_main);
+        // Journal state is exposed through the finality status aggregate.
+        bool configured, validated, hasLock, isMember;
+        uint32_t anchorHeight, committeeSize, votingHeight, votingRound;
+        uint256 anchorHash, lockedValue;
+        pqfinality::Manager::Get().GetStatus(configured, validated, anchorHeight, anchorHash,
+                                             committeeSize, votingHeight, votingRound, hasLock,
+                                             lockedValue, isMember);
+        uint32_t finalized, voted, round;
+        const bool available = pqfinality::Manager::Get().GetJournalProgress(finalized, voted, round);
+        result.pushKV("journal_available", available);
+        result.pushKV("journal_finalized_height", uint64_t(finalized));
+        result.pushKV("journal_voted_height", uint64_t(voted));
+        result.pushKV("journal_voting_round", uint64_t(round));
+        result.pushKV("journal_locked", hasLock);
+    }
+    return result;
+}
+
+UniValue listpqmasternodes(const JSONRPCRequest& request)
+{
+    if (request.fHelp || !request.params.empty())
+        throw std::runtime_error("listpqmasternodes\nList the current confirmed PQ registry.\n"
+            "Works without a wallet. Sequence is a decimal string. Registration does not imply service, rewards or finality.\n");
+    LOCK(cs_main);
+    if (!pq::MasternodesActive(Params(), chainActive.Height() + 1) || !evoDb)
+        throw JSONRPCError(RPC_MISC_ERROR, "PQ masternodes are not active on this network");
+    UniValue result(UniValue::VARR);
+    try {
+        pqmn::Index index(*evoDb, Params());
+        if (!index.MatchesChainTip(chainActive.Tip())) throw std::runtime_error("stale registry");
+        // Service evidence over the consensus window (deterministic, from
+        // in-block certificates; absent certificates waive only service evidence).
+        const int height = chainActive.Height();
+        const uint32_t nextHeight = uint32_t(height) + 1;
+        const uint32_t window = uint32_t(Params().GetConsensus().nPQServiceWindow);
+        std::map<uint256, uint32_t> lastCert;
+        bool anyCert = false;
+        pqanchor::SignersInWindow(*evoDb, Params(), uint32_t(height), window, lastCert, anyCert);
+        const auto records = index.List();
+        const bool anyHeartbeat = std::any_of(records.begin(), records.end(), [&](const auto& entry) {
+            return pqservice::Recent(entry.second, nextHeight, Params());
+        });
+        for (const auto& entry : records) {
+            const auto& record = entry.second;
+            UniValue item(UniValue::VOBJ);
+            item.pushKV("registration", entry.first.GetHex());
+            item.pushKV("collateral_txid", record.collateral.hash.GetHex());
+            item.pushKV("collateral_vout", static_cast<uint64_t>(record.collateral.n));
+            item.pushKV("owner_publickey", HexStr(record.owner));
+            item.pushKV("operator_publickey", HexStr(record.operatorKey));
+            item.pushKV("payout_address", pq::EncodeAddress(record.payout, Params().NetworkIDString()));
+            item.pushKV("operator_reward", record.operatorReward);
+            item.pushKV("operator_payout_address", record.operatorPayout == pq::KeyID{} ? "" :
+                        pq::EncodeAddress(record.operatorPayout, Params().NetworkIDString()));
+            item.pushKV("service", record.service == CService() ? "" : record.service.ToString());
+            item.pushKV("sequence", std::to_string(record.sequence));
+            item.pushKV("registered_height", static_cast<uint64_t>(record.registeredHeight));
+            item.pushKV("collateral_height", static_cast<uint64_t>(record.collateralHeight));
+            item.pushKV("last_paid_height", static_cast<uint64_t>(record.lastPaidHeight));
+            item.pushKV("revived_height", static_cast<uint64_t>(record.revivedHeight));
+            item.pushKV("last_heartbeat_height", static_cast<uint64_t>(record.lastHeartbeatHeight));
+            item.pushKV("revoked", record.revoked);
+            // A finality stall waives service evidence, not revocation,
+            // collateral maturity or the requirement for a service endpoint.
+            const bool inGrace = record.registeredHeight != 0 &&
+                nextHeight >= record.registeredHeight &&
+                nextHeight - record.registeredHeight <= window;
+            const bool signedRecent = lastCert.count(entry.first) != 0;
+            const bool configured = !record.revoked && record.service != CService() &&
+                record.MatureAt(nextHeight, Params().GetConsensus().MasternodeCollateralMinConf());
+            const bool eligible = pqservice::Active(Params(), nextHeight) ?
+                pqservice::Eligible(record, nextHeight, Params(), anyHeartbeat) :
+                (!pqanchor::GetBootstrap() || !anyCert || inGrace || signedRecent);
+            item.pushKV("eligible", configured && eligible);
+            const auto cert = lastCert.find(entry.first);
+            item.pushKV("last_cert_height", cert == lastCert.end() ? NullUniValue :
+                        UniValue(uint64_t(cert->second)));
+            result.push_back(item);
+        }
+    } catch (const std::exception&) {
+        throw JSONRPCError(RPC_DATABASE_ERROR, "PQ masternode registry is unavailable or not current");
+    }
+    return result;
+}
 
 UniValue getconnectioncount(const JSONRPCRequest& request)
 {
@@ -141,6 +322,7 @@ UniValue getpeerinfo(const JSONRPCRequest& request)
         if (stats.m_mapped_as != 0) {
             obj.pushKV("mapped_as", uint64_t(stats.m_mapped_as));
         }
+        obj.pushKV("pq_encrypted", stats.pqEncrypted);
         obj.pushKV("services", strprintf("%016x", stats.nServices));
         obj.pushKV("lastsend", stats.nLastSend);
         obj.pushKV("lastrecv", stats.nLastRecv);
@@ -171,6 +353,7 @@ UniValue getpeerinfo(const JSONRPCRequest& request)
             obj.pushKV("inflight", heights);
             obj.pushKV("addr_processed", statestats.m_addr_processed);
             obj.pushKV("addr_rate_limited", statestats.m_addr_rate_limited);
+            obj.pushKV("pq_registration", statestats.pq_registration.IsNull() ? "" : statestats.pq_registration.GetHex());
         }
         obj.pushKV("whitelisted", stats.fWhitelisted);
 
@@ -471,7 +654,7 @@ UniValue getnetworkinfo(const JSONRPCRequest& request)
 
     LOCK(cs_main);
     UniValue obj(UniValue::VOBJ);
-    obj.pushKV("version", CLIENT_VERSION);
+    obj.pushKV("version", CLIENT_DISPLAY_VERSION);
     obj.pushKV("subversion",    strSubVersion);
     obj.pushKV("protocolversion", PROTOCOL_VERSION);
     if (g_connman)
@@ -762,6 +945,10 @@ static const CRPCCommand commands[] =
     { "network",            "getconnectioncount",     &getconnectioncount,     true,  {} },
     { "network",            "getnettotals",           &getnettotals,           true,  {} },
     { "network",            "getnetworkinfo",         &getnetworkinfo,         true,  {} },
+    { "network",            "getpqoperatorinfo",       &getpqoperatorinfo,       true,  {} },
+    { "network",            "initpqjournal",           &initpqjournal,           true,  {} },
+    { "network",            "getpqfinalityinfo",       &getpqfinalityinfo,       true,  {} },
+    { "network",            "listpqmasternodes",       &listpqmasternodes,       true,  {} },
     { "network",            "getnodeaddresses",       &getnodeaddresses,       true,  {"count"} },
     { "network",            "getpeerinfo",            &getpeerinfo,            true,  {} },
     { "network",            "getforkguardstatus",     &getforkguardstatus,     true,  {} },
@@ -777,6 +964,8 @@ static const CRPCCommand commands[] =
 
 void RegisterNetRPCCommands(CRPCTable &tableRPC)
 {
-    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
-        tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
+    for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++) {
+        if (std::string(commands[vcidx].name) != "getforkguardstatus")
+            tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
+    }
 }

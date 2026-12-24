@@ -5,6 +5,7 @@
 #include "qt/settings/exportcsv.h"
 #include "qt/settings/forms/ui_exportcsv.h"
 
+#include "addresstablemodel.h"
 #include "csvmodelwriter.h"
 #include "guiinterface.h"
 #include "guiutil.h"
@@ -13,7 +14,7 @@
 
 #include <QFile>
 
-SettingsExportCSV::SettingsExportCSV(PIVXGUI* _window, QWidget *parent) :
+SettingsExportCSV::SettingsExportCSV(OrganicLifeGUI* _window, QWidget *parent) :
     PWidget(_window, parent),
     ui(new Ui::SettingsExportCSV)
 {
@@ -162,6 +163,7 @@ void SettingsExportCSV::exportAddrs(const QString& filename)
     bool fExport = false;
     if (walletModel) {
 
+        walletModel->getAddressTableModel()->refreshPQ();
         if (!addressFilter) {
             addressFilter = new QSortFilterProxyModel(this);
             addressFilter->setSourceModel(walletModel->getAddressTableModel());

@@ -29,6 +29,8 @@ public:
     ~MasterNodeWizardDialog() override;
     void showEvent(QShowEvent *event) override;
     QString translate(const char *msg) override { return tr(msg); }
+    QString alias() const;
+    QString service() const;
 
     QString returnStr = "";
     bool isOk = false;
@@ -48,6 +50,7 @@ private:
     WalletModel* walletModel{nullptr};
     MNModel* mnModel{nullptr};
     bool createMN();
+    bool createMNInternal();
     void inform(const QString& text);
 };
 

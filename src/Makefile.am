@@ -27,6 +27,9 @@ BITCOIN_INCLUDES += -I$(srcdir)/secp256k1/include
 BITCOIN_INCLUDES += -I$(srcdir)/chiabls/src
 BITCOIN_INCLUDES += -I$(srcdir)/chiabls/contrib/relic/include
 BITCOIN_INCLUDES += -I$(builddir)/chiabls/contrib/relic/include
+if ENABLE_PQ_SHIELDED_EXPERIMENT
+BITCOIN_INCLUDES += -I$(top_srcdir)/contrib/pq-shielded-prototype/include
+endif
 BITCOIN_INCLUDES += $(UNIVALUE_CFLAGS)
 
 LIBBITCOIN_SERVER=libbitcoin_server.a
@@ -34,15 +37,19 @@ LIBBITCOIN_COMMON=libbitcoin_common.a
 LIBBITCOIN_CLI=libbitcoin_cli.a
 LIBBITCOIN_UTIL=libbitcoin_util.a
 LIBBITCOIN_CRYPTO=crypto/libbitcoin_crypto.a
-LIBBITCOIN_ZEROCOIN=libzerocoin/libbitcoin_zerocoin.a
 LIBBITCOINQT=qt/libbitcoinqt.a
 LIBSECP256K1=secp256k1/libsecp256k1.la
 LIBSAPLING=libsapling.a
 LIBCHIABLS=chiabls/libchiabls.la
-if HAVE_RUST_TARGET
-LIBRUSTZCASH=$(top_builddir)/target/$(RUST_TARGET)/release/librustzcash.a
+if ENABLE_PQ_SHIELDED_EXPERIMENT
+RUST_LIB_NAME=librustzcash_pqsh.a
 else
-LIBRUSTZCASH=$(top_builddir)/target/release/librustzcash.a
+RUST_LIB_NAME=librustzcash.a
+endif
+if HAVE_RUST_TARGET
+LIBRUSTZCASH=$(top_builddir)/target/$(RUST_TARGET)/release/$(RUST_LIB_NAME)
+else
+LIBRUSTZCASH=$(top_builddir)/target/release/$(RUST_LIB_NAME)
 endif
 
 if ENABLE_ZMQ
@@ -62,6 +69,12 @@ BUILT_SOURCES = $(RELIC_CONF_H)
 
 RUST_ENV_VARS = RUSTC="$(RUSTC)" CARGO_TARGET_DIR="$(top_builddir)/target" TERM=dumb
 RUST_BUILD_OPTS = --release
+if ENABLE_PQ_SHIELDED_EXPERIMENT
+RUST_MANIFEST = $(top_srcdir)/contrib/pq-shielded-prototype/node/Cargo.toml
+RUST_BUILD_OPTS += --locked
+else
+RUST_MANIFEST = $(top_srcdir)/Cargo.toml
+endif
 if HAVE_RUST_TARGET
 RUST_BUILD_OPTS += --target $(RUST_TARGET)
 endif
@@ -87,10 +100,18 @@ $(CARGO_CONFIGURED): $(top_srcdir)/.cargo/config.offline
 	$(AM_V_at)touch $@
 endif
 
-cargo-build: $(CARGO_CONFIGURED)
-	$(RUST_ENV_VARS) $(CARGO) build $(RUST_BUILD_OPTS) --manifest-path $(top_srcdir)/Cargo.toml
+# Cargo performs its own dependency discovery. Run it as the archive's
+# recipe so make refreshes the archive timestamp before deciding to relink.
+cargo-build: $(LIBRUSTZCASH)
 
-$(LIBRUSTZCASH): cargo-build
+# The daemon uses only the PQ ABI. The Qt and legacy test integration
+# still needs the old compatibility archive.
+LIBPQRUST = $(dir $(LIBRUSTZCASH))libpq_shielded_stark_benchmark.a
+$(LIBPQRUST): $(CARGO_CONFIGURED) FORCE
+	$(RUST_ENV_VARS) $(CARGO) build --lib $(RUST_BUILD_OPTS) --manifest-path $(top_srcdir)/contrib/pq-shielded-prototype/Cargo.toml
+
+$(LIBRUSTZCASH): $(CARGO_CONFIGURED) FORCE
+	$(RUST_ENV_VARS) $(CARGO) build $(RUST_BUILD_OPTS) --manifest-path $(RUST_MANIFEST)
 
 $(LIBSECP256K1): $(wildcard secp256k1/src/*.h) $(wildcard secp256k1/src/*.c) $(wildcard secp256k1/include/*)
 	$(AM_V_at)$(MAKE) $(AM_MAKEFLAGS) -C $(@D) $(@F)
@@ -108,7 +129,6 @@ EXTRA_LIBRARIES += \
   $(LIBBITCOIN_CRYPTO) \
   $(LIBBITCOIN_UTIL) \
   $(LIBBITCOIN_COMMON) \
-  $(LIBBITCOIN_ZEROCOIN) \
   $(LIBBITCOIN_SERVER) \
   $(LIBBITCOIN_CLI) \
   $(LIBBITCOIN_WALLET) \
@@ -185,7 +205,7 @@ BITCOIN_CORE_H = \
   consensus/merkle.h \
   consensus/validation.h \
   consensus/tx_verify.h \
-  consensus/zerocoin_verify.h \
+  consensus/legacy_commitment.h \
   consensus/params.h \
   consensus/upgrades.h \
   primitives/block.h \
@@ -200,6 +220,8 @@ BITCOIN_CORE_H = \
   evo/mnauth.h \
   evo/evonotificationinterface.h \
   evo/governancevoteindex.h \
+  evo/pqmasternode.h \
+  evo/pqmnauth.h \
   evo/governancevotetx.h \
   evo/providertx.h \
   evo/specialtx_validation.h \
@@ -241,7 +263,6 @@ BITCOIN_CORE_H = \
   dbwrapper.h \
   limitedmap.h \
   logging.h \
-  legacy/validation_zerocoin_legacy.h \
   sapling/sapling_validation.h \
   budget/budgetdb.h \
   budget/budgetmanager.h \
@@ -254,10 +275,8 @@ BITCOIN_CORE_H = \
   budget/budgetvoteutil.h \
   mapport.h \
   memusage.h \
-  masternode.h \
   masternode-payments.h \
   masternode-sync.h \
-  masternodeman.h \
   masternodeconfig.h \
   merkleblock.h \
   messagesigner.h \
@@ -329,6 +348,7 @@ BITCOIN_CORE_H = \
   unordered_lru_cache.h \
   util/asmap.h \
   util/blockstatecatcher.h \
+  util/defaultconfig.h \
   util/system.h \
   util/macros.h \
   util/string.h \
@@ -351,7 +371,6 @@ BITCOIN_CORE_H = \
   wallet/walletdb.h \
   wallet/walletutil.h \
   warnings.h \
-  zpiv/zpos.h \
   zmq/zmqabstractnotifier.h \
   zmq/zmqconfig.h \
   zmq/zmqnotificationinterface.h \
@@ -363,33 +382,71 @@ obj/build.h: FORCE
 	  "$(abs_top_srcdir)"
 libbitcoin_util_a-clientversion.$(OBJEXT): obj/build.h
 
-# server: shared between pivxd and pivx-qt
+# server: shared between cteamd and cteam-qt
 libbitcoin_server_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(MINIUPNPC_CPPFLAGS) $(NATPMP_CPPFLAGS) $(EVENT_CFLAGS) $(EVENT_PTHREADS_CFLAGS)
 libbitcoin_server_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 libbitcoin_server_a_DEPENDENCIES = $(BLS_LIBS) $(RELIC_CONF_H)
-libbitcoin_server_a_SOURCES = \
+pq_server_sources = \
   addrdb.cpp \
   addrman.cpp \
   bloom.cpp \
   blocksignature.cpp \
+  kernel.cpp \
+  legacy/stakemodifier.cpp \
+  stakeinput.cpp \
+  chain.cpp \
+  checkpoints.cpp \
+  consensus/tx_verify.cpp \
+  flatfile.cpp \
+  evo/evodb.cpp \
+  evo/governancevoteindex.cpp \
+  evo/pqmasternode.cpp \
+  evo/pqmnauth.cpp \
+  pqtransport.cpp \
+  pqservice_runtime.cpp \
+  evo/governancevotetx.cpp \
+  evo/specialtx_validation.cpp \
+  httprpc.cpp \
+  httpserver.cpp \
+  init.cpp \
+  dbwrapper.cpp \
+  merkleblock.cpp \
+  blockassembler.cpp \
+  mapport.cpp \
+  miner.cpp \
+  net.cpp \
+  net_processing.cpp \
+  noui.cpp \
+  policy/fees.cpp \
+  policy/policy.cpp \
+  pow.cpp \
+  rest.cpp \
+  rpc/blockchain.cpp \
+  rpc/mining.cpp \
+  rpc/misc.cpp \
+  rpc/net.cpp \
+  rpc/pqgovernance.cpp \
+  rpc/rawtransaction.cpp \
+  rpc/server.cpp \
+  script/sigcache.cpp \
+  script/ismine.cpp \
+  shutdown.cpp \
+  timedata.cpp \
+  torcontrol.cpp \
+  txdb.cpp \
+  txmempool.cpp \
+  validation.cpp \
+  validationinterface.cpp
+libbitcoin_server_a_SOURCES = $(pq_server_sources) \
   bls/bls_ies.cpp \
   bls/bls_worker.cpp \
   bls/bls_wrapper.cpp \
   bls/key_io.cpp \
-  chain.cpp \
-  checkpoints.cpp \
-  consensus/params.cpp \
-  consensus/tx_verify.cpp \
-  flatfile.cpp \
-  consensus/zerocoin_verify.cpp \
   evo/deterministicmns.cpp \
-  evo/evodb.cpp \
   evo/evonotificationinterface.cpp \
-  evo/governancevoteindex.cpp \
-  evo/governancevotetx.cpp \
+  pqtransport.h \
   evo/mnauth.cpp \
   evo/providertx.cpp \
-  evo/specialtx_validation.cpp \
   llmq/quorums.cpp \
   llmq/quorums_blockprocessor.cpp \
   llmq/quorums_chainlocks.cpp \
@@ -405,45 +462,10 @@ libbitcoin_server_a_SOURCES = \
   llmq/quorums_signing_shares.cpp \
   tiertwo/masternode_meta_manager.cpp \
   tiertwo/net_masternodes.cpp \
-  httprpc.cpp \
-  httpserver.cpp \
-  init.cpp \
   tiertwo/init.cpp \
-  dbwrapper.cpp \
-  legacy/validation_zerocoin_legacy.cpp \
   sapling/sapling_validation.cpp \
-  merkleblock.cpp \
-  blockassembler.cpp \
-  mapport.cpp \
-  miner.cpp \
-  net.cpp \
-  net_processing.cpp \
-  noui.cpp \
-  policy/fees.cpp \
-  policy/policy.cpp \
-  pow.cpp \
-  rest.cpp \
-  rpc/blockchain.cpp \
-  rpc/masternode.cpp \
-  rpc/budget.cpp \
-  rpc/mining.cpp \
-  rpc/misc.cpp \
-  rpc/net.cpp \
-  rpc/rawtransaction.cpp \
-  rpc/rpcevo.cpp \
-  rpc/rpcquorums.cpp \
-  rpc/server.cpp \
-  script/sigcache.cpp \
-  script/ismine.cpp \
-  shutdown.cpp \
   sporkdb.cpp \
-  timedata.cpp \
-  torcontrol.cpp \
-  txdb.cpp \
   sapling/sapling_txdb.cpp \
-  txmempool.cpp \
-  validation.cpp \
-  validationinterface.cpp \
   $(BITCOIN_CORE_H) \
   $(LIBSAPLING_H)
 
@@ -456,36 +478,45 @@ libbitcoin_zmq_a_SOURCES = \
   zmq/zmqpublishnotifier.cpp
 endif
 
-# wallet: shared between pivxd and pivx-qt, but only linked
+# wallet: shared between cteamd and cteam-qt, but only linked
 # when wallet enabled
 libbitcoin_wallet_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 libbitcoin_wallet_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
-libbitcoin_wallet_a_SOURCES = \
-  bip38.cpp \
-  interfaces/wallet.cpp \
+pq_wallet_sources = \
   addressbook.cpp \
   crypter.cpp \
-  legacy/stakemodifier.cpp \
-  kernel.cpp \
   wallet/db.cpp \
   wallet/fees.cpp \
   wallet/init.cpp \
-  wallet/rpcdump.cpp \
   wallet/rpcwallet.cpp \
   wallet/hdchain.cpp \
+  wallet/pqshieldedkey.cpp \
+  wallet/pqprover.cpp \
+  wallet/pqwallet.cpp \
+  wallet/pqhd.cpp \
+  wallet/pqhdrestore.cpp \
   wallet/scriptpubkeyman.cpp \
   destination_io.cpp \
   wallet/wallet.cpp \
   wallet/walletdb.cpp \
-  wallet/walletutil.cpp \
-  stakeinput.cpp \
-  zpiv/zpos.cpp \
+  wallet/walletutil.cpp
+libbitcoin_wallet_a_SOURCES = $(pq_wallet_sources) \
+  bip38.cpp \
+  interfaces/wallet.cpp \
+  wallet/rpcdump.cpp \
+  wallet/pqkey.h \
+  wallet/pqhd.h \
+  wallet/pqhdwords.inc \
+  wallet/pqshieldedkey.h \
+  wallet/pqprover.h \
   $(BITCOIN_CORE_H) \
   $(LIBSAPLING_H)
 
 # crypto primitives library
 crypto_libbitcoin_crypto_a_CPPFLAGS = $(AM_CPPFLAGS) $(PIC_FLAGS)
+crypto_libbitcoin_crypto_a_CFLAGS = $(AM_CFLAGS)
 crypto_libbitcoin_crypto_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIC_FLAGS)
+crypto_libbitcoin_crypto_a_CCASFLAGS = $(AM_CCASFLAGS)
 crypto_libbitcoin_crypto_a_SOURCES = \
   crypto/aes.cpp \
   crypto/aes.h \
@@ -510,6 +541,11 @@ crypto_libbitcoin_crypto_a_SOURCES = \
   crypto/sha256.h \
   crypto/sha3.h \
   crypto/sha3.cpp \
+  crypto/pqverifycache.h \
+  crypto/mldsa44.h \
+  crypto/mldsa44.cpp \
+  crypto/mldsa44_config.h \
+  crypto/mldsa44_native.c \
   crypto/sha512.h \
   crypto/siphash.cpp \
   crypto/siphash.h \
@@ -527,87 +563,94 @@ crypto_libbitcoin_crypto_a_SOURCES = \
   crypto/sph_skein.h \
   crypto/sph_types.h
 
-# libzerocoin library
-libzerocoin_libbitcoin_zerocoin_a_CPPFLAGS = $(AM_CPPFLAGS) $(BOOST_CPPFLAGS)
-libzerocoin_libbitcoin_zerocoin_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
-libzerocoin_libbitcoin_zerocoin_a_SOURCES = \
-  libzerocoin/bignum.h \
-  libzerocoin/Coin.h \
-  libzerocoin/CoinRandomnessSchnorrSignature.h \
-  libzerocoin/CoinSpend.h \
-  libzerocoin/Commitment.h \
-  libzerocoin/Denominations.h \
-  libzerocoin/ParamGeneration.h \
-  libzerocoin/Params.h \
-  libzerocoin/SpendType.h \
-  libzerocoin/ZerocoinDefines.h \
-  zpiv/zpivmodule.h \
-  libzerocoin/bignum.cpp \
-  libzerocoin/Coin.cpp \
-  libzerocoin/CoinRandomnessSchnorrSignature.cpp \
-  libzerocoin/CoinSpend.cpp \
-  libzerocoin/Denominations.cpp \
-  libzerocoin/ParamGeneration.cpp \
-  libzerocoin/Params.cpp \
-  zpiv/zpivmodule.cpp
+if ENABLE_MLDSA_SIMD
+# Keep target ISA and config flags scoped to the crypto archive. Global
+# CPPFLAGS/CFLAGS would also be passed to WINDRES when building Windows resources.
+crypto_libbitcoin_crypto_a_CPPFLAGS += $(MLDSA_SIMD_CPPFLAGS)
+crypto_libbitcoin_crypto_a_CFLAGS += $(MLDSA_SIMD_FLAGS)
+crypto_libbitcoin_crypto_a_CXXFLAGS += $(MLDSA_SIMD_FLAGS)
+crypto_libbitcoin_crypto_a_CCASFLAGS += $(MLDSA_SIMD_FLAGS)
+crypto_libbitcoin_crypto_a_SOURCES += crypto/mldsa44_native_asm.S
+endif
 
-# common: shared between pivxd, and pivx-qt and non-server tools
+# common: shared between cteamd, and cteam-qt and non-server tools
 libbitcoin_common_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 libbitcoin_common_a_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
-libbitcoin_common_a_SOURCES = \
-  activemasternode.cpp \
+pq_common_sources = \
   base58.cpp \
-  bip38.cpp \
-  budget/budgetdb.cpp \
   budget/budgetmanager.cpp \
   budget/budgetproposal.cpp \
-  budget/budgetvote.cpp \
-  budget/finalizedbudget.cpp \
-  budget/finalizedbudgetvote.cpp \
   budget/budgetutil.cpp \
   chainparams.cpp \
+  consensus/params.cpp \
   consensus/upgrades.cpp \
   coins.cpp \
   compressor.cpp \
   consensus/merkle.cpp \
   key_io.cpp \
+  pqaddress.cpp \
+  pqtransaction.cpp \
+  pqquorum.cpp \
+  pqjournal.cpp \
+  pqjournal_io.cpp \
+  pqservice.cpp \
+  pqanchors.cpp \
+  pqfinality.cpp \
   primitives/block.cpp \
   primitives/transaction.cpp \
   core_read.cpp \
   core_write.cpp \
   hash.cpp \
   invalid.cpp \
-  key.cpp \
   keystore.cpp \
-  masternode.cpp \
-  masternode-payments.cpp \
-  masternode-sync.cpp \
-  masternodeconfig.cpp \
-  masternodeman.cpp \
-  messagesigner.cpp \
   netaddress.cpp \
   netbase.cpp \
   policy/feerate.cpp \
   protocol.cpp \
-  pubkey.cpp \
   saltedhasher.cpp \
   scheduler.cpp \
-  script/descriptor.cpp \
   script/interpreter.cpp \
   script/script.cpp \
-  script/sign.cpp \
   script/standard.cpp \
-  tiertwo_networksync.cpp \
-  tiertwo/netfulfilledman.cpp \
   tiertwo/tiertwo_sync_state.cpp \
   warnings.cpp \
-  script/script_error.cpp \
+  script/script_error.cpp
+libbitcoin_common_a_SOURCES = $(pq_common_sources) \
   spork.cpp \
+  activemasternode.cpp \
+  bip38.cpp \
+  budget/budgetdb.cpp \
+  budget/budgetvote.cpp \
+  budget/finalizedbudget.cpp \
+  budget/finalizedbudgetvote.cpp \
+  pqaddress.h \
+  pqtransaction.h \
+  pqquorum.h \
+  pqjournal.h \
+  pqjournal_io.h \
+  pqanchors.h \
+  pqservice.h \
+  pqfinality.h \
+  key.cpp \
+  masternode-payments.cpp \
+  masternode-sync.cpp \
+  masternodeconfig.cpp \
+  messagesigner.cpp \
+  pubkey.cpp \
+  script/descriptor.cpp \
+  script/sign.cpp \
+  tiertwo_networksync.cpp \
+  tiertwo/netfulfilledman.cpp \
   sporkdb.cpp \
   $(BITCOIN_CORE_H) \
   $(LIBSAPLING_H)
 
 # util: shared between all executables.
+if ENABLE_PQ_SHIELDED_EXPERIMENT
+libbitcoin_common_a_SOURCES += pqshielded.h pqshielded.cpp
+libbitcoin_common_a_SOURCES += pqshieldedstate.h pqshieldedstate.cpp
+endif
+
 # This library *must* be included to make sure that the glibc
 # backward-compatibility objects and their sanity checks are linked.
 libbitcoin_util_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
@@ -620,6 +663,9 @@ libbitcoin_util_a_SOURCES = \
   compat/glibcxx_sanity.cpp \
   compat/strnlen.cpp \
   fs.cpp \
+  wallet/pqkey.cpp \
+  wallet/pqcredentials_win.cpp \
+  wallet/pqcredentials_win.h \
   interfaces/handler.cpp \
   logging.cpp \
   random.cpp \
@@ -682,41 +728,57 @@ nodist_libbitcoin_util_a_SOURCES = $(srcdir)/obj/build.h
 #
 
 # cteamd binary #
-cteamd_SOURCES = pivxd.cpp
-cteamd_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
-cteamd_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
+# Compile the daemon separately so that legacy implementations retained by
+# GUI and compatibility tests cannot be pulled in through their archives.
+cteamd_SOURCES = cteamd.cpp $(pq_server_sources) $(pq_common_sources) \
+  pqshielded.cpp pqshieldedstate.cpp bech32.cpp masternode-payments.cpp budget/budgetvote.cpp budget/finalizedbudgetvote.cpp
+if ENABLE_WALLET
+cteamd_SOURCES += $(pq_wallet_sources)
+endif
+cteamd_CPPFLAGS = $(libbitcoin_server_a_CPPFLAGS) -DOLC_PQ_DAEMON
+cteamd_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS) -ffunction-sections -fdata-sections
 cteamd_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
 
+if TARGET_DARWIN
+cteamd_LDFLAGS += -Wl,-dead_strip
+else
+cteamd_LDFLAGS += -Wl,--gc-sections
+endif
+
 if TARGET_WINDOWS
-cteamd_SOURCES += pivxd-res.rc
+# MinGW resolves references in unused COFF sections before garbage collection.
+# Drop unreachable legacy paths in the compiler, before the PE link. One LTO
+# partition avoids a GCC 9 partitioner crash. Throw Boost exceptions directly
+# to avoid duplicate destructor thunks for its diagnostic wrappers.
+cteamd_CPPFLAGS += -DBOOST_EXCEPTION_DISABLE
+cteamd_CXXFLAGS += -flto -fno-fat-lto-objects
+cteamd_LDFLAGS += -flto -flto-partition=none
+cteamd_SOURCES += cteamd-res.rc
 endif
 cteamd_LDADD = \
-  $(LIBBITCOIN_SERVER) \
-  $(LIBBITCOIN_WALLET) \
-  $(LIBBITCOIN_COMMON) \
   $(LIBUNIVALUE) \
-  $(LIBBITCOIN_ZEROCOIN) \
   $(LIBBITCOIN_UTIL) \
   $(LIBBITCOIN_ZMQ) \
   $(LIBBITCOIN_CRYPTO) \
-  $(LIBSAPLING) \
   $(LIBLEVELDB) \
   $(LIBLEVELDB_SSE42) \
   $(LIBMEMENV) \
-  $(LIBSECP256K1) \
-  $(LIBRUSTZCASH) \
+  $(LIBPQRUST) \
   $(LIBZCASH_LIBS)
 
-cteamd_LDADD += $(BOOST_LIBS) $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS) $(BLS_LIBS)
+cteamd_LDADD += $(BOOST_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(ZMQ_LIBS)
+if ENABLE_WALLET
+cteamd_LDADD += $(BDB_LIBS)
+endif
 
 # cteam-cli binary #
-cteam_cli_SOURCES = pivx-cli.cpp
+cteam_cli_SOURCES = cteam-cli.cpp
 cteam_cli_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(EVENT_CFLAGS)
 cteam_cli_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 cteam_cli_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
 
 if TARGET_WINDOWS
-cteam_cli_SOURCES += pivx-cli-res.rc
+cteam_cli_SOURCES += cteam-cli-res.rc
 endif
 
 cteam_cli_LDADD = \
@@ -724,27 +786,22 @@ cteam_cli_LDADD = \
   $(LIBUNIVALUE) \
   $(LIBBITCOIN_UTIL) \
   $(LIBBITCOIN_CRYPTO) \
-  $(LIBSAPLING) \
-  $(LIBRUSTZCASH) \
-  $(LIBZCASH_LIBS)
-
-cteam_cli_LDADD += $(BOOST_LIBS) $(EVENT_LIBS) $(BLS_LIBS)
+  $(BOOST_LIBS) $(EVENT_LIBS) $(SODIUM_LIBS)
 #
 
 # cteam-tx binary #
-cteam_tx_SOURCES = pivx-tx.cpp
+cteam_tx_SOURCES = cteam-tx.cpp
 cteam_tx_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
 cteam_tx_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 cteam_tx_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
 
 if TARGET_WINDOWS
-cteam_tx_SOURCES += pivx-tx-res.rc
+cteam_tx_SOURCES += cteam-tx-res.rc
 endif
 
 cteam_tx_LDADD = \
   $(LIBUNIVALUE) \
   $(LIBBITCOIN_COMMON) \
-  $(LIBBITCOIN_ZEROCOIN) \
   $(LIBBITCOIN_UTIL) \
   $(LIBBITCOIN_CRYPTO) \
   $(LIBSECP256K1) \
@@ -799,7 +856,6 @@ CLEANFILES += crypto/*.gcda crypto/*.gcno
 CLEANFILES += evo/*.gcda evo/*.gcno
 CLEANFILES += interfaces/*.gcda interfaces/*.gcno
 CLEANFILES += legacy/*.gcda legacy/*.gcno
-CLEANFILES += libzerocoin/*.gcda libzerocoin/*.gcno
 CLEANFILES += llmq/*.gcda llmq/*.gcno
 CLEANFILES += policy/*.gcda policy/*.gcno
 CLEANFILES += primitives/*.gcda primitives/*.gcno
@@ -813,7 +869,6 @@ CLEANFILES += util/*.gcda util/*.gcno
 CLEANFILES += wallet/*.gcda wallet/*.gcno
 CLEANFILES += wallet/test/*.gcda wallet/test/*.gcno
 CLEANFILES += zmq/*.gcda zmq/*.gcno
-CLEANFILES += zpiv/*.gcda zpiv/*.gcno
 CLEANFILES += obj/build.h
 
 CTAES_DIST =  crypto/ctaes/bench.c
@@ -826,6 +881,47 @@ IMMER_DIST = immer
 
 EXTRA_DIST = $(CTAES_DIST) rust
 EXTRA_DIST += $(IMMER_DIST)
+EXTRA_DIST += crypto/mldsa-native/mldsa_native_asm.S crypto/mldsa-native/src/native
+EXTRA_DIST += \
+  crypto/mldsa-native/LICENSE \
+  crypto/mldsa-native/PROVENANCE.md \
+  crypto/mldsa-native/mldsa_native.c \
+  crypto/mldsa-native/mldsa_native.h \
+  crypto/mldsa-native/src/capability.h \
+  crypto/mldsa-native/src/cbmc.h \
+  crypto/mldsa-native/src/common.h \
+  crypto/mldsa-native/src/context.h \
+  crypto/mldsa-native/src/ct.c \
+  crypto/mldsa-native/src/ct.h \
+  crypto/mldsa-native/src/debug.c \
+  crypto/mldsa-native/src/debug.h \
+  crypto/mldsa-native/src/fips202/fips202.c \
+  crypto/mldsa-native/src/fips202/fips202.h \
+  crypto/mldsa-native/src/fips202/fips202x4.c \
+  crypto/mldsa-native/src/fips202/fips202x4.h \
+  crypto/mldsa-native/src/fips202/keccakf1600.c \
+  crypto/mldsa-native/src/fips202/keccakf1600.h \
+  crypto/mldsa-native/src/packing.c \
+  crypto/mldsa-native/src/packing.h \
+  crypto/mldsa-native/src/params.h \
+  crypto/mldsa-native/src/poly.c \
+  crypto/mldsa-native/src/poly.h \
+  crypto/mldsa-native/src/poly_kl.c \
+  crypto/mldsa-native/src/poly_kl.h \
+  crypto/mldsa-native/src/polyvec.c \
+  crypto/mldsa-native/src/polyvec.h \
+  crypto/mldsa-native/src/polyvec_lazy.c \
+  crypto/mldsa-native/src/polyvec_lazy.h \
+  crypto/mldsa-native/src/randombytes.h \
+  crypto/mldsa-native/src/reduce.h \
+  crypto/mldsa-native/src/rounding.h \
+  crypto/mldsa-native/src/sign.c \
+  crypto/mldsa-native/src/sign.h \
+  crypto/mldsa-native/src/symmetric.h \
+  crypto/mldsa-native/src/sys.h \
+  crypto/mldsa-native/src/zetas.inc \
+  test/data/mldsa44_vectors.h \
+  test/mldsa/CMakeLists.txt
 
 
 config/pivx-config.h: config/stamp-h1

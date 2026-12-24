@@ -151,6 +151,7 @@ private:
 
     // Chain context for the block
     int nHeight{0};
+    const CBlockIndex* m_prev{nullptr};
     const CChainParams& chainparams;
 
     // Keep track of block space used for shield txes
@@ -170,7 +171,9 @@ public:
                                    bool fTestValidity = true,
                                    CBlockIndex* prevBlock = nullptr,
                                    bool stopPoSOnNewBlock = true,
-                                   bool fIncludeQfc = true);
+                                   bool fIncludeQfc = true,
+                                   const CTransactionRef& externalCoinstake = nullptr,
+                                   uint32_t externalStakeTime = 0);
 
 private:
     // utility functions

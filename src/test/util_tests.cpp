@@ -1,9 +1,10 @@
 // Copyright (c) 2011-2014 The Bitcoin Core developers
 // Copyright (c) 2017-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "util/defaultconfig.h"
 #include "util/system.h"
 
 #include "clientversion.h"
@@ -11,13 +12,18 @@
 #include "utilstrencodings.h"
 #include "util/string.h"
 #include "utilmoneystr.h"
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 #include "util/vector.h"
+#include "util/threadnames.h"
+#include "ctpl_stl.h"
 
 #include <stdint.h>
 #include <fstream>
+#include <thread>
 #include <vector>
-#ifndef WIN32
+#ifdef WIN32
+#include <atomic>
+#else
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -25,6 +31,66 @@
 #include <boost/test/unit_test.hpp>
 
 BOOST_FIXTURE_TEST_SUITE(util_tests, BasicTestingSetup)
+
+#ifdef WIN32
+namespace {
+int tlsMarker = 0;
+thread_local int* tlsPointer = nullptr;
+std::atomic<bool> tlsCleanupKeptStorage{false};
+struct NativeThreadCleanup {
+    ~NativeThreadCleanup() { tlsCleanupKeptStorage.store(tlsPointer == &tlsMarker); }
+};
+
+DWORD WINAPI CheckNativeThreadTLS(void* argument)
+{
+    const auto mode = reinterpret_cast<uintptr_t>(argument);
+    if (mode == 1) {
+        try { throw 1; } catch (...) {}
+    } else if (mode == 2) {
+        // Qt reads its thread pointer before registering its C++ TLS destructor.
+        tlsPointer = &tlsMarker;
+        static thread_local NativeThreadCleanup cleanup;
+    }
+    return 0;
+}
+}
+
+BOOST_AUTO_TEST_CASE(native_thread_tls_destructor_keeps_its_storage)
+{
+    tlsCleanupKeptStorage.store(false);
+    for (uintptr_t mode = 0; mode < 3; ++mode) {
+        HANDLE worker = CreateThread(nullptr, 0, CheckNativeThreadTLS,
+                                     reinterpret_cast<void*>(mode), 0, nullptr);
+        BOOST_REQUIRE(worker != nullptr);
+        const DWORD result = WaitForSingleObject(worker, 10000);
+        BOOST_CHECK(CloseHandle(worker));
+        BOOST_REQUIRE_EQUAL(result, WAIT_OBJECT_0);
+    }
+    BOOST_CHECK(tlsCleanupKeptStorage.load());
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(thread_pool_rename_releases_every_worker)
+{
+    // Repeated rename/shutdown exercises the barrier used by BLS startup.
+    // A lost notification leaves stop(true) waiting for a naming task forever.
+    for (int round = 0; round < 100; ++round) {
+        ctpl::thread_pool pool(4);
+        RenameThreadPool(pool, "test-pool");
+        std::vector<std::future<bool>> tasks;
+        for (int i = 0; i < 4; ++i) {
+            tasks.push_back(pool.push([](int) {
+#if defined(HAVE_THREAD_LOCAL)
+                return util::ThreadGetInternalName().find("test-pool-") == 0;
+#else
+                return true;
+#endif
+            }));
+        }
+        for (auto& task : tasks) BOOST_CHECK(task.get());
+        pool.stop(true);
+    }
+}
 
 BOOST_AUTO_TEST_CASE(util_criticalsection)
 {
@@ -175,6 +241,72 @@ BOOST_AUTO_TEST_CASE(util_ParseParameters)
     BOOST_CHECK(testArgs.GetOverrideArgs()["-ccc"].size() == 2);
     BOOST_CHECK(testArgs.GetOverrideArgs()["-ccc"].front() == "argument");
     BOOST_CHECK(testArgs.GetOverrideArgs()["-ccc"].back() == "multiple");
+}
+
+BOOST_AUTO_TEST_CASE(util_CommandLineArgs_are_separate_from_config)
+{
+    TestArgsManager testArgs;
+    const char *argv[] = {"ignored", "-pqoperatorconfig=secret", "-nopqoperatorcredentials"};
+    testArgs.ParseParameters(3, (char**)argv);
+    testArgs.ReadConfigString("pqoperatorconfig=config-secret\n");
+
+    BOOST_CHECK(testArgs.HasRejectedCommandLineSecret());
+    BOOST_CHECK(!testArgs.IsArgSetOnCommandLine("-pqoperatorconfig"));
+    BOOST_CHECK(testArgs.IsArgSetOnCommandLine("-pqoperatorcredentials"));
+    BOOST_CHECK(testArgs.GetArgs("-pqoperatorconfig").size() == 1);
+    for (const char* secret : {"-nopqoperatorconfig=secret", "--pqoperatorconfig=secret",
+                              "-test.pqoperatorconfig=secret", "-regtest.nopqoperatorconfig=secret"}) {
+        const char* args[] = {"ignored", secret};
+        testArgs.ParseParameters(2, args);
+        BOOST_CHECK(testArgs.HasRejectedCommandLineSecret());
+        BOOST_CHECK(testArgs.GetOverrideArgs().empty());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(util_FirstRunConfigIsCompleteAndNeverReplaced)
+{
+    const auto folder = fs::temp_directory_path() / fs::unique_path();
+    const auto path = folder / "first.conf";
+    const auto read = [&]() {
+        fsbridge::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    CreateDefaultConfig(path, false);
+    const auto first = read();
+    BOOST_REQUIRE(first.find("rpcpassword=") != std::string::npos);
+    BOOST_CHECK(first.find("daemon=1") == std::string::npos);
+    CreateDefaultConfig(path, true);
+    BOOST_CHECK(read() == first);
+    fs::remove(path);
+    std::vector<std::thread> writers;
+    for (int i = 0; i < 8; ++i) writers.emplace_back([&] { CreateDefaultConfig(path, true); });
+    for (auto& writer : writers) writer.join();
+    const auto finalConfig = read();
+    BOOST_REQUIRE(finalConfig.find("rpcpassword=") != std::string::npos);
+    BOOST_CHECK(finalConfig.find("daemon=1") != std::string::npos);
+    BOOST_CHECK(finalConfig.find("server=1") != std::string::npos);
+    fs::remove(path);
+    BOOST_CHECK(fs::is_empty(folder));
+    fs::remove(folder);
+}
+
+BOOST_AUTO_TEST_CASE(util_ConfigFile_preserves_exact_line_endings)
+{
+    struct RestoreDataDir {
+        std::string previous{gArgs.GetArg("-datadir", "")};
+        ~RestoreDataDir() { gArgs.ForceSetArg("-datadir", previous); ClearDatadirCache(); }
+    } restore;
+    const auto path = SetDataDir("config-crlf") / "inline-config-crlf.conf";
+    ClearDatadirCache();
+    const std::string contents = "pqoperatorconfig=test-only\r\n";
+    {
+        fsbridge::ofstream file(path, std::ios::binary);
+        file << contents;
+    }
+    TestArgsManager args;
+    args.ReadConfigFile(path.string());
+    BOOST_CHECK_EQUAL(args.ConfigFileContents(), contents);
+    BOOST_CHECK_EQUAL(args.GetArg("-pqoperatorconfig", ""), "test-only");
 }
 
 BOOST_AUTO_TEST_CASE(util_GetBoolArg)
@@ -546,6 +678,12 @@ BOOST_AUTO_TEST_CASE(util_GetChainName)
     BOOST_CHECK_THROW(test_args.GetChainName(), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(util_version_display_and_storage_compatibility)
+{
+    BOOST_CHECK_EQUAL(FormatVersionFriendly(), "3.0.0");
+    BOOST_CHECK_GE(CLIENT_VERSION, 1011300);
+}
+
 BOOST_AUTO_TEST_CASE(util_autogen_conf_defaults_to_mainnet_and_staking)
 {
     SetDataDir("autogen_conf_mainnet_defaults");
@@ -566,7 +704,13 @@ BOOST_AUTO_TEST_CASE(util_autogen_conf_defaults_to_mainnet_and_staking)
                                    std::istreambuf_iterator<char>());
 
     BOOST_CHECK_NE(conf_content.find("staking=1"), std::string::npos);
-    BOOST_CHECK_EQUAL(conf_content.find("testnet=1"), std::string::npos);
+    BOOST_CHECK(!gArgs.GetBoolArg("-testnet", false));
+    BOOST_CHECK_EQUAL(gArgs.GetChainName(), "main");
+
+    TestArgsManager explicit_testnet;
+    const char* argv_testnet[] = {"cmd", "-testnet"};
+    explicit_testnet.ParseParameters(2, (char**)argv_testnet);
+    BOOST_CHECK_EQUAL(explicit_testnet.GetChainName(), "test");
 }
 
 BOOST_AUTO_TEST_CASE(util_FormatMoney)

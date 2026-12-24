@@ -18,7 +18,6 @@
 #include "tinyformat.h"
 #include "uint256.h"
 #include "util/system.h"
-#include "libzerocoin/Denominations.h"
 
 #include <vector>
 
@@ -174,6 +173,12 @@ public:
     //! Verification status of this block. See enum BlockStatus
     uint32_t nStatus{0};
 
+    //! Total gross consensus issuance from genesis through this block.
+    //! Unlike the UTXO-set money-supply cache, this includes shielded funds and
+    //! does not restore burned fees. Persisted per block so competing branches
+    //! retain independent, reorg-safe supply totals.
+    CAmount nChainMinted{0};
+
     // proof-of-stake specific fields
     // char vector holding the stake modifier bytes. It is empty for PoW blocks.
     // Modifier V1 is 64 bit while modifier V2 is 256 bit.
@@ -259,11 +264,13 @@ const CBlockIndex* LastCommonAncestor(const CBlockIndex* pa, const CBlockIndex* 
 // New serialization introduced with 4.0.99
 static const int DBI_OLD_SER_VERSION = 4009900;
 static const int DBI_SER_VERSION_NO_ZC = 4009902;   // removes mapZerocoinSupply, nMoneySupply
+static const int DBI_SER_VERSION_CHAIN_MINT = 4009903; // adds cumulative consensus issuance
 
 class CDiskBlockIndex : public CBlockIndex
 {
 public:
     uint256 hashPrev;
+    bool fHasChainMinted{true};
 
     CDiskBlockIndex()
     {
@@ -305,59 +312,11 @@ public:
                 READWRITE(obj.hashFinalSaplingRoot);
                 READWRITE(obj.nSaplingValue);
             }
-        } else if (nSerVersion > DBI_OLD_SER_VERSION && ser_action.ForRead()) {
-            // Serialization with CLIENT_VERSION = 4009901
-            std::map<libzerocoin::CoinDenomination, int64_t> mapZerocoinSupply;
-            int64_t nMoneySupply = 0;
-            READWRITE(nMoneySupply);
-            READWRITE(obj.nFlags);
-            READWRITE(obj.nVersion);
-            READWRITE(obj.vStakeModifier);
-            READWRITE(obj.hashPrev);
-            READWRITE(obj.hashMerkleRoot);
-            READWRITE(obj.nTime);
-            READWRITE(obj.nBits);
-            READWRITE(obj.nNonce);
-            if (obj.nVersion > 3) {
-                READWRITE(mapZerocoinSupply);
-                if (obj.nVersion < 7) READWRITE(obj.nAccumulatorCheckpoint);
-            }
-        } else if (ser_action.ForRead()) {
-            // Serialization with CLIENT_VERSION = 4009900-
-            int64_t nMint = 0;
-            uint256 hashNext{};
-            int64_t nMoneySupply = 0;
-            READWRITE(nMint);
-            READWRITE(nMoneySupply);
-            READWRITE(obj.nFlags);
-            if (!Params().GetConsensus().NetworkUpgradeActive(obj.nHeight, Consensus::UPGRADE_V3_4)) {
-                uint64_t nStakeModifier = 0;
-                READWRITE(nStakeModifier);
-                SER_READ(obj, obj.SetStakeModifier(nStakeModifier, obj.GeneratedStakeModifier()));
+
+            if (nSerVersion >= DBI_SER_VERSION_CHAIN_MINT) {
+                READWRITE(obj.nChainMinted);
             } else {
-                uint256 nStakeModifierV2;
-                READWRITE(nStakeModifierV2);
-                SER_READ(obj, obj.SetStakeModifier(nStakeModifierV2));
-            }
-            if (obj.IsProofOfStake()) {
-                COutPoint prevoutStake;
-                unsigned int nStakeTime = 0;
-                READWRITE(prevoutStake);
-                READWRITE(nStakeTime);
-            }
-            READWRITE(obj.nVersion);
-            READWRITE(obj.hashPrev);
-            READWRITE(hashNext);
-            READWRITE(obj.hashMerkleRoot);
-            READWRITE(obj.nTime);
-            READWRITE(obj.nBits);
-            READWRITE(obj.nNonce);
-            if (obj.nVersion > 3) {
-                std::map<libzerocoin::CoinDenomination, int64_t> mapZerocoinSupply;
-                std::vector<libzerocoin::CoinDenomination> vMintDenominationsInBlock;
-                READWRITE(obj.nAccumulatorCheckpoint);
-                READWRITE(mapZerocoinSupply);
-                READWRITE(vMintDenominationsInBlock);
+                SER_READ(obj, obj.fHasChainMinted = false);
             }
         }
     }

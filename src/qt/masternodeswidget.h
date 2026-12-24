@@ -14,8 +14,9 @@
 
 #include <QTimer>
 #include <QWidget>
+#include <QPersistentModelIndex>
 
-class PIVXGUI;
+class OrganicLifeGUI;
 class MNModel;
 
 namespace Ui {
@@ -32,10 +33,12 @@ class MasterNodesWidget : public PWidget
 
 public:
 
-    explicit MasterNodesWidget(PIVXGUI *parent = nullptr);
+    explicit MasterNodesWidget(OrganicLifeGUI *parent = nullptr);
     ~MasterNodesWidget();
     void resetCoinControl();
     void setMNModel(MNModel* _mnModel);
+    MNModel* modelForFAQ() const { return mnModel; }
+    void clearWalletModel() override;
 
     void run(int type) override;
     void onError(QString error, int type) override;
@@ -46,6 +49,7 @@ public:
 private Q_SLOTS:
     void onCoinControlClicked();
     void onCreateMNClicked();
+    void onPQOperatorsClicked();
     void onStartAllClicked(int type);
     void changeTheme(bool isLightTheme, QString &theme) override;
     void onMNClicked(const QModelIndex &index);
@@ -60,15 +64,19 @@ private:
     FurAbstractListItemDelegate *delegate;
     MNModel *mnModel = nullptr;
     TooltipMenu* menu = nullptr;
-    QModelIndex index;
+    QPersistentModelIndex index;
     QTimer *timer = nullptr;
     CoinControlDialog* coinControlDialog = nullptr;
 
     std::atomic<bool> isLoading;
 
+    void updateIcons(bool light);
     bool checkMNsNetwork();
     void startAlias(const QString& strAlias);
     bool startAll(QString& failedMN, bool onlyMissing);
+    void loadWalletModel() override;
+    void pqOperation(int action);
+    void createPQMasternode();
 };
 
 #endif // PIVX_QT_MASTERNODESWIDGET_H

@@ -1,19 +1,22 @@
 // Copyright (c) 2014 The Bitcoin Core developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 
 #include "blocksignature.h"
+#include "blockassembler.h"
+#include "checkpoints.h"
 #include "miner.h"
 #include "net.h"
-#include "pow.h"
+#include "pqtransaction.h"
 #include "primitives/transaction.h"
-#include "script/sign.h"
+#include "rpc/server.h"
 #include "spork.h"
+#include "streams.h"
 #include "validation.h"
 
 #include <boost/test/unit_test.hpp>
@@ -21,61 +24,32 @@
 #include <algorithm>
 #include <vector>
 
+#ifdef ENABLE_MINING_RPC
+UniValue getblocktemplate(const JSONRPCRequest& request);
+#endif
+
 BOOST_FIXTURE_TEST_SUITE(main_tests, TestingSetup)
 
-enum BlockSignatureType{
-    P2PK,
-    P2PKH,
-    P2CS
-};
-
-CScript GetScriptForType(CPubKey pubKey, BlockSignatureType type)
+CBlock CreateDummyBlockWithSignature(const mldsa44::Key& stakingKey)
 {
-    switch(type){
-        case P2PK:
-            return CScript() << pubKey << OP_CHECKSIG;
-        default:
-            return GetScriptForDestination(pubKey.GetID());
-    }
-}
-
-std::vector<unsigned char> CreateDummyScriptSigWithKey(CPubKey pubKey)
-{
-    std::vector<unsigned char> vchSig;
-    const CScript scriptCode;
-    DummySignatureCreator(nullptr).CreateSig(vchSig, pubKey.GetID(), scriptCode, SIGVERSION_BASE);
-    return vchSig;
-}
-
-CScript GetDummyScriptSigByType(CPubKey pubKey, bool isP2PK)
-{
-    CScript script = CScript() << CreateDummyScriptSigWithKey(pubKey);
-    if (!isP2PK)
-        script << ToByteVector(pubKey);
-    return script;
-}
-
-CBlock CreateDummyBlockWithSignature(CKey stakingKey, BlockSignatureType type, bool useInputP2PK)
-{
+    const auto id = *pq::GetID(stakingKey.GetPublicKey(), Params().NetworkIDString());
     CMutableTransaction txCoinStake;
-    // Dummy input
-    CTxIn input(uint256(), 0);
-    // P2PKH input
-    input.scriptSig = GetDummyScriptSigByType(stakingKey.GetPubKey(), useInputP2PK);
-    // Add dummy input
-    txCoinStake.vin.emplace_back(input);
-    // Empty first output
+    txCoinStake.nVersion = CTransaction::SAPLING;
+    txCoinStake.nType = CTransaction::PQ;
+    txCoinStake.sapData = nullopt;
+    txCoinStake.vin.emplace_back(uint256S("01"), 0);
     txCoinStake.vout.emplace_back(0, CScript());
-    // P2PK staking output
-    CScript scriptPubKey = GetScriptForType(stakingKey.GetPubKey(), type);
-    txCoinStake.vout.emplace_back(0, scriptPubKey);
+    txCoinStake.vout.emplace_back(COIN, pq::GetScript(id));
+    pq::Payload payload;
+    payload.mode = pq::STAKE;
+    payload.authorizations.resize(1);
+    payload.authorizations[0].public_key = stakingKey.GetPublicKey();
+    txCoinStake.extraPayload = pq::EncodePayload(payload);
 
-    // Now the block.
     CBlock block;
-    block.vtx.emplace_back(std::make_shared<const CTransaction>(CTransaction())); // dummy first tx
+    block.vtx.emplace_back(std::make_shared<const CTransaction>(CTransaction()));
     block.vtx.emplace_back(std::make_shared<const CTransaction>(txCoinStake));
-    SignBlockWithKey(block, stakingKey);
-
+    BOOST_REQUIRE(SignBlockWithPQKey(block, stakingKey));
     return block;
 }
 
@@ -110,26 +84,28 @@ private:
 
 BOOST_AUTO_TEST_CASE(block_signature_test)
 {
-    for (int i = 0; i < 20; ++i) {
-        CKey stakingKey;
-        stakingKey.MakeNewKey(true);
-        bool useInputP2PK = i % 2 == 0;
+    SelectParams(CBaseChainParams::REGTEST);
+    mldsa44::Key stakingKey;
+    BOOST_REQUIRE(stakingKey.Generate());
+    CBlock block = CreateDummyBlockWithSignature(stakingKey);
+    BOOST_CHECK(TestBlockSignature(block));
+    block.vchBlockSig.back() ^= 1;
+    BOOST_CHECK(!TestBlockSignature(block));
+    SelectParams(CBaseChainParams::MAIN);
+    BOOST_CHECK(!TestBlockSignature(block));
+}
 
-        // Test P2PK block signature
-        CBlock block = CreateDummyBlockWithSignature(stakingKey, BlockSignatureType::P2PK, useInputP2PK);
-        BOOST_CHECK(TestBlockSignature(block));
-
-        // Test P2PKH block signature
-        block = CreateDummyBlockWithSignature(stakingKey, BlockSignatureType::P2PKH, useInputP2PK);
-        if (useInputP2PK) {
-            // If it's using a P2PK scriptsig as input and a P2PKH output
-            // The block doesn't contain the public key to verify the sig anywhere.
-            // Must fail.
-            BOOST_CHECK(!TestBlockSignature(block));
-        } else {
-            BOOST_CHECK(TestBlockSignature(block));
-        }
-    }
+BOOST_AUTO_TEST_CASE(mainnet_pq_block_signature_test)
+{
+    mldsa44::Key stakingKey;
+    BOOST_REQUIRE(stakingKey.Generate());
+    const auto block = CreateDummyBlockWithSignature(stakingKey);
+    BOOST_CHECK(CheckBlockSignature(block));
+    SelectParams(CBaseChainParams::TESTNET);
+    BOOST_CHECK(!CheckBlockSignature(block));
+    SelectParams(CBaseChainParams::REGTEST);
+    BOOST_CHECK(!CheckBlockSignature(block));
+    SelectParams(CBaseChainParams::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(subsidy_limit_test)
@@ -137,11 +113,11 @@ BOOST_AUTO_TEST_CASE(subsidy_limit_test)
     const CAmount maxMoneyOut = Params().GetConsensus().nMaxMoneyOut;
     const CAmount premine = GetBlockValue(1);
     const CAmount subsidy = GetBlockValue(2);
-    const CAmount expectedPremine = 264444444 * COIN + 18 * CENT;
+    const CAmount expectedPremine = 303333333 * COIN + 3 * CENT;
 
     BOOST_CHECK_EQUAL(maxMoneyOut, 777777777 * COIN);
     BOOST_CHECK_EQUAL(premine, expectedPremine);
-    BOOST_CHECK_EQUAL(premine * 100, maxMoneyOut * 34);
+    BOOST_CHECK_EQUAL(premine, (maxMoneyOut / 10000) * 3900);
     BOOST_CHECK_EQUAL(subsidy, 10 * COIN);
     BOOST_CHECK(Params().GetConsensus().MoneyRange(premine));
     BOOST_CHECK(Params().GetConsensus().MoneyRange(subsidy));
@@ -178,7 +154,7 @@ BOOST_AUTO_TEST_CASE(subsidy_limit_test)
 
 BOOST_AUTO_TEST_CASE(subsidy_policy_scope_test)
 {
-    const CAmount expectedPremine = 264444444 * COIN + 18 * CENT;
+    const CAmount expectedPremine = 303333333 * COIN + 3 * CENT;
 
     SelectParams(CBaseChainParams::MAIN);
     BOOST_CHECK_EQUAL(GetBlockValue(1), expectedPremine);
@@ -189,6 +165,40 @@ BOOST_AUTO_TEST_CASE(subsidy_policy_scope_test)
     BOOST_CHECK_EQUAL(GetBlockValue(2), 10 * COIN);
 
     SelectParams(CBaseChainParams::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(hard_supply_cap_uses_parent_chain_mint_test)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    const CAmount maxMoneyOut = Params().GetConsensus().nMaxMoneyOut;
+
+    BOOST_CHECK_EQUAL(GetBlockValue(2, maxMoneyOut - 7 * COIN), 7 * COIN);
+    BOOST_CHECK_EQUAL(GetBlockValue(2, maxMoneyOut), 0);
+    BOOST_CHECK_EQUAL(GetBlockValue(2, maxMoneyOut + COIN), 0);
+    BOOST_CHECK_EQUAL(GetBlockValue(2, Params().GetConsensus().nPremineReward), 10 * COIN);
+}
+
+BOOST_AUTO_TEST_CASE(block_index_chain_mint_roundtrip_test)
+{
+    CBlockIndex index;
+    index.nHeight = 42;
+    index.nChainMinted = 123456789 * COIN;
+
+    CDataStream stream(SER_DISK, DBI_SER_VERSION_CHAIN_MINT);
+    stream << CDiskBlockIndex(&index);
+
+    CDiskBlockIndex decoded;
+    stream >> decoded;
+    BOOST_CHECK(decoded.fHasChainMinted);
+    BOOST_CHECK_EQUAL(decoded.nChainMinted, index.nChainMinted);
+
+    CDataStream legacyStream(SER_DISK, DBI_SER_VERSION_NO_ZC);
+    legacyStream << CDiskBlockIndex(&index);
+
+    CDiskBlockIndex legacyDecoded;
+    legacyStream >> legacyDecoded;
+    BOOST_CHECK(!legacyDecoded.fHasChainMinted);
+    BOOST_CHECK_EQUAL(legacyDecoded.nChainMinted, 0);
 }
 
 BOOST_AUTO_TEST_CASE(consensus_upgrade_schedule_safety_test)
@@ -205,42 +215,37 @@ BOOST_AUTO_TEST_CASE(consensus_upgrade_schedule_safety_test)
         BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_3].nActivationHeight, posHeight);
         BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight, posHeight);
         BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_6].nActivationHeight, posHeight);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_0].nActivationHeight, posHeight);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_1_GOV].nActivationHeight, posHeight);
+        // OrganicLife activates the deterministic-masternode system at genesis.
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_0].nActivationHeight,
+                          Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_1_GOV].nActivationHeight,
+                          Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
 
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC].nActivationHeight,
-                          Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC_V2].nActivationHeight,
-                          Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC_PUBLIC].nActivationHeight,
-                          Consensus::NetworkUpgrade::NO_ACTIVATION_HEIGHT);
         BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_BIP65].nActivationHeight,
                           Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
     };
 
-    const auto assert_testnet_legacy_schedule = [](const Consensus::Params& consensus) {
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_POS].nActivationHeight, 5041);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_POS_V2].nActivationHeight, 32000);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC].nActivationHeight, 32200);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC_V2].nActivationHeight, 32400);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_BIP65].nActivationHeight, 32600);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_ZC_PUBLIC].nActivationHeight, 32800);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V3_4].nActivationHeight, 33000);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V4_0].nActivationHeight, 33200);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_0].nActivationHeight, 33400);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_2].nActivationHeight, 33600);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_3].nActivationHeight, 33800);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight, 34000);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_6].nActivationHeight, 34200);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_0].nActivationHeight, 34400);
-        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_1_GOV].nActivationHeight, 41000);
+    const auto assert_testnet_schedule = [](const Consensus::Params& consensus) {
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_POS].nActivationHeight, 40);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_PQ].nActivationHeight, 1);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_POS_V2].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_BIP65].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V3_4].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V4_0].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_0].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_2].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_3].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V5_6].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_0].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
+        BOOST_CHECK_EQUAL(consensus.vUpgrades[Consensus::UPGRADE_V6_1_GOV].nActivationHeight, Consensus::NetworkUpgrade::ALWAYS_ACTIVE);
     };
 
     SelectParams(CBaseChainParams::MAIN);
     assert_mainnet_safe_schedule(Params().GetConsensus());
 
     SelectParams(CBaseChainParams::TESTNET);
-    assert_testnet_legacy_schedule(Params().GetConsensus());
+    assert_testnet_schedule(Params().GetConsensus());
 }
 
 BOOST_AUTO_TEST_CASE(mainnet_spork_policy_test)
@@ -271,16 +276,82 @@ BOOST_AUTO_TEST_CASE(mainnet_genesis_retime_lock_test)
 {
     SelectParams(CBaseChainParams::MAIN);
 
-    BOOST_CHECK_EQUAL(Params().GenesisBlock().nTime, 1790812800U);
-    BOOST_CHECK_EQUAL(Params().GenesisBlock().nNonce, 290352U);
+    BOOST_CHECK_EQUAL(Params().GenesisBlock().nTime, 1798070400U);
     BOOST_CHECK_EQUAL(Params().GetConsensus().hashGenesisBlock,
-                      uint256S("0x00000183bb9e2d06ea650a50a08739de79fd73d02a4bd419ff0761a3ebe7d3a4"));
+                      uint256S("0x0000061cc3b5f18b602a79e033b8e896db79d30f7997acae6568c0f83c17b906"));
     BOOST_CHECK_EQUAL(Params().GenesisBlock().hashMerkleRoot,
-                      uint256S("0x88f115cc50944074636087a6284d842da456b0a90987368fc2e786e4d0057842"));
-    BOOST_CHECK(CheckProofOfWork(Params().GenesisBlock().GetHash(), Params().GenesisBlock().nBits));
+                      uint256S("0x3f6b1174cc8938476807f317336149c9b9d244533dd15a2ad46106cc1a348181"));
     BOOST_CHECK_EQUAL(Params().Checkpoints().mapCheckpoints->at(0), Params().GetConsensus().hashGenesisBlock);
     BOOST_CHECK_EQUAL(Params().GetConsensus().nTargetSpacing, 2 * 60);
     BOOST_CHECK_EQUAL(Params().GetConsensus().vUpgrades[Consensus::UPGRADE_POS].nActivationHeight, 10081);
+}
+
+BOOST_AUTO_TEST_CASE(mainnet_launch_header_retry_test)
+{
+    const int64_t launch = 1798070400;
+    struct ResetTime { ~ResetTime() { SetMockTime(0); } } reset;
+    LOCK(cs_main);
+    auto* genesis = chainActive.Genesis();
+    BOOST_REQUIRE(genesis);
+    CBlock block;
+    block.nVersion = 8;
+    block.hashPrevBlock = genesis->GetBlockHash();
+    block.nBits = Params().GenesisBlock().nBits;
+    block.nTime = launch + 1;
+
+    SetMockTime(launch - 1);
+    CValidationState genesisState;
+    BOOST_CHECK(AcceptBlockHeader(Params().GenesisBlock(), genesisState));
+    CValidationState early;
+    BOOST_CHECK(!AcceptBlockHeader(block, early));
+    BOOST_CHECK_EQUAL(early.GetRejectReason(), "mainnet-not-launched");
+    BOOST_CHECK_EQUAL(early.GetDoSScore(), 0);
+    BOOST_CHECK(!LookupBlockIndex(block.GetHash()));
+
+    SetMockTime(launch);
+    CValidationState onTime;
+    BOOST_REQUIRE(AcceptBlockHeader(block, onTime));
+    BOOST_CHECK(!(LookupBlockIndex(block.GetHash())->nStatus & BLOCK_FAILED_MASK));
+    SetMockTime(launch + 1);
+    CValidationState after;
+    BOOST_CHECK(AcceptBlockHeader(block, after));
+
+    // Cached headers cannot bypass the wall-clock gate after a clock correction.
+    SetMockTime(launch - 1);
+    CValidationState cached;
+    BOOST_CHECK(!AcceptBlockHeader(block, cached));
+    BOOST_CHECK_EQUAL(cached.GetRejectReason(), "mainnet-not-launched");
+    BOOST_CHECK(!(LookupBlockIndex(block.GetHash())->nStatus & BLOCK_FAILED_MASK));
+    SetMockTime(launch);
+    CValidationState retry;
+    BOOST_CHECK(AcceptBlockHeader(block, retry));
+
+    block.nTime = launch - 1;
+    CValidationState oldTimestamp;
+    BOOST_CHECK(!ContextualCheckBlockHeader(block, oldTimestamp, genesis));
+    BOOST_CHECK_EQUAL(oldTimestamp.GetRejectReason(), "time-before-launch");
+}
+
+#ifdef ENABLE_MINING_RPC
+BOOST_AUTO_TEST_CASE(mainnet_prelaunch_template_rpc_explains_wait)
+{
+    struct ResetTime { ~ResetTime() { SetMockTime(0); } } reset;
+    SetMockTime(Params().GetConsensus().nLaunchTime - 1);
+    JSONRPCRequest request;
+    request.params = UniValue(UniValue::VARR);
+    BOOST_CHECK_EXCEPTION(getblocktemplate(request), UniValue, [](const UniValue& error) {
+        return error["message"].get_str() == "Mainnet launches on 2026-09-16 at 14:00 UTC";
+    });
+}
+#endif
+
+BOOST_AUTO_TEST_CASE(mainnet_prelaunch_templates_disabled_test)
+{
+    struct ResetTime { ~ResetTime() { SetMockTime(0); } } reset;
+    SetMockTime(1789567199);
+    // Skip block-validity checks to prove the assembler itself enforces launch.
+    BOOST_CHECK(!BlockAssembler(Params(), DEFAULT_PRINTPRIORITY).CreateNewBlock(
+        CScript() << OP_TRUE, nullptr, false, nullptr, true, false));
 }
 
 BOOST_AUTO_TEST_CASE(mainnet_message_start_isolated_from_retired_chain_test)
@@ -288,10 +359,10 @@ BOOST_AUTO_TEST_CASE(mainnet_message_start_isolated_from_retired_chain_test)
     SelectParams(CBaseChainParams::MAIN);
 
     const auto& messageStart = Params().MessageStart();
-    BOOST_CHECK_EQUAL(messageStart[0], 0xc6);
-    BOOST_CHECK_EQUAL(messageStart[1], 0x20);
-    BOOST_CHECK_EQUAL(messageStart[2], 0x26);
-    BOOST_CHECK_EQUAL(messageStart[3], 0xca);
+    BOOST_CHECK_EQUAL(messageStart[0], 0xf6);
+    BOOST_CHECK_EQUAL(messageStart[1], 0x2f);
+    BOOST_CHECK_EQUAL(messageStart[2], 0x01);
+    BOOST_CHECK_EQUAL(messageStart[3], 0x8a);
 }
 
 BOOST_AUTO_TEST_CASE(testnet_staking_peer_threshold_test)
@@ -311,15 +382,37 @@ BOOST_AUTO_TEST_CASE(testnet_staking_peer_threshold_test)
     SelectParams(CBaseChainParams::MAIN);
 }
 
-BOOST_AUTO_TEST_CASE(testnet_fixed_seed_policy_test)
+BOOST_AUTO_TEST_CASE(mainnet_bootstrap_seed_policy_test)
+{
+    SelectParams(CBaseChainParams::MAIN);
+
+    BOOST_CHECK_EQUAL(Params().GetDefaultPort(), 33110);
+    BOOST_CHECK(Params().FixedSeeds().empty());
+    BOOST_CHECK(Params().DNSSeeds().empty());
+}
+
+BOOST_AUTO_TEST_CASE(verification_progress_handles_future_blocks)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    CBlockIndex genesis(Params().GenesisBlock());
+    genesis.nChainTx = 1;
+    CBlockIndex future;
+    future.nChainTx = Params().Checkpoints().nTransactionsLastCheckpoint + 1;
+    future.nTime = GetTime() + 86400;
+    for (bool sigchecks : {false, true}) {
+        const double progress = Checkpoints::GuessVerificationProgress(&genesis, sigchecks);
+        BOOST_CHECK(progress >= 0.0 && progress <= 1.0);
+        BOOST_CHECK_EQUAL(Checkpoints::GuessVerificationProgress(&future, sigchecks), 1.0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(testnet_bootstrap_seed_policy_test)
 {
     SelectParams(CBaseChainParams::TESTNET);
 
-    const std::vector<uint8_t> masternodeSeed{
-        0x01, 0x04, 0x59, 0xA7, 0x10, 0xCA, 0xA2, 0x90
-    };
-    const std::vector<uint8_t>& fixedSeeds = Params().FixedSeeds();
-    BOOST_CHECK(std::search(fixedSeeds.begin(), fixedSeeds.end(), masternodeSeed.begin(), masternodeSeed.end()) != fixedSeeds.end());
+    BOOST_CHECK_EQUAL(Params().GetDefaultPort(), 25176);
+    BOOST_CHECK(Params().FixedSeeds().empty());
+    BOOST_CHECK(Params().DNSSeeds().empty());
 
     SelectParams(CBaseChainParams::MAIN);
 }

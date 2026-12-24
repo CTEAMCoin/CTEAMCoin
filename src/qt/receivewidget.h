@@ -14,8 +14,9 @@
 #include <QWidget>
 #include <QPixmap>
 
-class PIVXGUI;
+class OrganicLifeGUI;
 class SendCoinsRecipient;
+class QStringListModel;
 
 namespace Ui {
 class ReceiveWidget;
@@ -30,10 +31,11 @@ class ReceiveWidget : public PWidget
     Q_OBJECT
 
 public:
-    explicit ReceiveWidget(PIVXGUI* parent);
+    explicit ReceiveWidget(OrganicLifeGUI* parent);
     ~ReceiveWidget();
 
     void loadWalletModel() override;
+    void clearWalletModel() override;
 
 public Q_SLOTS:
     void onRequestClicked();
@@ -52,6 +54,7 @@ private Q_SLOTS:
     void filterChanged(const QString& str);
 
 private:
+    friend class PQWidgetTests;
     Ui::ReceiveWidget *ui{nullptr};
 
     FurAbstractListItemDelegate *delegate{nullptr};
@@ -76,6 +79,10 @@ private:
     bool isShowingDialog{false};
     // Whether the main section is presenting a shielded address or a regular one
     bool shieldedMode{false};
+    QString pqBackupDirectory;
+    QStringListModel* pqAddresses{nullptr};
+    QPointer<QDialog> activeRequestDialog;
+    void refreshPQAddresses();
 
 };
 

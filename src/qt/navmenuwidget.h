@@ -8,7 +8,8 @@
 #include "pwidget.h"
 #include <QWidget>
 
-class PIVXGUI;
+class OrganicLifeGUI;
+class QToolButton;
 
 namespace Ui {
 class NavMenuWidget;
@@ -19,32 +20,33 @@ class NavMenuWidget : public PWidget
     Q_OBJECT
 
 public:
-    explicit NavMenuWidget(PIVXGUI* mainWindow, QWidget *parent = nullptr);
+    explicit NavMenuWidget(OrganicLifeGUI* mainWindow, QWidget *parent = nullptr);
     ~NavMenuWidget();
 
     void loadWalletModel() override;
+    void clearWalletModel() override;
     virtual void showEvent(QShowEvent *event) override;
 
 public Q_SLOTS:
-    void selectSettings();
-    void onShowHideColdStakingChanged(bool show);
+    void selectPage(const QString& name);
+    void setThemeState(bool isLightTheme);
+    void setWalletName(const QString& walletName);
 
-private Q_SLOTS:
-    void onSendClicked();
-    void onDashboardClicked();
-    void onAddressClicked();
-    void onMasterNodesClicked();
-    void onColdStakingClicked();
-    void onGovClicked();
-    void onSettingsClicked();
-    void onReceiveClicked();
-    void updateButtonStyles();
+Q_SIGNALS:
+    void themeToggleRequested();
+    void walletLockRequested(QWidget* anchor);
+    void walletSelectorRequested();
+
 private:
     Ui::NavMenuWidget *ui;
-    QList<QWidget*> btns;
+    QList<QToolButton*> btns;
+    QToolButton* themeButton{nullptr};
+    QToolButton* lockButton{nullptr};
+    QToolButton* walletSelectorButton{nullptr};
+    QToolButton* transactionsButton{nullptr};
 
     void connectActions();
-    void onNavSelected(QWidget* active, bool startup = false);
+    void refreshWalletAccess(bool light);
 
     bool init = false;
 };

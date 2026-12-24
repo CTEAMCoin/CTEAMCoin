@@ -106,13 +106,14 @@ SET(QT_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/transactiontablemodel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/walletmodel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/walletmodeltransaction.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/pivxgui.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/organiclifegui.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/loadingdialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/pwidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/focuseddialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/guitransactionsutils.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/snackbar.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/navmenuwidget.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/pqwalletui.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/lockunlock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/receivedialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/furabstractlistitemdelegate.cpp
@@ -150,20 +151,17 @@ SET(QT_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/addresseswidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/defaultdialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/coldstakingwidget.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/mnselectiondialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/proposalcard.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/votedialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/createproposaldialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/proposalinfodialog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/governancewidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/backupwallet.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/settings/bittoolwidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/consolewidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/displayoptionswidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/faqwidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/informationwidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/mainoptionswidget.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/settings/signmessagewidgets.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/walletoptionswidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/walletrepairwidget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/settings/exportcsv.cpp
@@ -228,24 +226,23 @@ endif()
 add_custom_target(translations_target ALL DEPENDS ${QM})
 
 if (QT_VERSION_MAJOR EQUAL 6)
-    qt_add_resources(QRC_RESOURCE pivx.qrc)
-    qt_add_resources(QRC_LOCALE_RESOURCE pivx_locale.qrc)
+    qt_add_resources(QRC_RESOURCE organiclife.qrc)
+    qt_add_resources(QRC_LOCALE_RESOURCE organiclife_locale.qrc)
 else()
-    qt5_add_resources(QRC_RESOURCE pivx.qrc)
-    qt5_add_resources(QRC_LOCALE_RESOURCE pivx_locale.qrc)
+    qt5_add_resources(QRC_RESOURCE organiclife.qrc)
+    qt5_add_resources(QRC_LOCALE_RESOURCE organiclife_locale.qrc)
 endif()
 
-add_executable(cteam-qt pivx.cpp ${QM} ${QRC_RESOURCE} ${QRC_LOCALE_RESOURCE})
+add_executable(cteam-qt organiclife.cpp ${QM} ${QRC_RESOURCE} ${QRC_LOCALE_RESOURCE})
 add_dependencies(cteam-qt translations_target libunivalue libsecp256k1 libzcashrust leveldb crc32c bls)
-target_include_directories(cteam-qt PUBLIC ${ENDIAN_INCLUDES} ${GMP_INCLUDE_DIR} ${Boost_INCLUDE_DIRS} ${sodium_INCLUDE_DIR})
+target_include_directories(cteam-qt PUBLIC ${ENDIAN_INCLUDES} ${Boost_INCLUDE_DIRS} ${sodium_INCLUDE_DIR})
 target_link_libraries(cteam-qt
         qt_stuff
         univalue
-        SERVER_A WALLET_A COMMON_A ZEROCOIN_A UTIL_A SAPLING_A BITCOIN_CRYPTO_A CLI_A
+        SERVER_A WALLET_A COMMON_A UTIL_A SAPLING_A BITCOIN_CRYPTO_A CLI_A
         leveldb crc32c secp256k1 rustzcash bls
         ${BerkeleyDB_LIBRARIES} ${Boost_LIBRARIES} ${LIBEVENT_LIB}
-        ${sodium_LIBRARY_RELEASE} ${GMP_LIBRARY}
-        -ldl pthread
+        ${sodium_LIBRARY_RELEASE}         -ldl pthread
         )
 if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
     target_link_libraries(cteam-qt "-framework Cocoa")

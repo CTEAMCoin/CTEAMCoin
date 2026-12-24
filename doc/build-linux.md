@@ -109,7 +109,7 @@ Running
 Data Directory
 --------------
 
-`~/.cteam/`
+`~/.organiclife/`
 
 Systemd Service (Optional)
 --------------------------

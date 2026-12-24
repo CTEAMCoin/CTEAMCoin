@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -8,12 +8,17 @@
 
 #include "addresstablemodel.h"
 #include "bitcoinunits.h"
+#include "chainparams.h"
 #include "guiutil.h"
 #include "optionsmodel.h"
+#include "policy/policy.h"
+#include "pqaddress.h"
+#include "pqtransaction.h"
+#include <wallet/pqshieldedkey.h>
 #include "qtutils.h"
 #include "sendmemodialog.h"
 
-SendMultiRow::SendMultiRow(PIVXGUI* _window, PWidget *parent) :
+SendMultiRow::SendMultiRow(OrganicLifeGUI* _window, PWidget *parent) :
     PWidget(_window, parent),
     ui(new Ui::SendMultiRow),
     iconNumber(new QPushButton())
@@ -61,6 +66,13 @@ SendMultiRow::SendMultiRow(PIVXGUI* _window, PWidget *parent) :
 
     connect(ui->lineEditAmount, &QLineEdit::textChanged, this, &SendMultiRow::amountChanged);
     connect(ui->lineEditAddress, &QLineEdit::textChanged, [this](){addressChanged(ui->lineEditAddress->text());});
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (pqshwallet::Available()) {
+        ui->lineEditAddress->setTextMargins(0, 0, 54, 0);
+        connect(ui->lineEditAddress, &QLineEdit::textChanged, this, &SendMultiRow::onValueChanged);
+        connect(ui->checkboxSubtractFeeFromAmount, &QCheckBox::toggled, this, &SendMultiRow::onValueChanged);
+    }
+#endif
     connect(btnContact, &QAction::triggered, [this](){Q_EMIT onContactsClicked(this);});
     connect(ui->btnMenu, &QPushButton::clicked, [this](){Q_EMIT onMenuClicked(this);});
     connect(ui->btnAddMemo, &QPushButton::clicked, this, &SendMultiRow::onMemoClicked);
@@ -108,10 +120,19 @@ bool SendMultiRow::launchMemoDialog()
 
 bool SendMultiRow::addressChanged(const QString& str, bool fOnlyValidate)
 {
+    if (!walletModel) return false;
     if (!str.isEmpty()) {
         QString trimmedStr = str.trimmed();
         bool isShielded = false;
-        const bool valid = walletModel->validateAddress(trimmedStr, this->onlyStakingAddressAccepted, isShielded);
+        bool valid = walletModel->validateAddress(trimmedStr, this->onlyStakingAddressAccepted, isShielded);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        pqshwallet::Recipient receiver;
+        if (!valid && !onlyStakingAddressAccepted && pqshwallet::DecodeAddress(trimmedStr.toStdString(), receiver))
+        {
+            valid = isShielded = true;
+            if (!fOnlyValidate) ui->lineEditAddress->setCursorPosition(0);
+        }
+#endif
         if (!valid) {
             // check URI
             SendCoinsRecipient rcp;
@@ -160,7 +181,7 @@ void SendMultiRow::loadWalletModel()
 
 void SendMultiRow::updateDisplayUnit()
 {
-    // Update edit text..
+    if (!walletModel || !walletModel->getOptionsModel()) return;
     displayUnit = walletModel->getOptionsModel()->getDisplayUnit();
 }
 
@@ -202,7 +223,19 @@ bool SendMultiRow::validate()
     }
 
     // Reject dust outputs:
-    if (retval && GUIUtil::isDust(address, value)) {
+    bool isDust = false;
+    if (retval && Params().SupportsPQ()) {
+        pq::KeyID id;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        pqshwallet::Recipient receiver;
+        if (!pqshwallet::DecodeAddress(address.toStdString(), receiver))
+#endif
+        isDust = !pq::DecodeAddress(address.toStdString(), Params().NetworkIDString(), id) ||
+                 IsDust(CTxOut(value, pq::GetScript(id)), dustRelayFee);
+    } else if (retval) {
+        isDust = GUIUtil::isDust(address, value);
+    }
+    if (isDust) {
         setCssEditLine(ui->lineEditAmount, false, true);
         retval = false;
     }
@@ -215,10 +248,25 @@ SendCoinsRecipient SendMultiRow::getValue()
     recipient.address = getAddress();
     recipient.label = ui->lineEditDescription->text();
     recipient.amount = getAmountValue();
-    auto dest = Standard::DecodeDestination(recipient.address.toStdString());
-    recipient.isShieldedAddr = boost::get<libzcash::SaplingPaymentAddress>(&dest);
-    recipient.fSubtractFee = getSubtractFeeFromAmount();
+    if (Params().SupportsPQ()) {
+        recipient.isShieldedAddr = false;
+        recipient.fSubtractFee = getSubtractFeeFromAmount();
+    } else {
+        auto dest = Standard::DecodeDestination(recipient.address.toStdString());
+        recipient.isShieldedAddr = boost::get<libzcash::SaplingPaymentAddress>(&dest);
+        recipient.fSubtractFee = getSubtractFeeFromAmount();
+    }
     return recipient;
+}
+
+void SendMultiRow::setPQMode(bool enabled)
+{
+    ui->labelSubtitleDescription->setVisible(!enabled);
+    ui->lineEditDescription->setVisible(!enabled);
+    ui->checkboxSubtractFeeFromAmount->setVisible(true);
+    ui->btnAddMemo->setVisible(!enabled);
+    btnContact->setVisible(!enabled);
+    if (enabled) recipient.message.clear();
 }
 
 QString SendMultiRow::getAddress()

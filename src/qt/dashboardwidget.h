@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -7,6 +7,7 @@
 #define PIVX_QT_DASHBOARDWIDGET_H
 
 #include "chartutils.h"
+#include "clientmodel.h"
 #include "furabstractlistitemdelegate.h"
 #include "furlistrow.h"
 #include "pwidget.h"
@@ -33,9 +34,9 @@
 #ifdef USE_QTCHARTS
 
 #include <QtCharts/QChartView>
-#include <QtCharts/QBarSeries>
+#include <QtCharts/QLineSeries>
+#include <QtCharts/QAreaSeries>
 #include <QtCharts/QBarCategoryAxis>
-#include <QtCharts/QBarSet>
 #include <QtCharts/QChart>
 #include <QtCharts/QValueAxis>
 
@@ -45,8 +46,11 @@ using namespace QtCharts;
 
 #endif
 
-class PIVXGUI;
+class OrganicLifeGUI;
 class WalletModel;
+class QLabel;
+class QPushButton;
+class QVBoxLayout;
 class GovernanceDialogTests;
 
 namespace Ui {
@@ -105,27 +109,31 @@ class DashboardWidget : public PWidget
     Q_OBJECT
 
 public:
-    explicit DashboardWidget(PIVXGUI* _window);
+    explicit DashboardWidget(OrganicLifeGUI* _window);
     ~DashboardWidget();
 
     void loadWalletModel() override;
     void clearWalletModel() override;
     void loadChart();
-
-    void run(int type) override;
-    void onError(QString error, int type) override;
+    void setTransactionsOnly(bool transactionsOnly);
 
 public Q_SLOTS:
-    void walletSynced(bool isSync);
+    void setChainSyncState(ChainSyncState state);
     /**
      * Show incoming transaction notification for new transactions.
      * The new items are those between start and end inclusive, under the given parent item.
     */
     void processNewTransaction(const QModelIndex& parent, int start, int /*end*/);
     void prepareTransactionInsertionAnimation(const QModelIndex& parent, int start, int end);
+    void setNumConnections(int count);
+    void setStakingStatusActive(bool active);
+    void setBlockHeight(int height);
 Q_SIGNALS:
     /** Notify that a new transaction appeared */
     void incomingTransaction(const QString& date, int unit, const CAmount& amount, const QString& type, const QString& address);
+    void networkToolsRequested();
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 private Q_SLOTS:
     void handleTransactionClicked(const QModelIndex &index);
     void changeTheme(bool isLightTheme, QString &theme) override;
@@ -145,6 +153,7 @@ private Q_SLOTS:
 
 private:
     friend class GovernanceDialogTests;
+    friend class PQWidgetTests;
 
     Ui::DashboardWidget *ui{nullptr};
     FurAbstractListItemDelegate* txViewDelegate{nullptr};
@@ -152,11 +161,50 @@ private:
     TxViewHolder* txHolder{nullptr};
     TransactionTableModel* txModel{nullptr};
     int nDisplayUnit{-1};
-    bool isSync{false};
+    ChainSyncState syncState{ChainSyncState::Syncing};
     QPixmap preInsertViewportSnapshot;
     bool txInsertAnimationPending{false};
     QPersistentModelIndex animatedTxProxyIndex;
     QPointer<QVariantAnimation> txRowFadeAnimation;
+
+    // V2 stat row
+    void updateActionIcons(bool light);
+    void updateSyncLabel();
+    void showWalletHealth();
+    QPushButton* sendButton{nullptr};
+    QPushButton* receiveButton{nullptr};
+    QLabel* statValueAvailable{nullptr};
+    QLabel* statValueStaking{nullptr};
+    QLabel* statValueRewards{nullptr};
+    QLabel* headerAvailableBalance{nullptr};
+    QLabel* dashboardSyncStatus{nullptr};
+    QLabel* dashboardConnectionStatus{nullptr};
+    QLabel* dashboardStakingStatus{nullptr};
+    QLabel* dashboardSyncIcon{nullptr};
+    QLabel* dashboardConnectionIcon{nullptr};
+    QLabel* dashboardStakingIcon{nullptr};
+    QLabel* dashboardBlockHeight{nullptr};
+    QWidget* dashboardSyncBadge{nullptr};
+    QWidget* dashboardConnectionBadge{nullptr};
+    QWidget* dashboardStakingBadge{nullptr};
+    QWidget* dashboardHeader{nullptr};
+    QWidget* topCardsContainer{nullptr};
+    QWidget* recentTransactionsCard{nullptr};
+    QWidget* chartBody{nullptr};
+    QWidget* chartContent{nullptr};
+    QWidget* periodFilterRow{nullptr};
+    QWidget* analyticsCard{nullptr};
+    QPushButton* chartToggle{nullptr};
+    int chartBottomStretchIdx{-1};
+    bool chartExpanded{true};
+    bool transactionsOnly{false};
+    int dashboardConnectionCount{0};
+    int dashboardCurrentBlockHeight{0};
+    bool dashboardStakingActive{false};
+    void setChartExpanded(bool expanded);
+    void animateSection(QWidget* body, bool expand, const std::function<void()>& onFinish = nullptr);
+    void updateStatBalances(const interfaces::WalletBalances& balances);
+    void updateStatRewards();
 
     void changeSort(int nSortIndex);
     void startInsertedRowAnimations(const QModelIndex& proxyIndex);
@@ -164,19 +212,22 @@ private:
 
 #ifdef USE_QTCHARTS
 
-    int64_t lastRefreshTime{0};
+    QTimer* chartRefreshTimer{nullptr};
     std::atomic<bool> isLoading;
 
     // Chart
     TransactionFilterProxy* stakesFilter{nullptr};
     bool isChartInitialized{false};
 	    QChartView *chartView{nullptr};
-	    QBarSeries *series{nullptr};
-	    QBarSet *set0{nullptr};
-	    QBarSet *set1{nullptr};
+	    QLineSeries *stakesLine{nullptr};
+	    QAreaSeries *areaStakes{nullptr};
+	    QLineSeries *mnLine{nullptr};
 
 	    QBarCategoryAxis *axisX{nullptr};
 	    QValueAxis *axisY{nullptr};
+	    QWidget* chartTimeline{nullptr};
+	    QList<QLabel*> chartTimelineLabels;
+	    QLabel* chartValueTooltip{nullptr};
 
 	    QChart *chart{nullptr};
     bool isChartMin{false};
@@ -194,7 +245,6 @@ private:
     bool hasStakes{false};
     bool fShowCharts{true};
     std::atomic<bool> filterUpdateNeeded{false};
-    QPointer<QVariantAnimation> chartBarsAnimation;
 
     void initChart();
     void showHideEmptyChart(bool show, bool loading, bool forceView = false);
@@ -210,11 +260,13 @@ private:
     void resolveMonthWindowForFilters();
     void pageMonthWindow(bool goLeft);
     void updateMonthArrowState();
+    void updateChartTimelineGeometry();
     int monthDaysInFilter() const;
 
 private Q_SLOTS:
     void onChartRefreshed();
     void onHideChartsChanged(bool fHide);
+    void onChartPointHovered(const QPointF& point, bool state);
 
 #endif
 

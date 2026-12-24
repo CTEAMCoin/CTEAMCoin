@@ -1,11 +1,13 @@
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2016-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "consensus/legacy_commitment.h"
 #include "txdb.h"
+#include "chainparams.h"
 
 #include "clientversion.h"
 #include "pow.h"
@@ -16,7 +18,7 @@
 
 #include <stdint.h>
 
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 
 static const char DB_COIN = 'C';
 static const char DB_COINS = 'c';
@@ -75,12 +77,45 @@ std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const {
     return vhashHeadBlocks;
 }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+bool CCoinsViewDB::GetPQShieldedRecord(const pqshielded::Bytes& key, pqshielded::Bytes& value) const
+{
+    if (!pqshielded::ValidRecord(key, nullopt)) throw std::logic_error("invalid shielded record key");
+    value.clear();
+    CDataStream stream(SER_DISK, db.GetSerializationVersion());
+    if (!db.ReadDataStream(std::make_pair('P', key), stream)) return false;
+    try {
+        const auto size = ReadCompactSize(stream);
+        if (size > pqshielded::MAX_RECORD_VALUE || size != stream.size()) throw std::ios_base::failure("invalid record length");
+        value.assign(stream.begin(), stream.end());
+    } catch (const std::exception&) {
+        throw dbwrapper_error("Corrupt experimental shielded chainstate record");
+    }
+    return true;
+}
+#endif
+
 bool CCoinsViewDB::BatchWrite(CCoinsMap& mapCoins,
                               const uint256& hashBlock,
                               const uint256& hashSaplingAnchor,
                               CAnchorsSaplingMap& mapSaplingAnchors,
                               CNullifiersMap& mapSaplingNullifiers)
 {
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    pqshielded::RecordChanges records;
+    return BatchWritePQ(mapCoins, hashBlock, hashSaplingAnchor, mapSaplingAnchors, mapSaplingNullifiers, records);
+}
+bool CCoinsViewDB::BatchWritePQ(CCoinsMap& mapCoins, const uint256& hashBlock, const uint256& hashSaplingAnchor,
+                               CAnchorsSaplingMap& mapSaplingAnchors, CNullifiersMap& mapSaplingNullifiers,
+                               pqshielded::RecordChanges& records)
+{
+    for (const auto& entry : records) if (!pqshielded::ValidRecord(entry.first, entry.second)) return false;
+#endif
+#ifdef OLC_PQ_DAEMON
+    // Reject unsupported state before consuming any of the caller's coin updates.
+    if (!hashSaplingAnchor.IsNull() && hashSaplingAnchor != EmptyLegacyCommitment()) return false;
+    if (!mapSaplingAnchors.empty() || !mapSaplingNullifiers.empty()) return false;
+#endif
     CDBBatch batch(db.GetSerializationVersion());
     size_t count = 0;
     size_t changed = 0;
@@ -117,7 +152,9 @@ bool CCoinsViewDB::BatchWrite(CCoinsMap& mapCoins,
         count++;
         CCoinsMap::iterator itOld = it++;
         mapCoins.erase(itOld);
-        if (batch.SizeEstimate() > batch_size) {
+        // The atomic coin batch is the commit decision for the staged EvoDB
+        // changes. A PQ flush includes UTXOs, shielded state and its tip.
+        if (!Params().SupportsPQ() && batch.SizeEstimate() > batch_size) {
             LogPrint(BCLog::COINDB, "Writing partial batch of %.2f MiB\n", batch.SizeEstimate() * (1.0 / 1048576.0));
             db.WriteBatch(batch);
             batch.Clear();
@@ -131,15 +168,39 @@ bool CCoinsViewDB::BatchWrite(CCoinsMap& mapCoins,
         }
     }
 
+#ifndef OLC_PQ_DAEMON
     // Write Sapling
     BatchWriteSapling(hashSaplingAnchor, mapSaplingAnchors, mapSaplingNullifiers, batch);
+#else
+    batch.Write('z', EmptyLegacyCommitment());
+#endif
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    // Pool records and the consistent best-block marker share the final LevelDB batch.
+    for (const auto& entry : records) {
+        const auto key = std::make_pair('P', entry.first);
+        if (entry.second) batch.Write(key, *entry.second);
+        else batch.Erase(key);
+    }
+#endif
 
     // In the last batch, mark the database as consistent with hashBlock again.
     batch.Erase(DB_HEAD_BLOCKS);
     batch.Write(DB_BEST_BLOCK, hashBlock);
 
     LogPrint(BCLog::COINDB, "Writing final batch of %.2f MiB\n", batch.SizeEstimate() * (1.0 / 1048576.0));
-    bool ret = db.WriteBatch(batch);
+    const bool atomic = Params().SupportsPQ();
+    bool ret = db.WriteBatch(batch, atomic);
+    if (ret && atomic && crash_simulate > 0 && !old_tip.IsNull() && old_tip != hashBlock) {
+        static FastRandomContext rng;
+        if (rng.randrange(crash_simulate) == 0) {
+            LogPrintf("Simulating a crash. Goodbye.\n");
+            _Exit(0);
+        }
+    }
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (ret) records.clear();
+#endif
     LogPrint(BCLog::COINDB, "Committed %u changed transaction outputs (out of %u) to coin database...\n", (unsigned int)changed, (unsigned int)count);
     return ret;
 }
@@ -149,7 +210,7 @@ size_t CCoinsViewDB::EstimateSize() const
     return db.EstimateSize(DB_COIN, (char)(DB_COIN+1));
 }
 
-CBlockTreeDB::CBlockTreeDB(size_t nCacheSize, bool fMemory, bool fWipe) : CDBWrapper(GetDataDir() / "blocks" / "index", nCacheSize, fMemory, fWipe, DBI_SER_VERSION_NO_ZC)
+CBlockTreeDB::CBlockTreeDB(size_t nCacheSize, bool fMemory, bool fWipe) : CDBWrapper(GetDataDir() / "blocks" / "index", nCacheSize, fMemory, fWipe, DBI_SER_VERSION_CHAIN_MINT)
 {
 }
 
@@ -299,6 +360,9 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
         if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
             CDiskBlockIndex diskindex;
             if (pcursor->GetValue(diskindex)) {
+                if (!diskindex.fHasChainMinted) {
+                    return error("%s: block index lacks cumulative issuance data; restart with -reindex", __func__);
+                }
                 // Construct block index object
                 CBlockIndex* pindexNew = insertBlockIndex(diskindex.GetBlockHash());
                 pindexNew->pprev = insertBlockIndex(diskindex.hashPrev);
@@ -313,12 +377,12 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
                 pindexNew->nNonce = diskindex.nNonce;
                 pindexNew->nStatus = diskindex.nStatus;
                 pindexNew->nTx = diskindex.nTx;
+                pindexNew->nChainMinted = diskindex.nChainMinted;
 
                 // sapling
                 pindexNew->nSaplingValue  = diskindex.nSaplingValue;
                 pindexNew->hashFinalSaplingRoot = diskindex.hashFinalSaplingRoot;
 
-                //zerocoin
                 pindexNew->nAccumulatorCheckpoint = diskindex.nAccumulatorCheckpoint;
 
                 //Proof Of Stake
@@ -340,116 +404,6 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
     }
 
     return true;
-}
-
-CZerocoinDB::CZerocoinDB(size_t nCacheSize, bool fMemory, bool fWipe) : CDBWrapper(GetDataDir() / "zerocoin", nCacheSize, fMemory, fWipe)
-{
-}
-
-bool CZerocoinDB::WriteCoinSpendBatch(const std::vector<std::pair<CBigNum, uint256> >& spendInfo)
-{
-    CDBBatch batch(GetSerializationVersion());
-    size_t count = 0;
-    for (std::vector<std::pair<CBigNum, uint256> >::const_iterator it=spendInfo.begin(); it != spendInfo.end(); it++) {
-        CBigNum bnSerial = it->first;
-        CDataStream ss(SER_GETHASH, 0);
-        ss << bnSerial;
-        uint256 hash = Hash(ss.begin(), ss.end());
-        batch.Write(std::make_pair('s', hash), it->second);
-        ++count;
-    }
-
-    LogPrint(BCLog::COINDB, "Writing %u coin spends to db.\n", (unsigned int)count);
-    return WriteBatch(batch, true);
-}
-
-bool CZerocoinDB::ReadCoinSpend(const CBigNum& bnSerial, uint256& txHash)
-{
-    CDataStream ss(SER_GETHASH, 0);
-    ss << bnSerial;
-    uint256 hash = Hash(ss.begin(), ss.end());
-
-    return Read(std::make_pair('s', hash), txHash);
-}
-
-bool CZerocoinDB::EraseCoinSpend(const CBigNum& bnSerial)
-{
-    CDataStream ss(SER_GETHASH, 0);
-    ss << bnSerial;
-    uint256 hash = Hash(ss.begin(), ss.end());
-
-    return Erase(std::make_pair('s', hash));
-}
-
-// Legacy Zerocoin Database
-static const char LZC_ACCUMCS = 'A';
-//static const char LZC_MAPSUPPLY = 'M'; // TODO: add removal for LZC_MAPSUPPLY key-value if is found in db
-
-bool CZerocoinDB::WriteAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom, const int nHeight)
-{
-    return Write(std::make_pair(LZC_ACCUMCS, std::make_pair(nChecksum, denom)), nHeight);
-}
-
-bool CZerocoinDB::ReadAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom, int& nHeightRet)
-{
-    return Read(std::make_pair(LZC_ACCUMCS, std::make_pair(nChecksum, denom)), nHeightRet);
-}
-
-bool CZerocoinDB::EraseAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom)
-{
-    return Erase(std::make_pair(LZC_ACCUMCS, std::make_pair(nChecksum, denom)));
-}
-
-bool CZerocoinDB::ReadAll(std::map<std::pair<uint32_t, libzerocoin::CoinDenomination>, int>& mapCheckpoints)
-{
-    std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(std::make_pair(LZC_ACCUMCS, std::make_pair((uint32_t) 0, libzerocoin::CoinDenomination::ZQ_ERROR)));
-    while (pcursor->Valid()) {
-        boost::this_thread::interruption_point();
-        std::pair<char, std::pair<uint32_t, libzerocoin::CoinDenomination>> key;
-        if (pcursor->GetKey(key) && key.first == LZC_ACCUMCS) {
-            int height;
-            if (pcursor->GetValue(height)) {
-                mapCheckpoints[key.second] = height;
-                pcursor->Next();
-            } else {
-                return error("%s : failed to read value", __func__);
-            }
-        } else {
-            break;
-        }
-    }
-
-    LogPrintf("%s: Total acc checksum records: %d\n", __func__, mapCheckpoints.size());
-    return true;
-}
-
-void CZerocoinDB::WipeAccChecksums()
-{
-    std::unique_ptr<CDBIterator> pcursor(NewIterator());
-    pcursor->Seek(std::make_pair(LZC_ACCUMCS, std::make_pair((uint32_t) 0, libzerocoin::CoinDenomination::ZQ_ERROR)));
-    std::set<std::pair<char, std::pair<uint32_t, libzerocoin::CoinDenomination>>> setDelete;
-    while (pcursor->Valid()) {
-        boost::this_thread::interruption_point();
-        std::pair<char, std::pair<uint32_t, libzerocoin::CoinDenomination>> key;
-        if (pcursor->GetKey(key) && key.first == LZC_ACCUMCS) {
-            setDelete.insert(key);
-        } else {
-            break;
-        }
-        pcursor->Next();
-    }
-
-    int deleted = 0;
-    for (const auto& k : setDelete) {
-        if (!Erase(k)) {
-            LogPrintf("%s: failed to delete acc checksum %d-%d\n", __func__, k.second.first, k.second.second);
-        } else {
-            deleted++;
-        }
-    }
-
-    LogPrintf("%s: %d entries to delete. %d entries deleted\n", __func__, setDelete.size(), deleted);
 }
 
 namespace {
@@ -540,7 +494,9 @@ bool CCoinsViewDB::Upgrade() {
                 }
             }
             batch.Erase(key);
-            if (batch.SizeEstimate() > batch_size) {
+            // The atomic coin batch is the commit decision for the staged EvoDB
+        // changes. A PQ flush includes UTXOs, shielded state and its tip.
+        if (!Params().SupportsPQ() && batch.SizeEstimate() > batch_size) {
                 db.WriteBatch(batch);
                 batch.Clear();
             }
@@ -553,51 +509,22 @@ bool CCoinsViewDB::Upgrade() {
     return true;
 }
 
-Optional<int> AccumulatorCache::Get(uint32_t checksum, libzerocoin::CoinDenomination denom)
+#ifdef OLC_PQ_DAEMON
+bool CCoinsViewDB::GetSaplingAnchorAt(const uint256& root, SaplingMerkleTree& tree) const
 {
-    const auto& p = std::make_pair(checksum, denom);
-
-    // First check the map in-memory.
-    const auto it = mapCheckpoints.find(p);
-    if (it != mapCheckpoints.end()) {
-        return Optional<int>(it->second);
-    }
-
-    // Not found. Check disk.
-    int checksum_height = 0;
-    if (db->ReadAccChecksum(checksum, denom, checksum_height)) {
-        // save in memory and return
-        mapCheckpoints[p] = checksum_height;
-        return Optional<int>(checksum_height);
-    }
-
-    // Not found. Scan the chain.
-    return nullopt;
+    if (root != EmptyLegacyCommitment()) return false;
+    tree = {};
+    return true;
 }
 
-void AccumulatorCache::Set(uint32_t checksum, libzerocoin::CoinDenomination denom, int height)
+bool CCoinsViewDB::GetNullifier(const uint256& nf) const
 {
-    // Update memory cache
-    mapCheckpoints[std::make_pair(checksum, denom)] = height;
+    return db.Exists(std::make_pair('S', nf));
 }
 
-void AccumulatorCache::Erase(uint32_t checksum, libzerocoin::CoinDenomination denom)
+uint256 CCoinsViewDB::GetBestAnchor() const
 {
-    // Update memory cache and database
-    mapCheckpoints.erase(std::make_pair(checksum, denom));
-    db->EraseAccChecksum(checksum, denom);
+    uint256 root;
+    return db.Read('z', root) ? root : EmptyLegacyCommitment();
 }
-
-void AccumulatorCache::Flush()
-{
-    for (const auto& it : mapCheckpoints) {
-        // Write to disk
-        db->WriteAccChecksum(it.first.first, it.first.second, it.second);
-    }
-}
-
-void AccumulatorCache::Wipe()
-{
-    mapCheckpoints.clear();
-    db->WipeAccChecksums();
-}
+#endif

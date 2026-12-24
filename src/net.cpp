@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2015 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -479,16 +479,25 @@ void CConnman::DumpBanlist()
 {
     SweepBanned(); // clean unused entries (if bantime has expired)
 
-    if (!BannedSetIsDirty())
-        return;
+    // The scheduler and message handler both write the same banlist.dat.
+    // Serialize the entire snapshot/write sequence, but let RPCs update the
+    // live set while disk I/O is in progress.
+    static Mutex cs_dump_banlist;
+    LOCK(cs_dump_banlist);
+    banmap_t banmap;
+    {
+        LOCK(cs_setBanned);
+        if (!setBannedIsDirty) return;
+        banmap = setBanned;
+        // A later mutation must stay dirty even if this write succeeds.
+        setBannedIsDirty = false;
+    }
 
     int64_t nStart = GetTimeMillis();
-
     CBanDB bandb;
-    banmap_t banmap;
-    GetBanned(banmap);
-    if (bandb.Write(banmap)) {
-        SetBannedSetDirty(false);
+    if (!bandb.Write(banmap)) {
+        SetBannedSetDirty();
+        return;
     }
 
     LogPrint(BCLog::NET, "Flushed %d banned node ips/subnets to banlist.dat  %dms\n",
@@ -507,7 +516,6 @@ void CNode::CloseSocketDisconnect()
 
 bool CNode::DisconnectOldProtocol(int nVersionIn, int nVersionRequired)
 {
-    fDisconnect = false;
     if (nVersionIn < nVersionRequired) {
         LogPrintf("%s : peer=%d using obsolete version %i; disconnecting\n", __func__, id, nVersionIn);
         fDisconnect = true;
@@ -657,12 +665,6 @@ void CConnman::SweepBanned()
     }
 }
 
-bool CConnman::BannedSetIsDirty()
-{
-    LOCK(cs_setBanned);
-    return setBannedIsDirty;
-}
-
 void CConnman::SetBannedSetDirty(bool dirty)
 {
     LOCK(cs_setBanned); //reuse setBanned lock for the isDirty flag
@@ -736,6 +738,7 @@ void CNode::copyStats(CNodeStats& stats, const std::vector<bool>& m_asmap)
     X(nStartingHeight);
     {
         LOCK(cs_vSend);
+        stats.pqEncrypted = transport.Active() && fSuccessfullyConnected;
         X(mapSendBytesPerMsgCmd);
         X(nSendBytes);
     }
@@ -765,7 +768,7 @@ void CNode::copyStats(CNodeStats& stats, const std::vector<bool>& m_asmap)
         nPingUsecWait = GetTimeMicros() - nPingUsecStart;
     }
 
-    // Raw ping time is in microseconds, but show it to user as whole seconds (CTEAM users should be well used to small numbers with many decimal places by now :)
+    // Raw ping time is in microseconds, but show it to user as whole seconds (OrganicLife users should be well used to small numbers with many decimal places by now :)
     stats.dPingTime = (((double)nPingUsecTime) / 1e6);
     stats.dPingWait = (((double)nPingUsecWait) / 1e6);
 
@@ -800,7 +803,8 @@ bool CNode::ReceiveMsgBytes(const char* pch, unsigned int nBytes, bool& complete
         if (handled < 0)
             return false;
 
-        if (msg.in_data && msg.hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+        if (msg.in_data && msg.hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH +
+            (transport.required && msg.hdr.GetCommand() == "pqframe" ? PQTransport::OVERHEAD : 0)) {
             LogPrint(BCLog::NET, "Oversized message from peer=%i, disconnecting\n", GetId());
             return false;
         }
@@ -812,7 +816,7 @@ bool CNode::ReceiveMsgBytes(const char* pch, unsigned int nBytes, bool& complete
 
             // Store received bytes per message command
             // to prevent a memory DOS, only allow valid commands
-            mapMsgCmdSize::iterator i = mapRecvBytesPerMsgCmd.find(msg.hdr.pchCommand);
+            mapMsgCmdSize::iterator i = mapRecvBytesPerMsgCmd.find(msg.hdr.GetCommand());
             if (i == mapRecvBytesPerMsgCmd.end())
                 i = mapRecvBytesPerMsgCmd.find(NET_MESSAGE_COMMAND_OTHER);
             assert(i != mapRecvBytesPerMsgCmd.end());
@@ -2401,8 +2405,10 @@ CConnman::CConnman(uint64_t nSeed0In, uint64_t nSeed1In) : nSeed0(nSeed0In), nSe
 
     Options connOptions;
     Init(connOptions);
+#ifndef OLC_PQ_DAEMON
     // init tier two connections manager
-    m_tiertwo_conn_man = std::make_unique<TierTwoConnMan>(this);
+    m_tiertwo_conn_man = std::make_shared<TierTwoConnMan>(this);
+#endif
 }
 
 NodeId CConnman::GetNewNodeId()
@@ -2569,13 +2575,6 @@ bool CConnman::Start(CScheduler& scheduler, const Options& connOptions)
     SetThreadHeartbeatActive(m_threadHeartbeatAddCon, true);
     threadOpenAddedConnections = std::thread(&TraceThread<std::function<void()> >, "addcon", std::function<void()>(std::bind(&CConnman::ThreadOpenAddedConnections, this)));
 
-    // Start tier two connection manager
-    if (m_tiertwo_conn_man) {
-        TierTwoConnMan::Options opts;
-        opts.m_has_specified_outgoing = !connOptions.m_specified_outgoing.empty();
-        m_tiertwo_conn_man->start(scheduler, opts);
-    }
-
     if (connOptions.m_use_addrman_outgoing && !connOptions.m_specified_outgoing.empty()) {
         if (clientInterface) {
             clientInterface->ThreadSafeMessageBox(
@@ -2633,7 +2632,9 @@ void CConnman::Interrupt()
     condMsgProc.notify_all();
 
     interruptNet();
+#ifndef OLC_PQ_DAEMON
     if (m_tiertwo_conn_man) m_tiertwo_conn_man->interrupt();
+#endif
     InterruptSocks5(true);
 
     if (semOutbound) {
@@ -2686,8 +2687,10 @@ void CConnman::Stop()
     SetThreadHeartbeatActive(m_threadHeartbeatNet, false);
     SetThreadHeartbeatActive(m_threadHeartbeatMsgProc, false);
 
+#ifndef OLC_PQ_DAEMON
     // Stop tier two connection manager
     if (m_tiertwo_conn_man) m_tiertwo_conn_man->stop();
+#endif
 
     if (fAddressesInitialized)
     {
@@ -2877,10 +2880,12 @@ void CConnman::RemoveAskFor(const uint256& invHash, int invType)
 
 void CConnman::UpdateQuorumRelayMemberIfNeeded(CNode* pnode)
 {
+#ifndef OLC_PQ_DAEMON
     if (!pnode->m_masternode_iqr_connection && pnode->m_masternode_connection &&
         m_tiertwo_conn_man->isMasternodeQuorumRelayMember(WITH_LOCK(pnode->cs_mnauth, return pnode->verifiedProRegTxHash))) {
         pnode->m_masternode_iqr_connection = true;
     }
+#endif
 }
 
 void CConnman::RecordBytesRecv(uint64_t bytes)
@@ -3050,21 +3055,29 @@ bool CConnman::NodeFullyConnected(const CNode* pnode)
 
 void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg, bool allowOptimisticSend)
 {
-    size_t nMessageSize = msg.data.size();
-    size_t nTotalSize = nMessageSize + CMessageHeader::HEADER_SIZE;
-    LogPrint(BCLog::NET, "sending %s (%d bytes) peer=%d\n",  SanitizeString(msg.command.c_str()), nMessageSize, pnode->GetId());
-
-    std::vector<unsigned char> serializedHeader;
-    serializedHeader.reserve(CMessageHeader::HEADER_SIZE);
-    uint256 hash = Hash(msg.data.data(), msg.data.data() + nMessageSize);
-    CMessageHeader hdr(Params().MessageStart(), msg.command.c_str(), nMessageSize);
-    memcpy(hdr.pchChecksum, hash.begin(), CMessageHeader::CHECKSUM_SIZE);
-
-    CVectorWriter{SER_NETWORK, INIT_PROTO_VERSION, serializedHeader, 0, hdr};
-
     size_t nBytesSent = 0;
     {
         LOCK(pnode->cs_vSend);
+        if (pnode->transport.required && msg.command != "pqkem") {
+            if (msg.data.size() > MAX_PROTOCOL_MESSAGE_LENGTH ||
+                !pnode->transport.Seal(msg.command, msg.data)) {
+                pnode->transport.PoisonSend();
+                pnode->fDisconnect = true;
+                return;
+            }
+        }
+        size_t nMessageSize = msg.data.size();
+        size_t nTotalSize = nMessageSize + CMessageHeader::HEADER_SIZE;
+        LogPrint(BCLog::NET, "sending %s (%d bytes) peer=%d\n",  SanitizeString(msg.command.c_str()), nMessageSize, pnode->GetId());
+
+        std::vector<unsigned char> serializedHeader;
+        serializedHeader.reserve(CMessageHeader::HEADER_SIZE);
+        uint256 hash = Hash(msg.data.data(), msg.data.data() + nMessageSize);
+        CMessageHeader hdr(Params().MessageStart(), msg.command.c_str(), nMessageSize);
+        memcpy(hdr.pchChecksum, hash.begin(), CMessageHeader::CHECKSUM_SIZE);
+
+        CVectorWriter{SER_NETWORK, INIT_PROTO_VERSION, serializedHeader, 0, hdr};
+
         bool hasPendingData = !pnode->vSendMsg.empty();
         bool optimisticSend(allowOptimisticSend && pnode->vSendMsg.empty());
 

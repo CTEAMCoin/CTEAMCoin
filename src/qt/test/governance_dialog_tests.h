@@ -1,4 +1,4 @@
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -13,6 +13,7 @@ class GovernanceDialogTests : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void startupFontRendersBasicTextAndPreservesReadableChoice();
     void coinModeRequiresAmountDirectionAndAutoUnlock();
     void coinModeUiHasQuickPickButtonsAndNoManualUnlock();
     void coinModeQuickPicksUseProposalCapAndClampToLockable();
@@ -51,6 +52,7 @@ private Q_SLOTS:
     void roundedContainerDialogsSkipOpacityEffectInPerformanceMode();
     void roundedContainerDialogsEmitFramePacingDiagnostics();
     void roundedContainerDialogsKeepCenterLockedThroughoutPopFrames();
+    void roundedDialogStaysCenteredFromFirstPaint();
     void roundedContainerDialogsPerformanceModeAnimatesWholeDialogAsSingleUnit();
     void roundedContainerDialogsNonPerformanceModeAnimatesWholeDialogAndUsesLongerDurations();
     void roundedContainerDialogsAnimateCloseAsReverseWholeDialogPop();
@@ -70,7 +72,7 @@ private Q_SLOTS:
     void voteDialogActionButtonsUseDedicatedModernClasses();
     void voteDialogBodyUsesModernPanelClasses();
     void voteDialogModernBodyCssExistsInBothThemes();
-    void voteDialogHeaderUsesCteamAccentToneInBothThemes();
+    void voteDialogHeaderUsesOrganicLifeAccentToneInBothThemes();
     void voteDialogCloseButtonUsesThemeAwareIconClass();
     void voteDialogHeaderTitleUsesThemeAwareReadableColor();
     void containerDialogHeaderTitleUsesReadableDarkThemeColor();
@@ -85,16 +87,14 @@ private Q_SLOTS:
     void voteDialogSetsDirectionalVoteProperties();
     void voteDialogVoteTilesToggleFromBackgroundClick();
     void voteDialogVoteModeLabelsFitWithoutClipping();
-    void voteDialogModesReserveEqualBodyHeight();
     void voteDialogFooterAvoidsLegacyCenteringSpacers();
-    void masternodeModeShowsInlineSelectionList();
     void finishedProposalCardHidesVoteButton();
     void expiredProposalCardShowsExpiredStatus();
     void proposalCardShowsCycleBasedRemainingLabel();
     void voteDialogShowsCycleBasedRemainingLabel();
     void proposalCardShowsVoteCounts();
     void proposalCardRendersContainedYesNoProgressBars();
-    void proposalCardBarsBlendMnAndCoinVotes();
+    void proposalCardBarsUseCoinVotesOnly();
     void proposalCardUsesPremiumDropShadowEffect();
     void proposalCardUsesRoundedVoteRailsInBothThemes();
     void governanceHeaderSubtitleStaysCompactWithoutLegacyHeightCap();
@@ -111,34 +111,58 @@ private Q_SLOTS:
     void governanceHeaderCtaHasHoverTreatmentInBothThemes();
     void governanceHeaderCtaHoverStateTogglesInnerPanelProperty();
     void governanceHeaderBandAvoidsSeparateWarningFillAndReachesLeftEdge();
-    void governanceHeaderCtaMatchesHeaderHeight();
+    void governanceCreateProposalMatchesRailActionHeight();
     void governanceWarningBandUsesRoundedBorderInBothThemes();
     void governanceDashboardShellUsesSubtleDarkBorder();
     void mainScreenUiFormsUsePremiumHeaderContainers();
     void mainScreenWidgetsUseSharedPremiumHeaderClasses();
     void mainScreenPremiumHeaderStylesExistInBothThemes();
     void mainScreenWidgetsUseSharedPremiumRailClasses();
+    void dashboardConnectionBadgeOpensFocusedPeersConsole();
     void mainScreenPremiumRailStylesExistInBothThemes();
     void mainScreenWidgetsNormalizePremiumRailGutters();
     void premiumRailOptionTilesUseTallerSizingContract();
     void mainScreenWidgetsRemoveOuterHeaderInsets();
     void premiumRailOptionTilesWrapTextAndUseTighterStackSpacing();
     void premiumRailOptionTilesUseCtaStyleArrowChrome();
+    void mainScreensExposeSharedContentCardRoles();
     void qtStartupKeepsQt5HighDpiAttributes();
     void premiumHeadersRemainExpandableWithScaledFonts();
+    void walletShellKeepsBrandIslandOutsideNavigation();
+    void walletShellRedistributesLegacyTopBarUtilities();
+    void walletThemesUseApprovedGreenSemanticRoles();
+    void dashboardWidgetExposesApprovedFintechModules();
+    void dashboardBalanceCardOmitsMiniActivityFeed();
+    void dashboardCardsUseEqualHeightContract();
+    void dashboardPrimaryCardsAlignAndContainRewards();
+    void dashboardHeaderExposesCompactLiveStatusCluster();
+    void dashboardStatusBadgesExposeRestrainedSemanticStates();
+    void dashboardSyncBadgeDisplaysFlexibleBlockHeight();
+    void walletBrandIslandUsesThemeAwareLogoSurface();
+    void walletBrandIslandUsesOriginalTransparentLogoAsset();
+    void dashboardChartShowsValuesOnlyOnHover();
+    void dashboardTransactionsHeaderUsesCompactContract();
+    void transactionsNavigationShowsFocusedActivityView();
+    void dashboardChartFilterExcludesPremine();
     void dashboardWidgetUsesPremiumDashboardClasses();
     void dashboardWidgetThemesDefineRoundedScrollBarChrome();
     void dashboardWidgetPreservesTransactionAnimationHooks();
     void dashboardWidgetHeaderRemainsExpandableWithScaledFonts();
     void dashboardWidgetMergesRewardStatsAndChartIntoSidebarModule();
     void dashboardWidgetRestoresTransactionListVisibilityAfterWalletSwitch();
-    void masternodeWidgetRefreshesWhenModelLoadsConfiguredMasternodes();
+    void masternodeWidgetDoesNotExposeLegacyConfiguredMasternodes();
     void dashboardWidgetUsesSelfDescribingRewardTiles();
     void dashboardWidgetPrioritizesChartHeightWithProminentRewardMarkers();
+    void dashboardChartPeriodControlsStayInsideAnalyticsCard();
+    void dashboardChartKeepsReferenceCleanAxisTreatment();
+    void dashboardChartUsesVisibleCompactTimelineLabels();
     void voteDialogSubtitleKeepsStablePaddingAcrossModes();
-    void governanceModelRequiresFullTierTwoSyncForVotingGate();
     void clientModelConnectionRefreshRules();
+    void chainSyncDistinguishesStaleTipFromDownload();
     void topBarConnectionStyleTracksCurrentCount();
+    void lightThemeUtilitiesHaveVisibleChrome();
+    void transactionRowsUseColorCodedIconBadges();
+    void secondaryScreensUseOneFintechShell();
     void expandableButtonExpandsWhenInnerPushButtonReceivesHoverEntry();
     void expandableButtonCollapsesWhenMouseMovesOutsideWithoutLeaveEvent();
     void loadingDialogFullScreenHelperKeepsDialogInsideWalletWindow();
@@ -178,6 +202,8 @@ private Q_SLOTS:
     void proposalInfoDialogShowsCoinVoteTotals();
     void transactionRecordHandlesMalformedProposalMetadata();
     void createProposalDialogHasComfortableMinimumWidthForStepHeader();
+    void masternodeWizardStepLabelsDoNotClipWithScaledFonts();
+    void masternodeWizardUsesSharedBaseShowEvent();
     void txDetailDialogCentersOnParentWindow();
     void txDetailDialogUsesSharedDraggableHeaderChrome();
     void txDetailDialogCloseIconIsResolvedAtRuntime();
@@ -186,6 +212,8 @@ private Q_SLOTS:
     void txDetailDialogExposesAbandonActionPlaceholder();
     void txDetailDialogConflictActionVisibilityRules();
     void txDetailDialogConflictActionResolutionRules();
+    void sendRecipientFieldsStayInsideFormCard();
+    void sendScreenUsesAlignedOuterGrid();
     void sendWidgetRecoveryRulesForFailedBroadcast();
 };
 

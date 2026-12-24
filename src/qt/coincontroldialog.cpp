@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -14,6 +14,8 @@
 #include "guiutil.h"
 #include "optionsmodel.h"
 #include "policy/policy.h"
+#include "pqtransaction.h"
+#include "validation.h"
 #include "txmempool.h"
 #include "wallet/fees.h"
 #include "wallet/wallet.h"
@@ -203,7 +205,15 @@ CoinControlDialog::~CoinControlDialog()
 
 void CoinControlDialog::setModel(WalletModel* _model)
 {
+    if (model) disconnect(model, nullptr, this, nullptr);
     this->model = _model;
+    if (!model) {
+        ui->treeWidget->clear();
+        coinControl->SetNull();
+        reject();
+        return;
+    }
+    connect(model, &QObject::destroyed, this, &QDialog::reject);
 
     if (model && model->getOptionsModel() && model->getAddressTableModel()) {
         updateView();
@@ -211,6 +221,8 @@ void CoinControlDialog::setModel(WalletModel* _model)
         updateLabels();
     }
 }
+
+bool CoinControlDialog::hasModel() const { return !model.isNull(); }
 
 // (un)select all
 void CoinControlDialog::buttonSelectAllClicked()
@@ -505,6 +517,48 @@ TotalAmounts CoinControlDialog::getTotals() const
     std::vector<OutPointWrapper> vCoinControl;
     coinControl->ListSelected(vCoinControl);
 
+    if (Params().SupportsPQ()) {
+        CMutableTransaction estimate;
+        estimate.nVersion = CTransaction::SAPLING;
+        estimate.nType = CTransaction::PQ;
+        estimate.sapData = nullopt;
+        pq::Payload payload;
+        if (vCoinControl.size() > pq::LEGACY_MAX_INPUTS) payload.version = 2;
+        const size_t encodedInputs = std::min<size_t>(vCoinControl.size(), pq::MAX_INPUTS);
+        for (const auto& out : vCoinControl) {
+            estimate.vin.emplace_back(out.outPoint.hash, out.outPoint.n);
+            t.nAmount += out.value;
+        }
+        payload.authorizations.resize(encodedInputs);
+        t.nQuantity = vCoinControl.size();
+        for (const auto& amount : payAmounts) {
+            t.nPayAmount += amount.first;
+            if (amount.first > 0) {
+                const CTxOut output(amount.first, pq::GetScript(pq::KeyID{}));
+                estimate.vout.push_back(output);
+                t.fDust |= IsDust(output, dustRelayFee);
+            }
+        }
+        if (t.nQuantity) {
+            // One recipient plus change, with full ML-DSA authorization sizes.
+            if (estimate.vout.empty()) estimate.vout.emplace_back(0, pq::GetScript(pq::KeyID{}));
+            estimate.vout.emplace_back(0, pq::GetScript(pq::KeyID{}));
+            estimate.extraPayload = pq::EncodePayload(payload);
+            const size_t extraInputs = vCoinControl.size() > encodedInputs ?
+                                       vCoinControl.size() - encodedInputs : 0;
+            t.nBytes = GetSerializeSize(estimate, PROTOCOL_VERSION) + extraInputs * pq::AUTH_SIZE;
+            t.nPayFee = GetMinimumFee(t.nBytes, nTxConfirmTarget, mempool);
+            if (coinControl->fOverrideFeeRate)
+                t.nPayFee = std::max(GetRequiredFee(t.nBytes), coinControl->nFeeRate.GetFee(t.nBytes));
+            t.nPayFee = std::max(t.nPayFee, coinControl->nMinimumTotalFee);
+            t.nAfterFee = std::max<CAmount>(0, t.nAmount - t.nPayFee);
+            const CAmount rawChange = t.nAmount - t.nPayAmount - (subtractFeeFromAmount ? 0 : t.nPayFee);
+            t.fInsufficient = rawChange < 0;
+            t.nChange = std::max<CAmount>(0, rawChange);
+        }
+        return t;
+    }
+
     for (const OutPointWrapper& out : vCoinControl) {
         // Quantity
         t.nQuantity++;
@@ -564,6 +618,7 @@ TotalAmounts CoinControlDialog::getTotals() const
 
         if (t.nPayAmount > 0) {
             t.nChange = t.nAmount - t.nPayFee - t.nPayAmount;
+            t.fInsufficient = t.nChange < 0;
 
             // Never create dust outputs; if we would, just add the dust to the fee.
             CAmount dustThreshold = fSelectTransparent ? GetDustThreshold(dustRelayFee)
@@ -575,6 +630,7 @@ TotalAmounts CoinControlDialog::getTotals() const
 
             if (t.nChange == 0)
                 t.nBytes -= (fSelectTransparent ? CTXOUT_REGULAR_SIZE : SPENDDESCRIPTION_SIZE);
+            if (t.nChange < 0) t.nChange = 0;
         }
 
         // after fee
@@ -588,11 +644,14 @@ void CoinControlDialog::updateLabels()
     if (!model)
         return;
 
-    ui->labelTitle->setText(fSelectTransparent ?
+    const auto inputLimit = WITH_LOCK(cs_main, return Params().PQHardeningActive(chainActive.Height()+1); )
+        ? pq::MAX_INPUTS : pq::LEGACY_MAX_INPUTS;
+    ui->labelTitle->setText(Params().SupportsPQ() ? tr("Coin Control · select up to %1 coins").arg(inputLimit) : fSelectTransparent ?
             "Select CTEAM Outputs to Spend" :
             "Select Shielded CTEAM to Spend");
 
     const TotalAmounts& t = getTotals();
+    ui->pushButtonOk->setEnabled(!Params().SupportsPQ() || t.nQuantity <= inputLimit);
 
     // update SelectAll button state
     // if inputs selected > inputs unselected, set checked (label "Unselect All")
@@ -654,7 +713,7 @@ void CoinControlDialog::updateLabels()
     // Insufficient funds
     QLabel* label = findChild<QLabel*>("labelCoinControlInsuffFunds");
     if (label)
-        label->setVisible(t.nChange < 0);
+        label->setVisible(t.fInsufficient);
 }
 
 void CoinControlDialog::loadAvailableCoin(bool treeMode,
@@ -680,7 +739,7 @@ void CoinControlDialog::loadAvailableCoin(bool treeMode,
     itemOutput->setFlags(flgCheckbox);
     itemOutput->setCheckState(COLUMN_CHECKBOX, Qt::Unchecked);
 
-    // if listMode or change => show CTEAM address. In tree mode, address is not shown again for direct wallet address outputs
+    // if listMode or change => show OrganicLife address. In tree mode, address is not shown again for direct wallet address outputs
     if (!treeMode) {
         itemOutput->setText(COLUMN_ADDRESS, sWalletAddress);
     }else {
@@ -852,11 +911,13 @@ void CoinControlDialog::inform(const QString& text)
 void CoinControlDialog::clearPayAmounts()
 {
     payAmounts.clear();
+    subtractFeeFromAmount = false;
 }
 
-void CoinControlDialog::addPayAmount(const CAmount& amount, bool isShieldedRecipient)
+void CoinControlDialog::addPayAmount(const CAmount& amount, bool isShieldedRecipient, bool subtractFee)
 {
     payAmounts.emplace_back(amount, isShieldedRecipient);
+    subtractFeeFromAmount |= subtractFee;
 }
 
 void CoinControlDialog::updatePushButtonSelectAll(bool checked)

@@ -1,7 +1,7 @@
 # /etc/conf.d/cteamd: config file for /etc/init.d/cteamd
 
 # Config file location
-#BITCOIND_CONFIGFILE="/etc/cteam/CTEAM.conf"
+#BITCOIND_CONFIGFILE="/etc/cteampq/cteamcoin.conf"
 
 # What directory to write pidfile to?  (created and owned by $BITCOIND_USER)
 #BITCOIND_PIDDIR="/var/run/cteamd"
@@ -10,11 +10,11 @@
 #BITCOIND_PIDFILE="${BITCOIND_PIDDIR}/cteamd.pid"
 
 # Where to write cteamd data (be mindful that the blockchain is large)
-#BITCOIND_DATADIR="/var/lib/cteamd"
+#BITCOIND_DATADIR="/var/lib/cteampq"
 
 # User and group to own cteamd process
-#BITCOIND_USER="cteam"
-#BITCOIND_GROUP="cteam"
+#BITCOIND_USER="cteampq"
+#BITCOIND_GROUP="cteampq"
 
 # Path to cteamd executable
 #BITCOIND_BIN="/usr/bin/cteamd"

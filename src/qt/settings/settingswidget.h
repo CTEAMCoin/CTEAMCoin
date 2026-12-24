@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -10,17 +10,15 @@
 
 #include "pwidget.h"
 #include "settings/backupwallet.h"
-#include "settings/bittoolwidget.h"
 #include "settings/consolewidget.h"
 #include "settings/displayoptionswidget.h"
 #include "settings/exportcsv.h"
 #include "settings/informationwidget.h"
 #include "settings/mainoptionswidget.h"
-#include "settings/signmessagewidgets.h"
 #include "settings/walletoptionswidget.h"
 #include "settings/walletrepairwidget.h"
 
-class PIVXGUI;
+class OrganicLifeGUI;
 
 QT_BEGIN_NAMESPACE
 class QDataWidgetMapper;
@@ -35,7 +33,7 @@ class SettingsWidget : public PWidget
     Q_OBJECT
 
 public:
-    explicit SettingsWidget(PIVXGUI* parent);
+    explicit SettingsWidget(OrganicLifeGUI* parent);
     ~SettingsWidget();
 
     void loadClientModel() override;
@@ -54,11 +52,6 @@ private Q_SLOTS:
     // File
     void onFileClicked();
     void onBackupWalletClicked();
-    void onSignMessageClicked();
-
-    // Wallet Configuration
-    void onConfigurationClicked();
-    void onBipToolClicked();
     void onExportCSVClicked();
 
     // Options
@@ -87,8 +80,6 @@ private:
 
     SettingsBackupWallet *settingsBackupWallet{nullptr};
     SettingsExportCSV *settingsExportCsvWidget{nullptr};
-    SettingsBitToolWidget *settingsBitToolWidget{nullptr};
-    SettingsSignMessageWidgets *settingsSingMessageWidgets{nullptr};
     SettingsWalletRepairWidget *settingsWalletRepairWidget{nullptr};
     SettingsWalletOptionsWidget *settingsWalletOptionsWidget{nullptr};
     SettingsMainOptionsWidget *settingsMainOptionsWidget{nullptr};

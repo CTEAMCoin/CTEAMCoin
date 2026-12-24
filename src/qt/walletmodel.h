@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2016 The Dash developers
 // Copyright (c) 2017-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -18,10 +18,13 @@
 #include "operationresult.h"
 #include "support/allocators/zeroafterfree.h"
 
+#include <atomic>
+#include <mutex>
 #include <map>
 #include <vector>
 
 #include <QObject>
+#include <QPointer>
 #include <QFuture>
 #include <QSettings>
 #include <QSet>
@@ -106,7 +109,7 @@ public:
     }
 };
 
-/** Interface to CTEAM wallet from Qt view code. */
+/** Interface to OrganicLife wallet from Qt view code. */
 class WalletModel : public QObject
 {
     Q_OBJECT
@@ -156,6 +159,7 @@ public:
     bool isStakingStatusActive() const;
 
     bool hasWallet() { return wallet; };
+    CWallet* getWallet() const { return wallet; };
 
     bool isHDEnabled() const;
     bool isSaplingWalletEnabled() const;
@@ -167,7 +171,7 @@ public:
     QString getDisplayName() const;
     bool isPrimaryWallet() const;
 
-    interfaces::WalletBalances GetWalletBalances() { return m_cached_balances; };
+    interfaces::WalletBalances GetWalletBalances() { std::lock_guard<std::mutex> lock(m_balance_mutex); return m_cached_balances; };
 
     CAmount getBalance(const CCoinControl* coinControl = nullptr, bool fIncludeDelegated = true, bool fUnlockedOnly = false, bool fIncludeShielded = true) const;
     CAmount getUnlockedBalance(const CCoinControl* coinControl = nullptr, bool fIncludeDelegated = true, bool fIncludeShielded = true) const;
@@ -244,7 +248,7 @@ public:
     // Is wallet unlocked for staking only?
     bool isStakingOnlyUnlocked();
     // Wallet backup
-    bool backupWallet(const QString& filename);
+    bool backupWallet(const QString& filename, bool exclusive = false);
 
     // RAI object for unlocking wallet, returned by requestUnlock()
     class UnlockContext
@@ -262,7 +266,7 @@ public:
         UnlockContext& operator=(UnlockContext&& rhs) { CopyFrom(std::move(rhs)); return *this; }
 
     private:
-        WalletModel *wallet;
+        QPointer<WalletModel> wallet;
         bool valid;
         WalletModel::EncryptionStatus was_status;   // original status
         mutable bool relock; // mutable, as it can be set to false by copying
@@ -375,6 +379,7 @@ public:
     void stop();
 
 private:
+    friend class PQWidgetTests;
     CWallet* wallet{nullptr};
     // Simple Wallet interface.
     // todo: Goal would be to move every CWallet* call to the wallet wrapper and
@@ -389,10 +394,10 @@ private:
     std::unique_ptr<interfaces::Handler> m_handler_show_progress;
     std::unique_ptr<interfaces::Handler> m_handler_notify_watch_only_changed;
     std::unique_ptr<interfaces::Handler> m_handler_notify_walletbacked;
-    ClientModel* m_client_model;
+    ClientModel* m_client_model{nullptr};
 
     bool fHaveWatchOnly;
-    bool fForceCheckBalanceChanged;
+    std::atomic<bool> fForceCheckBalanceChanged{false};
 
     // Wallet has an options model for wallet-specific options
     // (transaction fee, for example)
@@ -402,14 +407,16 @@ private:
     TransactionTableModel* transactionTableModel;
 
     // Cache balance to be able to detect changes
+    std::mutex m_balance_mutex;
     interfaces::WalletBalances m_cached_balances;
 
     EncryptionStatus cachedEncryptionStatus;
     int cachedNumBlocks;
     uint256 m_cached_best_block_hash;
 
-    QTimer* pollTimer;
+    QTimer* pollTimer{nullptr};
     QFuture<void> pollFuture;
+    std::atomic<bool> m_processing_balance{false};
     QSet<QString> m_hiddenTransactionIds;
 
     interfaces::WalletBalances getBalances() { return walletWrapper.getBalances(); };
@@ -456,8 +463,6 @@ public Q_SLOTS:
     void balanceNotify();
     /* Update transaction model after wallet changes */
     void updateTxModelData();
-    /* Balance polling process finished */
-    void pollFinished();
     /* Wallet status might have changed */
     void updateStatus();
     /* New transaction, or transaction changed status */

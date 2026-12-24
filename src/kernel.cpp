@@ -2,7 +2,7 @@
 // Copyright (c) 2013-2014 The NovaCoin Developers
 // Copyright (c) 2014-2018 The BlackCoin Developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -10,13 +10,11 @@
 
 #include "db.h"
 #include "legacy/stakemodifier.h"
-#include "policy/policy.h"
-#include "script/interpreter.h"
+#include "pqtransaction.h"
 #include "stakeinput.h"
 #include "util/system.h"
 #include "utilmoneystr.h"
 #include "validation.h"
-#include "zpiv/zpos.h"
 
 /**
  * CStakeKernel Constructor
@@ -89,7 +87,7 @@ bool CStakeKernel::CheckKernelHash(bool fSkipLog) const
  */
 
 // helper function for CheckProofOfStake and GetStakeKernelHash
-static bool LoadStakeInput(const CBlock& block, std::unique_ptr<CStakeInput>& stake, int nHeight)
+static bool LoadStakeInput(const CBlock& block, std::unique_ptr<CStakeInput>& stake, const CBlockIndex* pindexPrev)
 {
     // Check that this is a PoS block
     if (!block.IsProofOfStake())
@@ -97,9 +95,7 @@ static bool LoadStakeInput(const CBlock& block, std::unique_ptr<CStakeInput>& st
 
     // Construct the stakeinput object
     const CTxIn& txin = block.vtx[1]->vin[0];
-    stake = txin.IsZerocoinSpend() ?
-            std::unique_ptr<CStakeInput>(CLegacyZPivStake::NewZPivStake(txin, nHeight)) :
-            std::unique_ptr<CStakeInput>(CPivStake::NewPivStake(txin, nHeight, block.nTime));
+    stake = std::unique_ptr<CStakeInput>(CPivStake::NewPivStake(txin, pindexPrev, block.nTime));
 
     return stake != nullptr;
 }
@@ -146,10 +142,9 @@ bool CheckProofOfStake(const CBlock& block, std::string& strError, const CBlockI
         strError = "null previous block index";
         return false;
     }
-    const int nHeight = pindexPrev->nHeight + 1;
     // Initialize stake input
     std::unique_ptr<CStakeInput> stakeInput;
-    if (!LoadStakeInput(block, stakeInput, nHeight)) {
+    if (!LoadStakeInput(block, stakeInput, pindexPrev)) {
         strError = "stake input initialization failed";
         return false;
     }
@@ -161,9 +156,6 @@ bool CheckProofOfStake(const CBlock& block, std::string& strError, const CBlockI
         return false;
     }
 
-    // zPoS disabled (ContextCheck) before blocks V7, and the tx input signature is in CoinSpend
-    if (stakeInput->IsZPIV()) return true;
-
     // Verify tx input signature
     CTxOut stakePrevout;
     if (!stakeInput->GetTxOutFrom(stakePrevout)) {
@@ -171,11 +163,9 @@ bool CheckProofOfStake(const CBlock& block, std::string& strError, const CBlockI
         return false;
     }
     const auto& tx = block.vtx[1];
-    const CTxIn& txin = tx->vin[0];
-    ScriptError serror;
-    if (!VerifyScript(txin.scriptSig, stakePrevout.scriptPubKey, STANDARD_SCRIPT_VERIFY_FLAGS,
-             TransactionSignatureChecker(tx.get(), 0, stakePrevout.nValue), tx->GetRequiredSigVersion(), &serror)) {
-        strError = strprintf("signature fails: %s", serror ? ScriptErrorString(serror) : "");
+    std::string reason;
+    if (tx->nType != CTransaction::PQ || !pq::VerifyInputs(*tx, {stakePrevout}, Params(), reason)) {
+        strError = "PQ stake authorization fails: " + reason;
         return false;
     }
 
@@ -197,7 +187,7 @@ bool GetStakeKernelHash(uint256& hashRet, const CBlock& block, const CBlockIndex
 {
     // Initialize stake input
     std::unique_ptr<CStakeInput> stakeInput;
-    if (!LoadStakeInput(block, stakeInput, pindexPrev->nHeight + 1))
+    if (!LoadStakeInput(block, stakeInput, pindexPrev))
         return error("%s : stake input initialization failed", __func__);
 
     CStakeKernel stakeKernel(pindexPrev, stakeInput.get(), block.nBits, block.nTime);

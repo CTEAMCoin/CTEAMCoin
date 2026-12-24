@@ -5,7 +5,7 @@
 // Copyright (c) 2013-2014 The NovaCoin Developers
 // Copyright (c) 2014-2018 The BlackCoin Developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -36,14 +36,14 @@
 #include <stdint.h>
 #include <string>
 #include <utility>
+#include <functional>
 #include <vector>
 
-class AccumulatorCache;
 class CBlockIndex;
+class CBlockUndo;
 class CBlockTreeDB;
 class CBudgetManager;
 class CCoinsViewDB;
-class CZerocoinDB;
 class CSporkDB;
 class CBloomFilter;
 class CInv;
@@ -74,7 +74,6 @@ static const bool DEFAULT_TXINDEX = true;
 static const bool DEFAULT_CHECKPOINTS_ENABLED = true;
 /** The maximum size for transactions we're willing to relay/mine */
 static const unsigned int MAX_STANDARD_TX_SIZE = 100000;
-static const unsigned int MAX_ZEROCOIN_TX_SIZE = 150000;
 /** Maximum kilobytes for transactions to store for processing during reorg */
 static const unsigned int MAX_DISCONNECTED_TX_POOL_SIZE = 20000;
 /** Default for -checkblocks */
@@ -113,7 +112,7 @@ static constexpr std::chrono::seconds AVG_ADDRESS_BROADCAST_INTERVAL{30};
 /** Default multiplier used in the computation for shielded txes min fee */
 static const unsigned int DEFAULT_SHIELDEDTXFEE_K = 100;
 /** Enable bloom filter */
- static const bool DEFAULT_PEERBLOOMFILTERS = true;
+ static const bool DEFAULT_PEERBLOOMFILTERS = false;
 /** If the tip is older than this (in seconds), the node is considered to be in initial block download. */
 static const int64_t DEFAULT_MAX_TIP_AGE = 24 * 60 * 60;
 /** Maximum age of our tip in seconds for us to be considered current for fee estimation */
@@ -184,7 +183,7 @@ FILE* OpenUndoFile(const FlatFilePos& pos, bool fReadOnly = false);
 /** Translation to a filesystem path */
 fs::path GetBlockPosFilename(const FlatFilePos &pos);
 /** Import blocks from an external file */
-bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp = nullptr);
+bool LoadExternalBlockFile(FILE* fileIn, FlatFilePos* dbp = nullptr, bool headersOnly = false);
 /** Ensures we have a genesis block in the block tree, possibly writing one to disk. */
 bool LoadGenesisBlock();
 /** Load the block tree and coins database from disk,
@@ -196,6 +195,7 @@ bool LoadChainTip(const CChainParams& chainparams) EXCLUSIVE_LOCKS_REQUIRED(cs_m
 void UnloadBlockIndex();
 /** See whether the protocol update is enforced for connected nodes */
 int ActiveProtocol();
+int GetMaxReorgDepth(const CChainParams& params);
 /** Run an instance of the script checking thread */
 void ThreadScriptCheck();
 
@@ -208,15 +208,17 @@ bool GetOutput(const uint256& hash, unsigned int index, CValidationState& state,
 
 double ConvertBitsToDouble(unsigned int nBits);
 int64_t GetMasternodePayment(int nHeight);
+int64_t GetMasternodePayment(int nHeight, CAmount nBlockValue);
 
 /** Find the best known block, and make it the tip of the block chain */
 bool ActivateBestChain(CValidationState& state, std::shared_ptr<const CBlock> pblock = std::shared_ptr<const CBlock>());
 CAmount GetBlockValue(int nHeight);
+CAmount GetBlockValue(int nHeight, CAmount nChainMinted);
 
 /** Create a new block index entry for a given block hash */
 CBlockIndex* InsertBlockIndex(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-/** Flush all state, indexes and buffers to disk. */
-void FlushStateToDisk();
+/** Flush and sync all state, indexes and buffers; false on a fatal local I/O error. */
+bool FlushStateToDisk();
 
 
 /** (try to) add transaction to memory pool **/
@@ -225,12 +227,18 @@ bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState& state, const CTransa
                         bool fRejectInsaneFee = false, bool ignoreFees = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** (try to) add transaction to memory pool with a specified acceptance time **/
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+/** Restore a replaced shielded victim if it has not expired in the meantime. */
+CTransactionRef RestoreReplacedTransaction(CTxMemPool& pool, const CTransactionRef& previous,
+                                           const CTxMemPoolEntry& previousEntry, int64_t minAcceptTime);
+#endif
 bool AcceptToMemoryPoolWithTime(CTxMemPool& pool, CValidationState &state, const CTransactionRef &tx, bool fLimitFree,
                                 bool* pfMissingInputs, int64_t nAcceptTime, bool fOverrideMempoolLimit = false,
                                 bool fRejectInsaneFee = false, bool ignoreFees = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 CAmount GetMinRelayFee(const CTransaction& tx, const CTxMemPool& pool, unsigned int nBytes);
 CAmount GetMinRelayFee(unsigned int nBytes);
+CAmount RelayFloor(const CTransaction& tx, unsigned int bytes);
 /**
  * Return the minimum fee for a shielded tx.
  */
@@ -275,6 +283,7 @@ bool CheckFinalTx(const CTransactionRef& tx, int flags = -1);
 class CScriptCheck
 {
 private:
+    std::function<bool()> pqCheck;
     CTxOut m_tx_out;
     const CTransaction* ptxTo;
     unsigned int nIn;
@@ -285,6 +294,7 @@ private:
 
 public:
     CScriptCheck() : ptxTo(0), nIn(0), nFlags(0), cacheStore(false), error(SCRIPT_ERR_UNKNOWN_ERROR), precomTxData(nullptr) {}
+    explicit CScriptCheck(std::function<bool()> check) : CScriptCheck() { pqCheck = std::move(check); }
     CScriptCheck(const CTxOut& outIn, const CTransaction& txToIn, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, PrecomputedTransactionData* cachedHashesIn) :
         m_tx_out(outIn),
         ptxTo(&txToIn),
@@ -298,6 +308,7 @@ public:
 
     void swap(CScriptCheck& check)
     {
+        pqCheck.swap(check.pqCheck);
         std::swap(ptxTo, check.ptxTo);
         std::swap(m_tx_out, check.m_tx_out);
         std::swap(nIn, check.nIn);
@@ -315,6 +326,7 @@ public:
 bool WriteBlockToDisk(const CBlock& block, FlatFilePos& pos);
 bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos);
 bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex);
+bool UndoReadFromDisk(CBlockUndo& blockundo, const FlatFilePos& pos, const uint256& hashBlock);
 
 
 /** Functions for validating blocks and updating the block tree */
@@ -343,7 +355,8 @@ public:
 };
 
 /** Replay blocks that aren't fully applied to the database. */
-bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
+// requiresReindex forbids an automatic rebuild/retry of inconsistent authoritative indexes.
+bool ReplayBlocks(const CChainParams& params, CCoinsView* view, bool& requiresReindex);
 
 inline CBlockIndex* LookupBlockIndex(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
@@ -373,12 +386,6 @@ extern std::unique_ptr<CCoinsViewCache> pcoinsTip;
 /** Global variable that points to the active block tree (protected by cs_main) */
 extern std::unique_ptr<CBlockTreeDB> pblocktree;
 
-/** Global variable that points to the zerocoin database (protected by cs_main) */
-extern std::unique_ptr<CZerocoinDB> zerocoinDB;
-
-/** In-memory cache for the zerocoin accumulators */
-extern std::unique_ptr<AccumulatorCache> accumulatorCache;
-
 /** Global variable that points to the spork database (protected by cs_main) */
 extern std::unique_ptr<CSporkDB> pSporkDB;
 
@@ -393,6 +400,16 @@ CBlockIndex* GetChainTip();
  * This is also true for mempool checks.
  */
 int GetSpendHeight(const CCoinsViewCache& inputs);
+
+// The branch being validated may be different from chainActive.
+inline int64_t ParentMedianTime(const CBlockIndex* parent)
+{
+    return parent ? parent->GetMedianTimePast() : 0;
+}
+inline int64_t PreviousMedianTime(const CBlockIndex* block)
+{
+    return ParentMedianTime(block ? block->pprev : nullptr);
+}
 
 /**
  * Get dynamic ban score threshold based on chain state

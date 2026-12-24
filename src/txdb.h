@@ -10,8 +10,6 @@
 #include "coins.h"
 #include "chain.h"
 #include "dbwrapper.h"
-#include "libzerocoin/Coin.h"
-#include "libzerocoin/CoinSpend.h"
 
 #include <map>
 #include <string>
@@ -74,6 +72,7 @@ protected:
 
 public:
     explicit CCoinsViewDB(size_t nCacheSize, bool fMemory = false, bool fWipe = false);
+    bool Sync() { return db.Sync(); }
 
     bool GetCoin(const COutPoint& outpoint, Coin& coin) const override;
     bool HaveCoin(const COutPoint& outpoint) const override;
@@ -90,6 +89,13 @@ public:
                     const uint256& hashSaplingAnchor,
                     CAnchorsSaplingMap& mapSaplingAnchors,
                     CNullifiersMap& mapSaplingNullifiers) override;
+
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    bool GetPQShieldedRecord(const pqshielded::Bytes& key, pqshielded::Bytes& value) const override;
+    bool BatchWritePQ(CCoinsMap& coins, const uint256& block, const uint256& anchor,
+                      CAnchorsSaplingMap& anchors, CNullifiersMap& nullifiers,
+                      pqshielded::RecordChanges& records) override;
+#endif
 
     // Sapling, the implementation of the following functions can be found in sapling_txdb.cpp.
     bool GetSaplingAnchorAt(const uint256 &rt, SaplingMerkleTree &tree) const override;
@@ -145,55 +151,6 @@ public:
     bool WriteInt(const std::string& name, int nValue);
     bool ReadInt(const std::string& name, int& nValue);
     bool LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)> insertBlockIndex);
-};
-
-/** Zerocoin database (zerocoin/) */
-class CZerocoinDB : public CDBWrapper
-{
-public:
-    explicit CZerocoinDB(size_t nCacheSize, bool fMemory = false, bool fWipe = false);
-
-private:
-    CZerocoinDB(const CZerocoinDB&);
-    void operator=(const CZerocoinDB&);
-
-public:
-    /** Write zPIV spends to the zerocoinDB in a batch
-     * Pair of: CBigNum -> coinSerialNumber and uint256 -> txHash.
-     */
-    bool WriteCoinSpendBatch(const std::vector<std::pair<CBigNum, uint256> >& spendInfo);
-    bool ReadCoinSpend(const CBigNum& bnSerial, uint256& txHash);
-    bool EraseCoinSpend(const CBigNum& bnSerial);
-
-    /** Accumulators (only for zPoS IBD): [checksum, denom] --> block height **/
-    bool WriteAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom, const int nHeight);
-    bool ReadAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom, int& nHeightRet);
-    bool ReadAll(std::map<std::pair<uint32_t, libzerocoin::CoinDenomination>, int>& mapCheckpoints);
-    bool EraseAccChecksum(const uint32_t nChecksum, const libzerocoin::CoinDenomination denom);
-    void WipeAccChecksums();
-};
-
-class AccumulatorCache
-{
-private:
-    // underlying database
-    CZerocoinDB* db{nullptr};
-    // in-memory map [checksum, denom] --> block height
-    std::map<std::pair<uint32_t, libzerocoin::CoinDenomination>, int> mapCheckpoints;
-
-public:
-    explicit AccumulatorCache(CZerocoinDB* _db) : db(_db)
-    {
-        assert(db != nullptr);
-        bool res = db->ReadAll(mapCheckpoints);
-        assert(res);
-    }
-
-    Optional<int> Get(uint32_t checksum, libzerocoin::CoinDenomination denom);
-    void Set(uint32_t checksum, libzerocoin::CoinDenomination denom, int height);
-    void Erase(uint32_t checksum, libzerocoin::CoinDenomination denom);
-    void Flush();
-    void Wipe();
 };
 
 #endif // PIVX_TXDB_H

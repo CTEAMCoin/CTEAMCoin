@@ -1,7 +1,7 @@
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -25,8 +25,6 @@
 #include <vector>
 
 #include "compat/endian.h"
-#include "libzerocoin/Denominations.h"
-#include "libzerocoin/SpendType.h"
 #include "optional.h"
 #include "prevector.h"
 #include "span.h"
@@ -268,36 +266,6 @@ template<typename Stream> inline void Unserialize(Stream& s, Span<unsigned char>
 
 template<typename Stream> inline void Serialize(Stream& s, bool a)    { char f=a; ser_writedata8(s, f); }
 template<typename Stream> inline void Unserialize(Stream& s, bool& a) { char f=ser_readdata8(s); a=f; }
-
-// Serializatin for libzerocoin::CoinDenomination
-template <typename Stream>
-inline void Serialize(Stream& s, libzerocoin::CoinDenomination a)
-{
-    int f = libzerocoin::ZerocoinDenominationToInt(a);
-    ser_writedata32(s, f);
-}
-
-template <typename Stream>
-inline void Unserialize(Stream& s, libzerocoin::CoinDenomination& a)
-{
-    int f = ser_readdata32(s);
-    a = libzerocoin::IntToZerocoinDenomination(f);
-}
-
-// Serialization for libzerocoin::SpendType
-template <typename Stream>
-inline void Serialize(Stream& s, libzerocoin::SpendType a)
-{
-    uint8_t f = static_cast<uint8_t>(a);
-    ser_writedata8(s, f);
-}
-
-template <typename Stream>
-inline void Unserialize(Stream& s, libzerocoin::SpendType & a)
-{
-    uint8_t f = ser_readdata8(s);
-    a = static_cast<libzerocoin::SpendType>(f);
-}
 
 // Serialization for SporkId
 template <typename Stream>

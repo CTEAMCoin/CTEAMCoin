@@ -10,6 +10,7 @@
 #include "primitives/block.h"
 
 #include <stdint.h>
+#include <string>
 #include <vector>
 
 class CBlock;
@@ -30,14 +31,24 @@ int GetMinimumStakingPeerEvidence(const CChainParams& params);
 bool RequiresNearTipStakingPeerEvidence(const CChainParams& params);
 
 #ifdef ENABLE_WALLET
+    /** Stable diagnostic codes for the current tip. Call without wallet or chain locks. */
+    std::string GetStakingState(CWallet* wallet);
+
     /** Run the miner threads */
     void GenerateBitcoins(bool fGenerate, CWallet* pwallet, int nThreads);
     /** Generate a new PoW block, without valid proof-of-work */
     std::unique_ptr<CBlockTemplate> CreateNewBlockWithKey(std::unique_ptr<CReserveKey>& reservekey, CWallet* pwallet);
     std::unique_ptr<CBlockTemplate> CreateNewBlockWithScript(const CScript& coinbaseScript, CWallet* pwallet);
 
+    /** Reuse candidates only if the previous scan was for this exact tip. */
+    bool CheckForCoins(CWallet* pwallet, std::vector<CStakeableOutput>* availableCoins, bool sameTip);
     void BitcoinMiner(CWallet* pwallet, bool fProofOfStake);
     void ThreadStakeMinter(CWallet* pwallet);
+
+    int64_t GetStakeWaitMillis(int64_t nNextStakeTime,
+                              int64_t nNowMicros,
+                              int64_t nAdjustedTimeOffset,
+                              int64_t nMaxWaitMillis);
 
     enum class StakerSlotWait {
         Wait,     // last attempt was made on the exact current slot: sleep and retry later

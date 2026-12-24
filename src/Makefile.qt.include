@@ -49,20 +49,17 @@ QT_FORMS_UI = \
   qt/forms/defaultdialog.ui \
   qt/forms/coldstakingwidget.ui \
   qt/forms/proposalcard.ui \
-  qt/forms/mnselectiondialog.ui \
   qt/forms/votedialog.ui \
   qt/forms/createproposaldialog.ui \
   qt/forms/proposalinfodialog.ui \
   qt/forms/governancewidget.ui \
   qt/settings/forms/backupwallet.ui \
   qt/settings/forms/exportcsv.ui \
-  qt/settings/forms/bittoolwidget.ui \
   qt/settings/forms/consolewidget.ui \
   qt/settings/forms/displayoptionswidget.ui \
   qt/settings/forms/faqwidget.ui \
   qt/settings/forms/informationwidget.ui \
   qt/settings/forms/mainoptionswidget.ui \
-  qt/settings/forms/signmessagewidgets.ui \
   qt/settings/forms/walletoptionswidget.ui \
   qt/settings/forms/walletrepairwidget.ui \
   qt/settings/forms/settingswidget.ui \
@@ -74,7 +71,7 @@ QT_MOC_CPP = \
   qt/moc_askpassphrasedialog.cpp \
   qt/moc_bantablemodel.cpp \
   qt/moc_bitcoinaddressvalidator.cpp \
-  qt/moc_pivxgui.cpp \
+  qt/moc_organiclifegui.cpp \
   qt/moc_bitcoinunits.cpp \
   qt/moc_clientmodel.cpp \
   qt/moc_coincontroldialog.cpp \
@@ -138,20 +135,17 @@ QT_MOC_CPP = \
   qt/moc_defaultdialog.cpp \
   qt/moc_coldstakingwidget.cpp \
   qt/moc_proposalcard.cpp \
-  qt/moc_mnselectiondialog.cpp \
   qt/moc_votedialog.cpp \
   qt/moc_createproposaldialog.cpp \
   qt/moc_proposalinfodialog.cpp \
   qt/moc_governancewidget.cpp \
   qt/settings/moc_backupwallet.cpp \
   qt/settings/moc_exportcsv.cpp \
-  qt/settings/moc_bittoolwidget.cpp \
   qt/settings/moc_consolewidget.cpp \
   qt/settings/moc_displayoptionswidget.cpp \
   qt/settings/moc_faqwidget.cpp \
   qt/settings/moc_informationwidget.cpp \
   qt/settings/moc_mainoptionswidget.cpp \
-  qt/settings/moc_signmessagewidgets.cpp \
   qt/settings/moc_walletoptionswidget.cpp \
   qt/settings/moc_walletrepairwidget.cpp \
   qt/settings/moc_settingswidget.cpp \
@@ -163,20 +157,20 @@ BITCOIN_MM = \
   qt/macnotificationhandler.mm
 
 QT_MOC = \
-  qt/pivx.moc \
+  qt/organiclife.moc \
   qt/intro.moc
 
-QT_QRC_CPP = qt/qrc_pivx.cpp
-QT_QRC = qt/pivx.qrc
-QT_QRC_LOCALE_CPP = qt/qrc_pivx_locale.cpp
-QT_QRC_LOCALE = qt/pivx_locale.qrc
+QT_QRC_CPP = qt/qrc_organiclife.cpp
+QT_QRC = qt/organiclife.qrc
+QT_QRC_LOCALE_CPP = qt/qrc_organiclife_locale.cpp
+QT_QRC_LOCALE = qt/organiclife_locale.qrc
 
 BITCOIN_QT_H = \
   qt/addresstablemodel.h \
   qt/askpassphrasedialog.h \
   qt/bantablemodel.h \
   qt/bitcoinaddressvalidator.h \
-  qt/pivxgui.h \
+  qt/organiclifegui.h \
   qt/bitcoinunits.h \
   qt/clientmodel.h \
   qt/coincontroldialog.h \
@@ -204,6 +198,7 @@ BITCOIN_QT_H = \
   qt/transactiontablemodel.h \
   qt/utilitydialog.h \
   qt/walletmodel.h \
+  qt/walletsummarycard.h \
   qt/walletmodeltransaction.h \
   qt/prunnable.h \
   qt/pfborderimage.h \
@@ -214,6 +209,7 @@ BITCOIN_QT_H = \
   qt/guitransactionsutils.h \
   qt/snackbar.h \
   qt/navmenuwidget.h \
+  qt/pqwalletui.h \
   qt/lockunlock.h \
   qt/receivedialog.h \
   qt/furlistrow.h \
@@ -255,20 +251,17 @@ BITCOIN_QT_H = \
   qt/coldstakingwidget.h \
   qt/governancemodel.h \
   qt/proposalcard.h \
-  qt/mnselectiondialog.h \
   qt/votedialog.h \
   qt/createproposaldialog.h \
   qt/proposalinfodialog.h \
   qt/governancewidget.h \
   qt/settings/backupwallet.h \
   qt/settings/exportcsv.h \
-  qt/settings/bittoolwidget.h \
   qt/settings/consolewidget.h \
   qt/settings/displayoptionswidget.h \
   qt/settings/faqwidget.h \
   qt/settings/informationwidget.h \
   qt/settings/mainoptionswidget.h \
-  qt/settings/signmessagewidgets.h \
   qt/settings/walletoptionswidget.h \
   qt/settings/walletrepairwidget.h \
   qt/settings/settingswidget.h \
@@ -276,6 +269,20 @@ BITCOIN_QT_H = \
   qt/splash.h
 
 RES_ICONS = \
+  qt/res/icons/wallet-dash.svg \
+  qt/res/icons/wallet-send.svg \
+  qt/res/icons/wallet-receive.svg \
+  qt/res/icons/wallet-transactions.svg \
+  qt/res/icons/wallet-governance.svg \
+  qt/res/icons/wallet-master.svg \
+  qt/res/icons/wallet-nodes.svg \
+  qt/res/icons/wallet-key.svg \
+  qt/res/icons/wallet-add.svg \
+  qt/res/icons/wallet-info.svg \
+  qt/res/icons/wallet-settings.svg \
+  qt/res/icons/wallet-empty.svg \
+  qt/res/icons/wallet-rewards.svg \
+  qt/res/icons/wallet-address.svg \
   qt/res/icons/bitcoin.ico \
   qt/res/icons/bitcoin.icns \
   qt/res/icons/bitcoin.png \
@@ -303,16 +310,16 @@ RES_ICONS = \
   qt/res/images/ic-wallet-status-locked.svg \
   qt/res/images/bg-splash.svg \
   qt/res/images/bg-splash.png \
-  qt/res/images/img-logo-cteam.png \
-  qt/res/images/img-logo-cteam@2x.png \
-  qt/res/images/img-logo-cteam@3x.png \
+  qt/res/images/img-logo-organiclife.png \
+  qt/res/images/img-logo-organiclife@2x.png \
+  qt/res/images/img-logo-organiclife@3x.png \
   qt/res/images/ic-check-mint.svg \
   qt/res/images/ic-nav-dashboard-hover.svg \
   qt/res/images/ic-wallet-status-staking.svg \
   qt/res/images/ic-check-peers-off.svg \
   qt/res/images/ic-nav-dashboard.svg \
   qt/res/images/ic-wallet-status-unlocked.svg \
-  qt/res/images/img-nav-logo-cteam.png \
+  qt/res/images/img-nav-logo-organiclife.png \
   qt/res/images/ic-check-peers.svg \
   qt/res/images/ic-nav-master-active.svg \
   qt/res/images/ic-watch-password-white.svg \
@@ -392,33 +399,25 @@ RES_ICONS = \
   qt/res/images/ic-radio-liliac-on.svg \
   qt/res/images/img-empty-staking-off.svg \
   qt/res/images/ic-arrow-drop-down.svg \
-  qt/res/images/ic-coin-cteam.png \
-  qt/res/images/ic-coin-piv.svg \
+  qt/res/images/ic-coin-organiclife.png \
   qt/res/images/ic-receive-off.svg \
   qt/res/images/img-empty-staking-on.svg \
   qt/res/images/ic-arrow-drop-up-white.svg \
-  qt/res/images/ic-coin-zpiv.png \
   qt/res/images/ic-receive-on.svg \
   qt/res/images/img-empty-transactions.svg \
   qt/res/images/ic-arrow-drop-up.svg \
-  qt/res/images/ic-coin-zpiv.svg \
   qt/res/images/ic-received.svg \
-  qt/res/images/img-logo-pivx.png \
   qt/res/images/ic-arrow-drop-white-down.svg \
   qt/res/images/ic-combo-box.svg \
   qt/res/images/ic-send.svg \
-  qt/res/images/img-logo-pivx@2x.png \
   qt/res/images/ic-arrow-purple-down.svg \
   qt/res/images/ic-connect.svg \
   qt/res/images/ic-submenu-lock.svg \
-  qt/res/images/img-logo-pivx@3x.png \
-  qt/res/images/img-logo-pivx.svg \
   qt/res/images/ic-arrow-right-white.svg \
   qt/res/images/ic-arrow-left-white.svg \
   qt/res/images/ic-arrow-left.svg \
   qt/res/images/ic-copy-liliac.svg \
   qt/res/images/ic-submenu-staking.svg \
-  qt/res/images/img-nav-logo-pivx.png \
   qt/res/images/ic-arrow-right.svg \
   qt/res/images/ic-copy.svg \
   qt/res/images/ic-copy-big.svg \
@@ -524,7 +523,7 @@ RES_ICONS = \
 BITCOIN_QT_BASE_CPP = \
   qt/bantablemodel.cpp \
   qt/bitcoinaddressvalidator.cpp \
-  qt/pivxgui.cpp \
+  qt/organiclifegui.cpp \
   qt/bitcoinunits.cpp \
   qt/clientmodel.cpp \
   qt/csvmodelwriter.cpp \
@@ -562,6 +561,7 @@ BITCOIN_QT_WALLET_CPP = \
   qt/guitransactionsutils.cpp \
   qt/snackbar.cpp \
   qt/navmenuwidget.cpp \
+  qt/pqwalletui.cpp \
   qt/lockunlock.cpp \
   qt/receivedialog.cpp \
   qt/furabstractlistitemdelegate.cpp \
@@ -601,20 +601,17 @@ BITCOIN_QT_WALLET_CPP = \
   qt/coldstakingwidget.cpp \
   qt/governancemodel.cpp \
   qt/proposalcard.cpp \
-  qt/mnselectiondialog.cpp \
   qt/votedialog.cpp \
   qt/createproposaldialog.cpp \
   qt/proposalinfodialog.cpp \
   qt/governancewidget.cpp \
   qt/settings/backupwallet.cpp \
   qt/settings/exportcsv.cpp \
-  qt/settings/bittoolwidget.cpp \
   qt/settings/consolewidget.cpp \
   qt/settings/displayoptionswidget.cpp \
   qt/settings/faqwidget.cpp \
   qt/settings/informationwidget.cpp \
   qt/settings/mainoptionswidget.cpp \
-  qt/settings/signmessagewidgets.cpp \
   qt/settings/walletoptionswidget.cpp \
   qt/settings/walletrepairwidget.cpp \
   qt/settings/settingswidget.cpp \
@@ -633,12 +630,14 @@ endif
 RES_IMAGES = \
   qt/res/images/about.png
 
+RES_FONTS = qt/res/fonts/NotoSans-Regular.ttf qt/res/fonts/LICENSE-Noto.txt
+
 RES_CSS = \
   qt/res/css/default.css \
   qt/res/css/style_dark.css \
   qt/res/css/style_light.css
 
-BITCOIN_RC = qt/res/pivx-qt-res.rc
+BITCOIN_RC = qt/res/cteam-qt-res.rc
 
 BITCOIN_QT_INCLUDES = -I$(builddir)/qt -I$(srcdir)/qt -I$(srcdir)/qt/forms \
   -I$(builddir)/qt/forms -DQT_NO_KEYWORDS
@@ -649,7 +648,7 @@ qt_libbitcoinqt_a_CXXFLAGS = $(AM_CXXFLAGS) $(QT_PIE_FLAGS)
 qt_libbitcoinqt_a_OBJCXXFLAGS = $(AM_OBJCXXFLAGS) $(QT_PIE_FLAGS)
 
 qt_libbitcoinqt_a_SOURCES = $(BITCOIN_QT_CPP) $(BITCOIN_QT_H) $(QT_FORMS_UI) \
-  $(QT_QRC) $(QT_QRC_LOCALE) $(QT_TS) $(RES_ICONS) $(RES_IMAGES) $(RES_CSS)
+  $(QT_QRC) $(QT_QRC_LOCALE) $(QT_TS) $(RES_ICONS) $(RES_FONTS) $(RES_IMAGES) $(RES_CSS)
 
 nodist_qt_libbitcoinqt_a_SOURCES = $(QT_MOC_CPP) $(QT_MOC) $(QT_QRC_CPP) $(QT_QRC_LOCALE_CPP)
 
@@ -661,12 +660,12 @@ QT_FORMS_H=$(join $(dir $(QT_FORMS_UI)),$(addprefix ui_, $(notdir $(QT_FORMS_UI:
 $(QT_MOC): $(QT_FORMS_H)
 $(qt_libbitcoinqt_a_OBJECTS) $(qt_cteam_qt_OBJECTS) : | $(QT_MOC)
 
-# pivx-qt binary #
+# cteam-qt binary #
 qt_cteam_qt_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(BITCOIN_QT_INCLUDES) \
   $(QT_INCLUDES) $(QR_CFLAGS) $(SVG_CFLAGS) $(CHARTS_CFLAGS)
 qt_cteam_qt_CXXFLAGS = $(AM_CXXFLAGS) $(QT_PIE_FLAGS)
 
-qt_cteam_qt_SOURCES = qt/pivx.cpp
+qt_cteam_qt_SOURCES = qt/organiclife.cpp
 if TARGET_DARWIN
   qt_cteam_qt_SOURCES += $(BITCOIN_MM)
 endif
@@ -680,7 +679,7 @@ endif
 if ENABLE_ZMQ
 qt_cteam_qt_LDADD += $(LIBBITCOIN_ZMQ) $(ZMQ_LIBS)
 endif
-qt_cteam_qt_LDADD += $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_UTIL) $(LIBBITCOIN_CRYPTO) $(LIBUNIVALUE) $(LIBBITCOIN_ZEROCOIN) $(LIBSAPLING) $(LIBRUSTZCASH) $(LIBZCASH_LIBS) $(LIBLEVELDB) $(LIBLEVELDB_SSE42) $(LIBMEMENV) \
+qt_cteam_qt_LDADD += $(LIBBITCOIN_CLI) $(LIBBITCOIN_COMMON) $(LIBBITCOIN_UTIL) $(LIBBITCOIN_CRYPTO) $(LIBUNIVALUE) $(LIBSAPLING) $(LIBRUSTZCASH) $(LIBZCASH_LIBS) $(LIBLEVELDB) $(LIBLEVELDB_SSE42) $(LIBMEMENV) \
   $(BOOST_LIBS) $(QT_LIBS) $(QT_DBUS_LIBS) $(QR_LIBS) $(SVG_LIBS) $(CHARTS_LIBS) $(BDB_LIBS) $(MINIUPNPC_LIBS) $(NATPMP_LIBS) $(LIBSECP256K1) \
   $(EVENT_PTHREADS_LIBS) $(EVENT_LIBS) $(BLS_LIBS)
 qt_cteam_qt_LDFLAGS = $(RELDFLAGS) $(AM_LDFLAGS) $(QT_LDFLAGS) $(LIBTOOL_APP_LDFLAGS)
@@ -691,29 +690,29 @@ QT_QM=$(QT_TS:.ts=.qm)
 
 SECONDARY: $(QT_QM)
 
-$(srcdir)/qt/pivxstrings.cpp: $(libbitcoin_server_a_SOURCES) $(libbitcoin_wallet_a_SOURCES) $(libbitcoin_common_a_SOURCES) $(libbitcoin_zmq_a_SOURCES) $(libbitcoin_util_a_SOURCES)
+$(srcdir)/qt/organiclifestrings.cpp: $(libbitcoin_server_a_SOURCES) $(libbitcoin_wallet_a_SOURCES) $(libbitcoin_common_a_SOURCES) $(libbitcoin_zmq_a_SOURCES) $(libbitcoin_util_a_SOURCES)
 	@test -n $(XGETTEXT) || echo "xgettext is required for updating translations"
 	$(AM_V_GEN) cd $(srcdir); XGETTEXT=$(XGETTEXT) $(PYTHON) ../share/qt/extract_strings_qt.py $^
 
-translate: $(srcdir)/qt/pivxstrings.cpp $(QT_FORMS_UI) $(QT_FORMS_UI) $(BITCOIN_QT_BASE_CPP) qt/pivx.cpp $(BITCOIN_QT_WINDOWS_CPP) $(BITCOIN_QT_WALLET_CPP) $(BITCOIN_QT_H) $(BITCOIN_MM)
+translate: $(srcdir)/qt/organiclifestrings.cpp $(QT_FORMS_UI) $(QT_FORMS_UI) $(BITCOIN_QT_BASE_CPP) qt/organiclife.cpp $(BITCOIN_QT_WINDOWS_CPP) $(BITCOIN_QT_WALLET_CPP) $(BITCOIN_QT_H) $(BITCOIN_MM)
 	@test -n $(LUPDATE) || echo "lupdate is required for updating translations"
 	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(LUPDATE) $^ -locations relative -no-obsolete -ts $(srcdir)/qt/locale/pivx_en.ts
 
 $(QT_QRC_LOCALE_CPP): $(QT_QRC_LOCALE) $(QT_QM)
 	@test -f $(QT_RCC)
 	@cp -f $< $(@D)/temp_$(<F)
-	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(QT_RCC) --compress-algo zlib --no-zstd -name pivx_locale $(@D)/temp_$(<F) > $@.tmp && \
+	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(QT_RCC) --compress-algo zlib -name organiclife_locale $(@D)/temp_$(<F) > $@.tmp && \
 	  $(SED) -e '/^\*\*.*Created:/d' -e '/^\*\*.*by:/d' < $@.tmp > $@ && \
 	  rm -f $@.tmp
 	@rm $(@D)/temp_$(<F)
 
-$(QT_QRC_CPP): $(QT_QRC) $(QT_FORMS_H) $(RES_ICONS) $(RES_IMAGES) $(RES_CSS)
+$(QT_QRC_CPP): $(QT_QRC) $(QT_FORMS_H) $(RES_ICONS) $(RES_FONTS) $(RES_IMAGES) $(RES_CSS)
 	@test -f $(QT_RCC)
-	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(QT_RCC) --compress-algo zlib --no-zstd -name pivx $< > $@.tmp && \
+	$(AM_V_GEN) QT_SELECT=$(QT_SELECT) $(QT_RCC) --compress-algo zlib -name organiclife $< > $@.tmp && \
 	  $(SED) -e '/^\*\*.*Created:/d' -e '/^\*\*.*by:/d' < $@.tmp > $@ && \
 	  rm -f $@.tmp
 
-CLEAN_QT = $(nodist_qt_libbitcoinqt_a_SOURCES) $(QT_QM) $(QT_FORMS_H) qt/*.gcda qt/*.gcno qt/settings/*.gcda qt/settings/*.gcno qt/temp_pivx_locale.qrc
+CLEAN_QT = $(nodist_qt_libbitcoinqt_a_SOURCES) $(QT_QM) $(QT_FORMS_H) qt/*.gcda qt/*.gcno qt/settings/*.gcda qt/settings/*.gcno qt/temp_organiclife_locale.qrc
 
 CLEANFILES += $(CLEAN_QT)
 

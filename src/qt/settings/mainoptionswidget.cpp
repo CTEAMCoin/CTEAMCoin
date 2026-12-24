@@ -28,7 +28,7 @@
 #include <QTimer>
 
 
-SettingsMainOptionsWidget::SettingsMainOptionsWidget(PIVXGUI* _window, QWidget *parent) :
+SettingsMainOptionsWidget::SettingsMainOptionsWidget(OrganicLifeGUI* _window, QWidget *parent) :
     PWidget(_window, parent),
     ui(new Ui::SettingsMainOptionsWidget)
 {
@@ -100,15 +100,13 @@ void SettingsMainOptionsWidget::onResetClicked()
 
 void SettingsMainOptionsWidget::setMapper(QDataWidgetMapper *mapper)
 {
-#if defined(Q_OS_LINUX) || defined(Q_OS_WIN)
-    mapper->addMapping(ui->pushSwitchStart, OptionsModel::StartAtStartup, "checked");
-#endif
+    mapper->addMapping(ui->pushSwitchStart, OptionsModel::StartAtStartup);
     mapper->addMapping(ui->threadsScriptVerif, OptionsModel::ThreadsScriptVerif);
     mapper->addMapping(ui->databaseCache, OptionsModel::DatabaseCache);
     /* Window */
 #ifndef Q_OS_MAC
-    mapper->addMapping(ui->checkBoxMinTaskbar, OptionsModel::MinimizeToTray, "checked");
-    mapper->addMapping(ui->checkBoxMinClose, OptionsModel::MinimizeOnClose, "checked");
+    mapper->addMapping(ui->checkBoxMinTaskbar, OptionsModel::MinimizeToTray);
+    mapper->addMapping(ui->checkBoxMinClose, OptionsModel::MinimizeOnClose);
 #endif
 }
 

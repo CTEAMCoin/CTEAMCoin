@@ -1,6 +1,6 @@
 // Copyright (c) 2012-2016 The Bitcoin Core developers
 // Copyright (c) 2017-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -17,7 +17,7 @@
 #include "uint256.h"
 #include "util/system.h"
 #include "utilstrencodings.h"
-#include "test/test_pivx.h"
+#include "test/test_organiclife.h"
 #include "test/util/blocksutil.h"
 
 #include <vector>
@@ -89,7 +89,7 @@ BOOST_AUTO_TEST_CASE(bloom_create_insert_serialize_with_tweak)
 
 BOOST_AUTO_TEST_CASE(bloom_create_insert_key)
 {
-    std::string strSecret = std::string("7BVUB125r8U16wTBBrbXjviFoATFQhkdbHtZNu3RWrpXGZSywM5");
+    std::string strSecret = std::string("2XHzemdePzTXMug9BHKeAMNcWJrS3pcvDT3bU5RpLmtcg2nPf1R");
     CKey key = KeyIO::DecodeSecret(strSecret);
     CPubKey pubkey = key.GetPubKey();
     std::vector<unsigned char> vchPubKey(pubkey.begin(), pubkey.end());

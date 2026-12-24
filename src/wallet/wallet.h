@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2021 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -30,6 +30,8 @@
 #include "validationinterface.h"
 #include "script/ismine.h"
 #include "wallet/scriptpubkeyman.h"
+#include "wallet/pqkey.h"
+#include "wallet/pqshieldedkey.h"
 #include "sapling/saplingscriptpubkeyman.h"
 #include "validation.h"
 #include "wallet/walletdb.h"
@@ -413,7 +415,12 @@ public:
         s << tx << serializedHash << dummy_vector1 << serializedIndex << dummy_vector2 << mapValueCopy << vOrderForm << fTimeReceivedIsTxTime << nTimeReceived << fFromMe << dummy_char;
 
         if (this->tx->isSaplingVersion()) {
+#ifndef OLC_PQ_DAEMON
             s << mapSaplingNoteData;
+#else
+            if (!mapSaplingNoteData.empty()) throw std::ios_base::failure("Unsupported legacy wallet notes");
+            WriteCompactSize(s, 0);
+#endif
         }
     }
 
@@ -429,7 +436,12 @@ public:
         s >> tx >> m_confirm.hashBlock >> dummy_vector1 >> serializedIndex >> dummy_vector2 >> mapValue >> vOrderForm >> fTimeReceivedIsTxTime >> nTimeReceived >> fFromMe >> dummy_char;
 
         if (this->tx->isSaplingVersion()) {
+#ifndef OLC_PQ_DAEMON
             s >> mapSaplingNoteData;
+#else
+            if (ReadCompactSize(s) != 0) throw std::ios_base::failure("Unsupported legacy wallet notes");
+            mapSaplingNoteData.clear();
+#endif
         }
 
         /* At serialization/deserialization, an nIndex == -1 means that hashBlock refers to
@@ -570,6 +582,7 @@ public:
 
 
 class WalletRescanReserver; //forward declarations for ScanForWalletTransactions/RescanFromTime
+namespace pqmn { struct Payload; }
 
 /**
  * A CWallet is an extension of a keystore, which also maintains a set of transactions and balances,
@@ -588,9 +601,40 @@ private:
     //! keeps track of whether Unlock has run a thorough check before
     bool fDecryptionThoroughlyChecked{false};
 
+    std::map<std::string, std::string> m_pq_labels GUARDED_BY(cs_wallet);
+    pqhd::State m_pq_hd GUARDED_BY(cs_KeyStore);
+    bool NextPQSeed(pqhd::Branch branch, pqhd::Bytes& seed, pqhd::State& updated) const;
+    bool CommitPQChild(const pqhd::State& updated, const std::function<bool(WalletBatch&)>& write);
+    std::map<pq::KeyID, pqwallet::Record> m_pq_keys GUARDED_BY(cs_KeyStore);
+    std::set<pq::KeyID> m_pq_change GUARDED_BY(cs_KeyStore);
+    std::map<pq::KeyID, pqwallet::OperatorRecovery> m_pq_operator_recovery GUARDED_BY(cs_KeyStore);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    std::map<uint256, pqshwallet::Record> m_pq_shielded_receivers GUARDED_BY(cs_KeyStore);
+    // Explicit, session-only viewing permission. Never retain owner words.
+    using PQViewingKeys = std::map<uint256, std::shared_ptr<OlcIncomingKey>>;
+    PQViewingKeys m_pq_incoming_keys GUARDED_BY(cs_KeyStore);
+    mutable PQViewingKeys m_pq_scan_keys GUARDED_BY(cs_KeyStore);
+    // Owned, ephemeral recovery results only. Chain state is always queried anew.
+    mutable std::map<uint256, std::vector<pqshwallet::Note>> m_pq_notes GUARDED_BY(cs_KeyStore);
+    mutable std::map<pqshielded::Digest, CAmount> m_pq_nullifiers GUARDED_BY(cs_KeyStore);
+    mutable uint256 m_pq_cache_scope GUARDED_BY(cs_KeyStore);
+    mutable bool m_pq_notes_indexed GUARDED_BY(cs_KeyStore){false};
+    std::unique_ptr<pqshwallet::ProofJob> m_pq_shielded_job GUARDED_BY(cs_wallet);
+#endif
+    bool PreparePQOperatorExport(const mldsa44::PublicKey& public_key, pqwallet::Record& record,
+                                 pqwallet::SecureBytes& wrapping, std::string& reason);
+    bool CreatePQTransactionInternal(const std::vector<CTxOut>& outputs, uint8_t mode,
+        const std::vector<unsigned char>& data, CTransactionRef& tx, CAmount& fee, std::string& reason,
+        const CCoinControl* coin_control, bool subtract_fee,
+        const pqmn::Payload* operation, const mldsa44::Key* operator_key, bool quote_only = false);
+
     //! Key manager //
     std::unique_ptr<ScriptPubKeyMan> m_spk_man = std::make_unique<ScriptPubKeyMan>(this);
+#ifndef OLC_PQ_DAEMON
     std::unique_ptr<SaplingScriptPubKeyMan> m_sspk_man = std::make_unique<SaplingScriptPubKeyMan>(this);
+#else
+    std::unique_ptr<SaplingScriptPubKeyMan> m_sspk_man;
+#endif
 
     //! the current wallet version: clients below this version are not able to load the wallet
     int nWalletVersion;
@@ -646,7 +690,8 @@ private:
     void MarkConflicted(const uint256& hashBlock, int conflicting_height, const uint256& hashTx);
 
     template <class T>
-    void SyncMetaData(std::pair<typename TxSpendMap<T>::iterator, typename TxSpendMap<T>::iterator> range);
+    void SyncMetaData(std::pair<typename TxSpendMap<T>::iterator, typename TxSpendMap<T>::iterator> range,
+                      CWalletTx& incoming, std::map<uint256, CWalletTx>& staged);
     void ChainTipAdded(const CBlockIndex *pindex, const CBlock *pblock, SaplingMerkleTree saplingTree);
 
     /* Used by TransactionAddedToMemorypool/BlockConnected/Disconnected */
@@ -678,7 +723,7 @@ private:
 
 public:
 
-    static const CAmount DEFAULT_STAKE_SPLIT_THRESHOLD = 500 * COIN;
+    static const CAmount DEFAULT_STAKE_SPLIT_THRESHOLD = 0;
 
     //! Generates hd wallet //
     bool SetupSPKM(bool newKeypool = true, bool memOnly = false);
@@ -709,6 +754,87 @@ public:
     const CKeyingMaterial& GetEncryptionKey() const;
     bool HasEncryptionKeys() const;
 
+    // Experimental PQ path; separate from ordinary addresses and coin selection.
+    bool LoadPQHD(const pqhd::State& state);
+    bool HasPQHD() const;
+    bool SetupPQHD(const fs::path& phrase, bool restore, unsigned gap, pqhd::Counters& counts, std::string& reason, WalletRescanReserver* reserver = nullptr);
+    bool GeneratePQAddress(std::string& address, bool change = false);
+    bool ErasePQAddress(const std::string& address);
+    std::vector<std::string> GetPQAddresses() const;
+    bool SetPQLabel(const std::string& address, const std::string& label, bool loading = false);
+    std::map<std::string, std::string> GetPQLabels() const;
+    bool GetPQKey(const std::string& address, mldsa44::Key& key) const;
+    bool GetPQKey(const pq::KeyID& id, mldsa44::Key& key, bool staking) const;
+    bool LoadPQKey(const pq::KeyID& id, const pqwallet::Record& record);
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    bool GeneratePQShieldedReceiver(pqshwallet::Recipient& recipient, std::string& reason,
+                                    const std::function<bool()>& backup = {});
+    bool ErasePQShieldedReceiver(const pqshwallet::Recipient& recipient, std::string& reason);
+    std::vector<pqshwallet::Recipient> GetPQShieldedReceivers() const;
+    bool SetPQIncomingView(bool enabled);
+    std::map<uint32_t, CAmount> PQIncomingValues(const CTransaction& tx) const;
+    bool GetPQShieldedSecret(const pqshwallet::Recipient& recipient, pqshwallet::Secret& secret) const;
+    bool LoadPQShieldedReceiver(const uint256& genesis, const uint256& id, const pqshwallet::Record& record);
+    bool FindPQShieldedNotes(const CTransaction& tx, std::vector<pqshwallet::Note>& notes, std::string& reason) const;
+    bool GetPQShieldedNotes(const CCoinsView& view, std::vector<pqshwallet::Note>& notes, std::string& reason) const;
+    // Internal snapshot under cs_main; proving and later state revalidation belong outside this call.
+    bool GetPQShieldedSpends(const CCoinsView& view, const std::vector<COutPoint>& selected,
+                            std::vector<pqshwallet::Spend>& spends, std::string& reason) const;
+    // Internal unsigned preparation only; caller holds cs_main. No commit or relay.
+    bool StartPQShieldedProof(const CCoinsViewCache& view, const CMutableTransaction& transaction,
+                             const std::vector<COutPoint>& selected, const std::vector<pqshwallet::Output>& outputs,
+                             CAmount fee, std::string& reason);
+    bool CollectPQShieldedProof(const CCoinsViewCache& view, CTransactionRef& transaction, std::string& reason);
+    uint256 PQShieldedJobID() const;
+    bool PQShieldedProofRunning() const;
+    void CancelPQShieldedProof();
+    void ClearPQNoteCache();
+    bool GetPQShieldedDebit(const std::vector<pqshielded::Digest>& nullifiers, CAmount& debit) const;
+    bool InvolvesPQShielded(const CTransaction& tx) const;
+#endif
+    // Create or retry a pending, controller-local operator recovery key. Public
+    // identity is returned only after an exclusive encrypted wallet snapshot.
+    bool PreparePQOperator(const fs::path& backup, mldsa44::PublicKey& public_key, std::string& reason);
+    bool ExportPQOperator(const mldsa44::PublicKey& public_key, const fs::path& directory, std::string& reason);
+    bool ExportPQOperatorConfig(const mldsa44::PublicKey& public_key, std::string& credential, std::string& reason);
+    std::vector<mldsa44::PublicKey> GetPQOperators() const;
+    bool LoadPQOperatorRecovery(const uint256& genesis, const pq::KeyID& id,
+                                const pqwallet::OperatorRecovery& recovery);
+    static bool PQPaymentsActive();
+    bool IsPQMine(const CTxOut& output) const;
+    bool IsPQChange(const pq::KeyID& id) const;
+    void LoadPQChange(const pq::KeyID& id);
+    bool InvolvesPQ(const CTransaction& tx) const;
+    // Caller holds cs_main. Reads the confirmed registry, never wallet lock state.
+    bool IsPQCollateral(const COutPoint& outpoint) const;
+    bool IsPQLocked(const COutPoint& outpoint) const;
+    bool CreatePQConsolidation(CAmount threshold, CTransactionRef& tx, CAmount& fee, std::string& reason,
+                               bool allow_higher_fee = false);
+    // Include protected collateral for display, or explicitly selected payment inputs.
+    // Coin control never overrides manual locks; staking uses neither override.
+    // Staking builds the next block, where one remaining maturity block has elapsed.
+    std::vector<COutput> GetPQUnspent(bool include_locked = false, const CCoinControl* coin_control = nullptr,
+                                    bool for_staking = false) const;
+    bool CreatePQTransaction(const std::string& address, CAmount amount,
+                             CTransactionRef& tx, CAmount& fee, std::string& reason,
+                             const CCoinControl* coin_control = nullptr, bool subtract_fee = false);
+    bool CreatePQTransaction(const std::vector<CTxOut>& outputs, uint8_t mode,
+                             const std::vector<unsigned char>& data,
+                             CTransactionRef& tx, CAmount& fee, std::string& reason,
+                             const CCoinControl* coin_control = nullptr, bool subtract_fee = false);
+    // Construction only: no key export, persistence, backup or relay. The caller
+    // owns the operator-only signer; owner/collateral keys stay in this wallet.
+    bool CreatePQMasternodeTransaction(const pqmn::Payload& operation, const mldsa44::Key* operator_key,
+                                      CTransactionRef& tx, CAmount& fee, std::string& reason,
+                                      const CCoinControl* coin_control = nullptr);
+    // Controller orchestration: backed operator recovery stays private; snapshot
+    // completes before returning a transaction eligible for commit/relay.
+    bool QuotePQRegistration(const pqmn::Payload& operation, CAmount& fee, std::string& reason,
+                             const CCoinControl& coin_control);
+    bool PreparePQMasternodeTransaction(const pqmn::Payload& operation, const fs::path& backup,
+                                       CTransactionRef& tx, CAmount& fee, std::string& reason,
+                                       const CCoinControl* coin_control = nullptr);
+
     //! Get spkm
     ScriptPubKeyMan* GetScriptPubKeyMan() const;
     SaplingScriptPubKeyMan* GetSaplingScriptPubKeyMan() const { return m_sspk_man.get(); }
@@ -721,7 +847,7 @@ public:
      */
     mutable RecursiveMutex cs_wallet;
 
-    bool fWalletUnlockStaking;
+    std::atomic<bool> fWalletUnlockStaking{false};
 
     WalletBatch* encrypted_batch;
 
@@ -778,7 +904,8 @@ public:
     int64_t nTimeFirstKey;
 
     // Public SyncMetadata interface used for the sapling spent nullifier map.
-    void SyncMetaDataN(std::pair<TxSpendMap<uint256>::iterator, TxSpendMap<uint256>::iterator> range);
+    void SyncMetaDataN(std::pair<TxSpendMap<uint256>::iterator, TxSpendMap<uint256>::iterator> range,
+                       CWalletTx& incoming, std::map<uint256, CWalletTx>& staged);
 
     const CWalletTx* GetWalletTx(const uint256& hash) const;
 
@@ -846,7 +973,7 @@ public:
 
     /**
      * Return list of available coins and locked coins grouped by non-change output address.
-     * CTEAM: group coins by pair <CTxDestination, Optional<CTxDestination>>. The optional destination
+     * OrganicLife: group coins by pair <CTxDestination, Optional<CTxDestination>>. The optional destination
      * is reserved for the staker address in case of P2CS.
      */
     std::map<std::pair<CTxDestination, Optional<CTxDestination>>, std::vector<COutput>> ListCoins() const;
@@ -885,6 +1012,7 @@ public:
      * Rescan abort properties
      */
     void AbortRescan() { fAbortRescan = true; }
+    void ResetAbortRescan() { fAbortRescan = false; }
     bool IsAbortingRescan() { return fAbortRescan; }
     bool IsScanning() { return fScanningWallet; }
 
@@ -1012,6 +1140,9 @@ public:
     bool Lock();
     bool Unlock(const SecureString& strWalletPassphrase, bool anonimizeOnly = false);
     bool Unlock(const CKeyingMaterial& vMasterKeyIn);
+private:
+    bool UnlockLocked(const CKeyingMaterial& vMasterKeyIn);
+public:
 
     bool ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase, const SecureString& strNewWalletPassphrase);
     bool EncryptWallet(const SecureString& strWalletPassphrase);
@@ -1048,6 +1179,7 @@ public:
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
 
     struct Balance {
+        CAmount m_pq_locked{0};
         CAmount m_mine_trusted{0};               //!< Trusted, at depth=GetBalance.min_depth or more
         CAmount m_mine_untrusted_pending{0};     //!< Untrusted, but in mempool (pending)
         CAmount m_mine_immature{0};              //!< Immature coinbases/coinstakes in the main chain
@@ -1056,6 +1188,8 @@ public:
         CAmount m_mine_cs_delegated_trusted{0};  //!< Trusted, at depth=GetBalance.min_depth or more. Part of m_mine_trusted as well
     };
     Balance GetBalance(int min_depth = 0) const;
+    // Read-only PQ reporting; does not grant ownership to legacy signers.
+    Balance GetPQBalance(int min_depth = 0) const;
 
     CAmount loopTxsBalance(const std::function<void(const uint256&, const CWalletTx&, CAmount&)>&method) const;
     CAmount GetAvailableBalance(bool fIncludeDelegated = true, bool fIncludeShielded = true) const;
@@ -1101,6 +1235,7 @@ public:
         OK,
         Abandoned,              // Failed to accept to memory pool. Successfully removed from the wallet.
         NotAccepted,            // Failed to accept to memory pool. Unable to abandon.
+        NotRecorded,            // Wallet persistence failed. Not accepted or relayed.
     };
     struct CommitResult
     {
@@ -1218,7 +1353,10 @@ public:
     /**
      * Creates a wallet backup in strDest path
      */
-    bool BackupWallet(const std::string& strDest);
+    // Exclusive snapshots require encryption and a new file in a trusted
+    // directory. Success includes readback verification and file flushing.
+    // On failure a new incomplete file may remain; use a new path when retrying.
+    bool BackupWallet(const std::string& strDest, bool exclusive = false);
 
     /**
      * Blocks until the wallet state is up-to-date to /at least/ the current
@@ -1338,6 +1476,7 @@ public:
             return false;
         }
         m_wallet->fScanningWallet = true;
+        m_wallet->fAbortRescan = false;
         m_could_reserve = true;
         return true;
     }

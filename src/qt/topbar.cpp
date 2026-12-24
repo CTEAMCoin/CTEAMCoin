@@ -1,5 +1,5 @@
 // Copyright (c) 2019-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -96,7 +96,7 @@ QIcon walletStateIcon(WalletModel* model)
     return QIcon("://ic-wallet-selector-unlocked");
 }
 
-QString walletListLabel(PIVXGUI* window, const QString& walletName, const bool activeWallet)
+QString walletListLabel(OrganicLifeGUI* window, const QString& walletName, const bool activeWallet)
 {
     QStringList badges;
     if (window && window->isPrimaryWallet(walletName)) {
@@ -119,7 +119,7 @@ QString walletListLabel(PIVXGUI* window, const QString& walletName, const bool a
 class WalletSelectorDialog : public FocusedDialog
 {
 public:
-    WalletSelectorDialog(PIVXGUI* window, const QStringList& walletNames, const QString& currentWallet, QWidget* parent = nullptr) :
+    WalletSelectorDialog(OrganicLifeGUI* window, const QStringList& walletNames, const QString& currentWallet, QWidget* parent = nullptr) :
             FocusedDialog(parent ? parent : window),
             listWidget(new QListWidget(this))
     {
@@ -223,7 +223,7 @@ private:
 class ManageWalletsDialog : public FocusedDialog
 {
 public:
-    explicit ManageWalletsDialog(PIVXGUI* window, QWidget* parent = nullptr) :
+    explicit ManageWalletsDialog(OrganicLifeGUI* window, QWidget* parent = nullptr) :
             FocusedDialog(parent ? parent : window),
             window(window),
             loadedList(new QListWidget(this))
@@ -479,7 +479,7 @@ private:
         refreshLists();
     }
 
-    PIVXGUI* window{nullptr};
+    OrganicLifeGUI* window{nullptr};
     QListWidget* loadedList{nullptr};
     QPushButton* createButton{nullptr};
     QPushButton* unloadButton{nullptr};
@@ -489,16 +489,18 @@ private:
 };
 
 
-TopBar::TopBar(PIVXGUI* _mainWindow, QWidget *parent) :
+TopBar::TopBar(OrganicLifeGUI* _mainWindow, QWidget *parent) :
     PWidget(_mainWindow, parent),
     ui(new Ui::TopBar)
 {
     ui->setupUi(this);
+    ui->top_container_2->setAttribute(Qt::WA_StyledBackground, true);
+    setCssProperty(ui->top_container_2, "topbar-utility-strip");
 
     // Set parent stylesheet
     this->setStyleSheet(_mainWindow->styleSheet());
     /* Containers */
-    ui->containerTop->setContentsMargins(10, 4, 10, 10);
+    ui->containerTop->setContentsMargins(0, 4, 0, 10);
     ui->containerTop->setProperty("cssClass", ui->bottom_container->isVisible() ? "container-top-home" : "container-top");
 
     std::initializer_list<QWidget*> lblTitles = {ui->labelTitle1, ui->labelTitle3, ui->labelTitle4, ui->labelTrans, ui->labelShield};
@@ -649,27 +651,22 @@ void TopBar::changeTheme(bool isLightTheme, QString& theme)
 
 void TopBar::onBtnLockClicked()
 {
+    toggleWalletLock(ui->pushButtonLock);
+}
+
+void TopBar::toggleWalletLock(QWidget* anchor)
+{
     if (walletModel) {
         if (walletModel->getEncryptionStatus() == WalletModel::Unencrypted) {
             encryptWallet();
         } else {
             if (!lockUnlockWidget) {
                 lockUnlockWidget = new LockUnlock(window);
-                lockUnlockWidget->setStyleSheet("margin:0px; padding:0px;");
-                connect(lockUnlockWidget, &LockUnlock::Mouse_Leave, this, &TopBar::lockDropdownMouseLeave);
-                connect(ui->pushButtonLock, &ExpandableButton::Mouse_HoverLeave, [this]() {
-                    QMetaObject::invokeMethod(this, "lockDropdownMouseLeave", Qt::QueuedConnection);
-                });
                 connect(lockUnlockWidget, &LockUnlock::lockClicked ,this, &TopBar::lockDropdownClicked);
             }
 
             lockUnlockWidget->updateStatus(walletModel->getEncryptionStatus());
-            if (ui->pushButtonLock->width() <= 48) {
-                ui->pushButtonLock->setExpanded();
-            }
-            // Keep it open
-            ui->pushButtonLock->setKeepExpanded(true);
-            QMetaObject::invokeMethod(this, "openLockUnlock", Qt::QueuedConnection);
+            lockUnlockWidget->showBeside(anchor);
         }
     }
 }
@@ -729,21 +726,6 @@ void TopBar::openManageWalletsDialog()
     refreshWalletSelector();
 }
 
-void TopBar::openLockUnlock()
-{
-    lockUnlockWidget->setFixedWidth(ui->pushButtonLock->width());
-    lockUnlockWidget->adjustSize();
-
-    lockUnlockWidget->move(
-            ui->pushButtonLock->pos().rx() + window->getNavWidth() + 10,
-            ui->pushButtonLock->y() + 36
-    );
-
-    lockUnlockWidget->raise();
-    lockUnlockWidget->activateWindow();
-    lockUnlockWidget->show();
-}
-
 void TopBar::openPassPhraseDialog(AskPassphraseDialog::Mode mode, AskPassphraseDialog::Context ctx)
 {
     if (!walletModel)
@@ -780,72 +762,30 @@ void TopBar::lockDropdownClicked(const StateClicked& state)
     if (walletModel && !isExecuting) {
         isExecuting = true;
 
-        switch (lockUnlockWidget->lock) {
-            case 0: {
-                if (walletModel->getEncryptionStatus() == WalletModel::Locked)
-                    break;
-                walletModel->setWalletLocked(true);
-                ui->pushButtonLock->setButtonText(tr("Wallet Locked"));
-                ui->pushButtonLock->setButtonClassStyle("cssClass", "btn-check-status-lock", true);
-                // Directly update the staking status icon when the wallet is manually locked here
-                // so the feedback is instant (no need to wait for the polling timeout)
+        const auto status = walletModel->getEncryptionStatus();
+        switch (state) {
+        case StateClicked::LOCK:
+            if (status != WalletModel::Locked && walletModel->setWalletLocked(true))
                 setStakingStatusActive(false);
-                break;
-            }
-            case 1: {
-                if (walletModel->getEncryptionStatus() == WalletModel::Unlocked)
-                    break;
-                showHideOp(true);
-                AskPassphraseDialog *dlg = new AskPassphraseDialog(AskPassphraseDialog::Mode::Unlock, window, walletModel,
-                                        AskPassphraseDialog::Context::ToggleLock);
-                dlg->adjustSize();
-                openDialogWithOpaqueBackgroundY(dlg, window);
-                if (walletModel->getEncryptionStatus() == WalletModel::Unlocked) {
-                    ui->pushButtonLock->setButtonText(tr("Wallet Unlocked"));
-                    ui->pushButtonLock->setButtonClassStyle("cssClass", "btn-check-status-unlock", true);
-                }
-                dlg->deleteLater();
-                break;
-            }
-            case 2: {
-                WalletModel::EncryptionStatus status = walletModel->getEncryptionStatus();
-                if (status == WalletModel::UnlockedForStaking)
-                    break;
-
-                if (status == WalletModel::Unlocked) {
-                    walletModel->lockForStakingOnly();
-                } else {
-                    showHideOp(true);
-                    AskPassphraseDialog *dlg = new AskPassphraseDialog(AskPassphraseDialog::Mode::UnlockAnonymize,
-                                                                       window, walletModel,
-                                                                       AskPassphraseDialog::Context::ToggleLock);
-                    dlg->adjustSize();
-                    openDialogWithOpaqueBackgroundY(dlg, window);
-                    dlg->deleteLater();
-                }
-                if (walletModel->getEncryptionStatus() == WalletModel::UnlockedForStaking) {
-                    ui->pushButtonLock->setButtonText(tr("Wallet Unlocked for staking"));
-                    ui->pushButtonLock->setButtonClassStyle("cssClass", "btn-check-status-staking", true);
-                }
-                break;
-            }
+            break;
+        case StateClicked::UNLOCK:
+            if (status != WalletModel::Unlocked)
+                openPassPhraseDialog(AskPassphraseDialog::Mode::Unlock, AskPassphraseDialog::Context::ToggleLock);
+            break;
+        case StateClicked::UNLOCK_FOR_STAKING:
+            if (status == WalletModel::Unlocked)
+                walletModel->lockForStakingOnly();
+            else if (status == WalletModel::Locked)
+                openPassPhraseDialog(AskPassphraseDialog::Mode::UnlockAnonymize, AskPassphraseDialog::Context::ToggleLock);
+            break;
         }
-
+        // A cancelled or failed passphrase dialog must never change the displayed access.
+        if (walletModel) walletModel->updateStatus();
         ui->pushButtonLock->setKeepExpanded(false);
         ui->pushButtonLock->setSmall();
         ui->pushButtonLock->update();
 
         isExecuting = false;
-    }
-}
-
-void TopBar::lockDropdownMouseLeave()
-{
-    if (lockUnlockWidget->isVisible() && !lockUnlockWidget->isHovered()) {
-        lockUnlockWidget->hide();
-        ui->pushButtonLock->setKeepExpanded(false);
-        ui->pushButtonLock->setSmall();
-        ui->pushButtonLock->update();
     }
 }
 
@@ -878,7 +818,8 @@ void TopBar::onBtnBalanceInfoClicked()
     } else balanceBubble = new BalanceBubble(this);
 
     const auto& balances = walletModel->GetWalletBalances();
-    balanceBubble->updateValues(balances.balance - balances.shielded_balance, balances.shielded_balance, nDisplayUnit);
+    const CAmount transparent = Params().SupportsPQ() ? balances.balance : (balances.balance - balances.shielded_balance);
+    balanceBubble->updateValues(transparent, balances.shielded_balance, nDisplayUnit);
     QPoint pos = this->pos();
     pos.setX(pos.x() + (ui->labelTitle1->width()) + 60);
     pos.setY(pos.y() + 20);
@@ -888,39 +829,35 @@ void TopBar::onBtnBalanceInfoClicked()
 
 void TopBar::showTop()
 {
-    if (ui->bottom_container->isVisible()) {
-        if (balanceBubble && balanceBubble->isVisible()) balanceBubble->hide();
-        ui->bottom_container->setVisible(false);
-        ui->widgetTopAmount->setVisible(true);
-        this->setFixedHeight(75);
-    }
+    if (balanceBubble && balanceBubble->isVisible()) balanceBubble->hide();
+    ui->bottom_container->setVisible(false);
+    ui->widgetTopAmount->setVisible(false);
+    // The approved shell redistributes every useful control to the rail or the
+    // dashboard. Keep this object alive only as the existing dialog/model
+    // controller so wallet behavior is not duplicated.
+    this->setFixedHeight(0);
+    setVisible(false);
     compactTopMode = true;
-    ui->containerTop->setProperty("cssClass", "container-top");
-    updateStyle(ui->containerTop);
-    for (ExpandableButton* button : statusButtons) {
-        if (!button) continue;
-        button->setHoverExpandEnabled(false);
-        button->setKeepExpanded(false);
-        button->setSmall(false);
-    }
-    refreshButtonLayouts();
+}
+
+void TopBar::showDashboard()
+{
+    showTop();
+}
+
+void TopBar::toggleTheme()
+{
+    onThemeClicked();
+}
+
+void TopBar::showWalletSelector()
+{
+    onWalletButtonClicked();
 }
 
 void TopBar::showBottom()
 {
-    ui->widgetTopAmount->setVisible(false);
-    ui->bottom_container->setVisible(true);
-    this->setFixedHeight(200);
-    this->adjustSize();
-    compactTopMode = false;
-    ui->containerTop->setProperty("cssClass", "container-top-home");
-    updateStyle(ui->containerTop);
-    for (ExpandableButton* button : statusButtons) {
-        if (!button) continue;
-        button->setHoverExpandEnabled(true);
-    }
-    clearTopBarHoverState();
-    refreshButtonLayouts();
+    showTop();
 }
 
 void TopBar::onColdStakingClicked()
@@ -986,6 +923,7 @@ void TopBar::setStakingStatusActive(bool fActive)
                                                                 "btn-check-stack" :
                                                                 "btn-check-stack-inactive"), true);
     }
+    Q_EMIT stakingStatusChanged(fActive);
 }
 void TopBar::updateStakingStatus()
 {
@@ -1012,6 +950,7 @@ void TopBar::setNumConnections(int count)
     ui->pushButtonConnection->setButtonText(tr("%n active connection(s)", "", count));
     const int textWidth = ui->pushButtonConnection->fontMetrics().horizontalAdvance(ui->pushButtonConnection->getText());
     ui->pushButtonConnection->setExpandedWidth(std::clamp(textWidth + 156, 260, 620));
+    Q_EMIT connectionCountChanged(count);
     updateStakingStatus();
 }
 
@@ -1060,7 +999,7 @@ void TopBar::setSyncProgress(const QString& title, int nProgress)
     ui->pushButtonSync->setProgress(progressOverrideValue);
     syncDisplayedProgress = static_cast<double>(progressOverrideValue);
     syncMaxKnownHeader = 0;
-    Q_EMIT walletSynced(false);
+    Q_EMIT chainSyncChanged(ChainSyncState::Syncing);
     Q_EMIT tierTwoSynced(false);
     updateStakingStatus();
 }
@@ -1069,6 +1008,8 @@ void TopBar::setNumBlocks(int count)
 {
     if (!clientModel)
         return;
+
+    Q_EMIT blockHeightChanged(count);
 
     if (progressOverrideActive) {
         ui->pushButtonSync->setButtonClassStyle("cssClass", "btn-check-sync", true);
@@ -1086,14 +1027,9 @@ void TopBar::setNumBlocks(int count)
             !Params().GetConsensus().NetworkUpgradeActive(
                     WITH_LOCK(cs_main, return chainActive.Height();),
                     Consensus::UPGRADE_POS);
-    // On low-hashrate / low-activity networks (e.g. testnet), the "time behind" heuristic can
-    // incorrectly mark a fully-synced node as "behind" simply because no new blocks were mined
-    // recently. Prefer the core-provided initial-sync flag to decide whether we're actually
-    // still syncing the chain.
-    const bool chainSynced = g_tiertwo_sync_state.IsBlockchainSynced() || !clientModel->inInitialBlockDownload();
-    if (chainSynced) {
-        // chain synced
-        Q_EMIT walletSynced(true);
+    const auto state = clientModel->chainSyncState();
+    Q_EMIT chainSyncChanged(state);
+    if (state == ChainSyncState::Synced) {
         // During the PoW-only phase, tier-two features are not yet active, so
         // masternode/budget sync cannot meaningfully complete. Avoid confusing the user with
         // endless "Synchronizing masternodes..." warnings until PoS activates.
@@ -1123,10 +1059,18 @@ void TopBar::setNumBlocks(int count)
             }
         }
     } else {
-        Q_EMIT walletSynced(false);
+        Q_EMIT tierTwoSynced(false);
+        if (state == ChainSyncState::Stale) {
+            text = tr("Last known block %1 on %2").arg(count).arg(
+                clientModel->getLastBlockDate().toString(Qt::ISODate)).toStdString();
+            ui->pushButtonSync->setProgress(-1);
+            syncDisplayedProgress = -1.0;
+            syncMaxKnownHeader = 0;
+            needState = false;
+        }
     }
 
-    if (needState && clientModel->isTipCached() && clientModel->inInitialBlockDownload()) {
+    if (needState && clientModel->isTipCached() && state == ChainSyncState::Syncing) {
         // Represent time from last generated block in human readable text
         QDateTime lastBlockDate = clientModel->getLastBlockDate();
         QDateTime currentDate = QDateTime::currentDateTime();
@@ -1181,14 +1125,7 @@ void TopBar::setNumBlocks(int count)
         }
 
         int fillProgress = static_cast<int>(std::lround(syncDisplayedProgress));
-        // Never show fully complete while still in IBD.
-        if (clientModel->inInitialBlockDownload()) {
-            fillProgress = std::clamp(fillProgress, 0, 99);
-        } else {
-            fillProgress = std::clamp(fillProgress, 0, 100);
-            syncDisplayedProgress = static_cast<double>(fillProgress);
-        }
-        ui->pushButtonSync->setProgress(fillProgress);
+        ui->pushButtonSync->setProgress(std::clamp(fillProgress, 0, 99));
     }
 
     if (text.empty()) {
@@ -1238,7 +1175,9 @@ void TopBar::loadWalletModel()
     refreshWalletSelector();
 
     // Upgrade wallet.
-    if (walletModel->isHDEnabled()) {
+    if (Params().SupportsPQ()) {
+        ui->pushButtonHDUpgrade->hide();
+    } else if (walletModel->isHDEnabled()) {
         if (walletModel->isSaplingWalletEnabled()) {
             // hide upgrade
             ui->pushButtonHDUpgrade->setVisible(false);
@@ -1270,6 +1209,7 @@ void TopBar::loadWalletModel()
 
 void TopBar::clearWalletModel()
 {
+    if (lockUnlockWidget) lockUnlockWidget->hide();
     PWidget::clearWalletModel();
     ui->pushButtonWallet->setButtonText(tr("Wallet"));
     ui->pushButtonWallet->setNoIconText(QString());
@@ -1325,6 +1265,7 @@ void TopBar::refreshStatus()
 
     WalletModel::EncryptionStatus encStatus = walletModel->getEncryptionStatus();
 
+    if (lockUnlockWidget && lockUnlockWidget->isVisible()) lockUnlockWidget->updateStatus(encStatus);
     switch (encStatus) {
         case WalletModel::EncryptionStatus::Unencrypted:
             ui->pushButtonLock->setButtonText(tr("Wallet Unencrypted"));
@@ -1366,9 +1307,11 @@ void TopBar::updateBalances(const interfaces::WalletBalances& newBalance)
     }
     ui->labelTitle1->setText(nLockedBalance > 0 ? tr("Available (Locked included)") : tr("Available"));
 
-    // PIV Total
-    QString totalPiv = GUIUtil::formatBalance(newBalance.balance, nDisplayUnit);
-    QString totalTransparent = GUIUtil::formatBalance(newBalance.balance - newBalance.shielded_balance);
+    // OLC Total
+    const CAmount totalBalance = Params().SupportsPQ() ? (newBalance.balance + newBalance.shielded_balance) : newBalance.balance;
+    const CAmount transparentBalance = Params().SupportsPQ() ? newBalance.balance : (newBalance.balance - newBalance.shielded_balance);
+    QString totalPiv = GUIUtil::formatBalance(totalBalance, nDisplayUnit);
+    QString totalTransparent = GUIUtil::formatBalance(transparentBalance);
     QString totalShielded = GUIUtil::formatBalance(newBalance.shielded_balance);
 
     // PIV
@@ -1383,7 +1326,7 @@ void TopBar::updateBalances(const interfaces::WalletBalances& newBalance)
 
 void TopBar::resizeEvent(QResizeEvent *event)
 {
-    if (lockUnlockWidget && lockUnlockWidget->isVisible()) lockDropdownMouseLeave();
+    if (lockUnlockWidget) lockUnlockWidget->hide();
     QWidget::resizeEvent(event);
 }
 

@@ -1,7 +1,7 @@
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -148,31 +148,6 @@ UniValue importprivkey(const JSONRPCRequest& request)
     }
 
     return NullUniValue;
-}
-
-UniValue abortrescan(const JSONRPCRequest& request)
-{
-    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
-
-    if (!EnsureWalletIsAvailable(pwallet, request.fHelp))
-        return NullUniValue;
-
-    if (request.fHelp || request.params.size() > 0)
-        throw std::runtime_error(
-                "abortrescan\n"
-                "\nStops current wallet rescan triggered e.g. by an importprivkey call.\n"
-                "\nExamples:\n"
-                "\nImport a private key\n"
-                + HelpExampleCli("importprivkey", "\"mykey\"") +
-                "\nAbort the running wallet rescan\n"
-                + HelpExampleCli("abortrescan", "") +
-                "\nAs a JSON-RPC call\n"
-                + HelpExampleRpc("abortrescan", "")
-        );
-
-    if (!pwallet->IsScanning() || pwallet->IsAbortingRescan()) return false;
-    pwallet->AbortRescan();
-    return true;
 }
 
 static void ImportAddress(CWallet* const pwallet, const CTxDestination& dest, const std::string& strLabel, const std::string& strPurpose);
@@ -386,7 +361,7 @@ UniValue importwallet(const JSONRPCRequest& request)
                 continue;
 
             // Sapling keys
-            // Let's see if the address is a valid CTEAM spending key
+            // Let's see if the address is a valid OrganicLife spending key
             if (pwallet->HasSaplingSPKM()) {
                 libzcash::SpendingKey spendingkey = KeyIO::DecodeSpendingKey(vstr[0]);
                 int64_t nTime = DecodeDumpTime(vstr[1]);
@@ -534,6 +509,9 @@ UniValue dumpwallet(const JSONRPCRequest& request)
     LOCK2(cs_main, pwallet->cs_wallet);
 
     EnsureWalletIsUnlocked(pwallet);
+
+    if (!pwallet->GetPQAddresses().empty())
+        throw JSONRPCError(RPC_WALLET_ERROR, "Experimental PQ keys require backupwallet; dumpwallet would be incomplete");
 
     ScriptPubKeyMan* spk_man = pwallet->GetScriptPubKeyMan();
 

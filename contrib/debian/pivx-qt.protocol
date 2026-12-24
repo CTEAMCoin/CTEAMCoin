@@ -1,6 +1,6 @@
 [Protocol]
-exec=pivx-qt '%u'
-protocol=pivx
+exec=cteam-qt '%u'
+protocol=cteampq
 input=none
 output=none
 helper=true

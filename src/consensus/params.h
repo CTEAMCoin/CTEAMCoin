@@ -1,6 +1,6 @@
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2016 The Bitcoin Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -8,7 +8,6 @@
 #define PIVX_CONSENSUS_PARAMS_H
 
 #include "amount.h"
-#include "libzerocoin/Params.h"
 #include "optional.h"
 #include "uint256.h"
 #include <map>
@@ -28,10 +27,7 @@ enum UpgradeIndex : uint32_t {
     BASE_NETWORK,
     UPGRADE_POS,
     UPGRADE_POS_V2,
-    UPGRADE_ZC,
-    UPGRADE_ZC_V2,
     UPGRADE_BIP65,
-    UPGRADE_ZC_PUBLIC,
     UPGRADE_V3_4,
     UPGRADE_V4_0,
     UPGRADE_V5_0,
@@ -42,6 +38,9 @@ enum UpgradeIndex : uint32_t {
     UPGRADE_V6_0,
     UPGRADE_V6_1_GOV,
     UPGRADE_TESTDUMMY,
+    UPGRADE_PQ,
+    UPGRADE_PQ_MASTERNODES,
+    UPGRADE_PQ_SERVICE,
     // NOTE: Also add new upgrades to NetworkUpgradeInfo in upgrades.cpp
     MAX_NETWORK_UPGRADES
 };
@@ -172,6 +171,7 @@ struct LLMQParams {
  */
 struct Params {
     uint256 hashGenesisBlock;
+    int64_t nLaunchTime{0};
     bool fPowAllowMinDifficultyBlocks;
     bool fPowNoRetargeting;
     uint256 powLimit;
@@ -188,6 +188,12 @@ struct Params {
     CAmount nBlockSubsidy{0};
     CAmount nMNCollateralAmt;
     int nMNCollateralMinConf;
+    // PQ service-evidence window (blocks): a registration is payout-eligible
+    // when its operator key signed an in-block finality certificate within the
+    // last nPQServiceWindow blocks, or within the window of its registration
+    // height, or when the window contains no certificates at all (committee
+    // stall is never attributed to individuals). Finality inactive: unchanged.
+    int nPQServiceWindow;
     CAmount nMNBlockReward;
     CAmount nNewMNBlockReward;
     int64_t nProposalEstablishmentTime;
@@ -207,8 +213,6 @@ struct Params {
 
     // height-based activations
     int height_last_invalid_UTXO;
-    int height_last_ZC_AccumCheckpoint;
-    int height_last_ZC_WrappedSerials;
 
     // validation by-pass
     int64_t nPivxBadBlockTime;
@@ -247,30 +251,6 @@ struct Params {
             return (utxoFromBlockTime + nStakeMinAge <= contextTime);
         // with stake modifier V2+, we require the utxo to be nStakeMinDepth deep in the chain
         return (contextHeight - utxoFromBlockHeight >= nStakeMinDepth);
-    }
-
-
-    /*
-     * (Legacy) Zerocoin consensus params
-     */
-    std::string ZC_Modulus;  // parsed in Zerocoin_Params (either as hex or dec string)
-    int ZC_MaxPublicSpendsPerTx;
-    int ZC_MaxSpendsPerTx;
-    int ZC_MinMintConfirmations;
-    CAmount ZC_MinMintFee;
-    int ZC_MinStakeDepth;
-    int ZC_TimeStart;
-    int ZC_HeightStart;
-
-    libzerocoin::ZerocoinParams* Zerocoin_Params(bool useModulusV1) const
-    {
-        static CBigNum bnHexModulus = 0;
-        if (!bnHexModulus) bnHexModulus.SetHex(ZC_Modulus);
-        static libzerocoin::ZerocoinParams ZCParamsHex = libzerocoin::ZerocoinParams(bnHexModulus);
-        static CBigNum bnDecModulus = 0;
-        if (!bnDecModulus) bnDecModulus.SetDec(ZC_Modulus);
-        static libzerocoin::ZerocoinParams ZCParamsDec = libzerocoin::ZerocoinParams(bnDecModulus);
-        return (useModulusV1 ? &ZCParamsHex : &ZCParamsDec);
     }
 
     /**

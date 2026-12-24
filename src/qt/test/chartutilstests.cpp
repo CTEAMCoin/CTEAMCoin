@@ -1,5 +1,5 @@
 // Copyright (c) 2026 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -9,7 +9,11 @@
 #include "chartutils.h"
 #include "progressutils.h"
 #include "transactionrecord.h"
+#include "pqtransaction.h"
+#include "wallet/wallet.h"
+#include "wallet/walletutil.h"
 #include "validation.h"
+#include <QTemporaryDir>
 #include <QString>
 #include <vector>
 
@@ -78,7 +82,7 @@ void ChartUtilsTests::rewardTypeClassificationIncludesV6CoinbaseMasternodePaymen
     QVERIFY(!IsMasternodeRewardTypeForChart(TransactionRecord::StakeMint));
     QVERIFY(IsMasternodeRewardTypeForChart(TransactionRecord::MNReward));
     QVERIFY(IsMasternodeRewardTypeForChart(TransactionRecord::BudgetPayment));
-    QVERIFY(IsMasternodeRewardTypeForChart(TransactionRecord::Generated));
+    QVERIFY(!IsMasternodeRewardTypeForChart(TransactionRecord::Generated));
 }
 
 void ChartUtilsTests::chartRewardAggregationUsesCopiedRows()
@@ -98,14 +102,34 @@ void ChartUtilsTests::chartRewardAggregationUsesCopiedRows()
     QVERIFY(byMonth.hasMasternodeRewards);
 
     const ChartRewardAggregation byYear = AggregateChartRewards(rows, ChartBucketMode::All);
-    QCOMPARE(byYear.amountsBy.at(2025).first, 0LL);
-    QCOMPARE(byYear.amountsBy.at(2025).second, static_cast<long long>(4 * COIN));
+    QVERIFY(byYear.amountsBy.find(2025) == byYear.amountsBy.end());
     QCOMPARE(byYear.amountsBy.at(2026).first, static_cast<long long>(5 * COIN));
     QCOMPARE(byYear.amountsBy.at(2026).second, static_cast<long long>(5 * COIN));
 }
 
+void ChartUtilsTests::cumulativeChartSeriesCarriesRewardsAcrossEmptyBuckets()
+{
+    const std::map<int, std::pair<long long, long long>> rewards = {
+        {1, {5 * COIN, 2 * COIN}},
+        {3, {4 * COIN, 1 * COIN}},
+    };
+
+    const auto series = BuildCumulativeRewardSeries(rewards, 1, 4);
+    QCOMPARE(series.size(), size_t{3});
+    QCOMPARE(series.at(0).first, static_cast<long long>(5 * COIN));
+    QCOMPARE(series.at(0).second, static_cast<long long>(2 * COIN));
+    QCOMPARE(series.at(1).first, static_cast<long long>(5 * COIN));
+    QCOMPARE(series.at(1).second, static_cast<long long>(2 * COIN));
+    QCOMPARE(series.at(2).first, static_cast<long long>(9 * COIN));
+    QCOMPARE(series.at(2).second, static_cast<long long>(3 * COIN));
+}
+
 void ChartUtilsTests::coinbaseCreditsAreClassifiedByRewardType()
 {
+    // v6 activates at genesis on the public networks: pin a concrete height so
+    // the coinbase-classification boundary behavior stays testable.
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_V6_0, 1000);
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_POS, 50);
     const int v6Height = Params().GetConsensus().vUpgrades[Consensus::UPGRADE_V6_0].nActivationHeight;
     const CAmount mnReward = GetMasternodePayment(v6Height);
     QVERIFY(mnReward > 0);
@@ -114,6 +138,53 @@ void ChartUtilsTests::coinbaseCreditsAreClassifiedByRewardType()
     QVERIFY(TransactionRecord::classifyCoinbaseCredit(v6Height, mnReward) == TransactionRecord::MNReward);
     QVERIFY(TransactionRecord::classifyCoinbaseCredit(v6Height, mnReward + COIN) == TransactionRecord::BudgetPayment);
     QVERIFY(TransactionRecord::classifyCoinbaseCredit(v6Height, mnReward - COIN) == TransactionRecord::Generated);
+}
+
+void ChartUtilsTests::pqCoinbaseCreditIsClassifiedByRewardType()
+{
+    const auto oldNetwork = Params().NetworkIDString();
+    const auto oldDataDir = gArgs.GetArg("-datadir", "");
+    struct Restore {
+        std::string network, datadir;
+        ~Restore() { gArgs.ForceSetArg("-datadir", datadir); ClearDatadirCache(); SelectParams(network); ECC_Stop(); }
+    } restore{oldNetwork, oldDataDir};
+    ECC_Start();
+    ECCVerifyHandle verify;
+    SelectParams(CBaseChainParams::TESTNET);
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_V6_0, 1000);
+    UpdateNetworkUpgradeParameters(Consensus::UPGRADE_POS, 50);
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    gArgs.ForceSetArg("-datadir", directory.path().toStdString());
+    ClearDatadirCache();
+    CWallet wallet("pq-transaction-record-test",
+                   WalletDatabase::Create(fs::path(directory.path().toStdString()) / "wallet"));
+    bool firstRun;
+    QCOMPARE(wallet.LoadWallet(firstRun), DB_LOAD_OK);
+    CKey key;
+    key.MakeNewKey(true);
+    QVERIFY(wallet.AddKeyPubKey(key, key.GetPubKey()));
+    QVERIFY(wallet.EncryptWallet(SecureString("test-only")));
+    QVERIFY(wallet.Unlock(SecureString("test-only")));
+
+    std::string address;
+    QVERIFY(wallet.GeneratePQAddress(address));
+    pq::KeyID id;
+    QVERIFY(pq::DecodeAddress(address, Params().NetworkIDString(), id));
+    const CAmount reward = GetMasternodePayment(1000);
+    QVERIFY(reward > 0);
+
+    CMutableTransaction tx;
+    tx.vin.emplace_back();
+    tx.vout.emplace_back(reward, pq::GetScript(id));
+    CWalletTx wtx(&wallet, MakeTransactionRef(CTransaction(tx)));
+    wtx.m_confirm.block_height = 1000;
+    LOCK(wallet.cs_wallet);
+    const auto rows = TransactionRecord::decomposeTransaction(&wallet, wtx);
+    QCOMPARE(rows.size(), size_t(1));
+    QCOMPARE(rows.front().type, TransactionRecord::MNReward);
+    QCOMPARE(rows.front().credit, reward);
 }
 
 void ChartUtilsTests::progressLabelFormattingIsStable()

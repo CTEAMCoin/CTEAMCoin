@@ -2,7 +2,7 @@
 // Copyright (c) 2009-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -10,6 +10,7 @@
 #include "config/pivx-config.h"
 #endif
 
+#include "util/defaultconfig.h"
 #include "util/system.h"
 
 #include "chainparamsbase.h"
@@ -80,11 +81,11 @@
 #include <mach-o/dyld.h>
 #endif
 
-const char * const PIVX_CONF_FILENAME = "CTEAM.conf";
+const char * const PIVX_CONF_FILENAME = "cteamcoin.conf";
 const char * const PIVX_MASTERNODE_CONF_FILENAME = "masternode.conf";
 
 
-// CTEAM only features
+// OrganicLife only features
 // Masternode
 std::atomic<bool> fMasterNode{false};
 
@@ -232,7 +233,7 @@ public:
         std::pair<bool,std::string> found_result(false, std::string());
 
         // We pass "true" to GetArgHelper in order to return the last
-        // argument value seen from the command line (so "pivxd -foo=bar
+        // argument value seen from the command line (so "cteamd -foo=bar
         // -foo=baz" gives GetArg(am,"foo")=={true,"baz"}
         found_result = GetArgHelper(am.m_override_args, arg, true);
         if (found_result.first) {
@@ -374,6 +375,7 @@ void ArgsManager::ParseParameters(int argc, const char* const argv[])
 {
     LOCK(cs_args);
     m_override_args.clear();
+    m_rejected_command_line_secret = false;
 
     for (int i = 1; i < argc; i++) {
         std::string key(argv[i]);
@@ -395,6 +397,15 @@ void ArgsManager::ParseParameters(int argc, const char* const argv[])
         // Transform --foo to -foo
         if (key.length() > 1 && key[1] == '-')
             key.erase(0, 1);
+
+        // Inline operator credentials are never accepted from argv. Drop the
+        // value before option normalization so negation cannot log the secret.
+        const size_t option_index = key.find('.') == std::string::npos ? 1 : key.find('.') + 1;
+        const std::string option = key.substr(option_index);
+        if (option == "pqoperatorconfig" || option == "nopqoperatorconfig") {
+            m_rejected_command_line_secret = true;
+            continue;
+        }
 
         // Check for -nofoo
         if (InterpretNegatedOption(key, val)) {
@@ -428,6 +439,12 @@ bool ArgsManager::IsArgSet(const std::string& strArg) const
 {
     if (IsArgNegated(strArg)) return true; // special case
     return ArgsManagerHelper::GetArg(*this, strArg).first;
+}
+
+bool ArgsManager::IsArgSetOnCommandLine(const std::string& strArg) const
+{
+    LOCK(cs_args);
+    return m_override_args.find(strArg) != m_override_args.end();
 }
 
 bool ArgsManager::IsArgNegated(const std::string& strArg) const
@@ -515,7 +532,7 @@ static std::string FormatException(const std::exception* pex, const char* pszThr
     char pszModule[MAX_PATH] = "";
     GetModuleFileNameA(nullptr, pszModule, sizeof(pszModule));
 #else
-    const char* pszModule = "pivx";
+    const char* pszModule = "cteam";
 #endif
     if (pex)
         return strprintf(
@@ -534,13 +551,13 @@ void PrintExceptionContinue(const std::exception* pex, const char* pszThread)
 
 fs::path GetDefaultDataDir()
 {
-// Windows < Vista: C:\Documents and Settings\Username\Application Data\CTEAM
-// Windows >= Vista: C:\Users\Username\AppData\Roaming\CTEAM
-// Mac: ~/Library/Application Support/CTEAM
-// Unix: ~/.pivx
+// Windows < Vista: C:\Documents and Settings\Username\Application Data\OrganicLifeCoin
+// Windows >= Vista: C:\Users\Username\AppData\Roaming\OrganicLifeCoin
+// Mac: ~/Library/Application Support/OrganicLife
+// Unix: ~/.organiclifecoin
 #ifdef WIN32
     // Windows
-    return GetSpecialFolderPath(CSIDL_APPDATA) / "CTEAM";
+    return GetSpecialFolderPath(CSIDL_APPDATA) / "CTEAMCoin";
 #else
     fs::path pathRet;
     char* pszHome = getenv("HOME");
@@ -552,10 +569,10 @@ fs::path GetDefaultDataDir()
     // Mac
     pathRet /= "Library/Application Support";
     TryCreateDirectories(pathRet);
-    return pathRet / "CTEAM";
+    return pathRet / "CTEAMPQ";
 #else
     // Unix
-    return pathRet / ".CTEAM";
+    return pathRet / ".cteamcoin";
 #endif
 #endif
 }
@@ -563,8 +580,10 @@ fs::path GetDefaultDataDir()
 static fs::path g_blocks_path_cache_net_specific;
 static fs::path pathCached;
 static fs::path pathCachedNetSpecific;
-static fs::path zc_paramsPathCached;
 static RecursiveMutex csPathCached;
+
+#ifndef ENABLE_PQ_SHIELDED_EXPERIMENT
+static fs::path zc_paramsPathCached;
 
 static Optional<fs::path> GetExecutablePath()
 {
@@ -617,13 +636,13 @@ static bool CopyFileIfMissing(const fs::path& src, const fs::path& dst)
 static fs::path ZC_GetBaseParamsDir()
 {
     // Copied from GetDefaultDataDir and adapter for zcash params.
-    // Windows < Vista: C:\Documents and Settings\Username\Application Data\PIVXParams
-    // Windows >= Vista: C:\Users\Username\AppData\Roaming\PIVXParams
-    // Mac: ~/Library/Application Support/PIVXParams
-    // Unix: ~/.pivx-params
+    // Windows < Vista: C:\Documents and Settings\Username\Application Data\OrganicLifeCoinParams
+    // Windows >= Vista: C:\Users\Username\AppData\Roaming\OrganicLifeCoinParams
+    // Mac: ~/Library/Application Support/OrganicLifeParams
+    // Unix: ~/.organiclifecoin-params
 #ifdef WIN32
     // Windows
-    return GetSpecialFolderPath(CSIDL_APPDATA) / "CTEAMParams";
+    return GetSpecialFolderPath(CSIDL_APPDATA) / "CTEAMCoinParams";
 #else
     fs::path pathRet;
     char* pszHome = getenv("HOME");
@@ -635,10 +654,10 @@ static fs::path ZC_GetBaseParamsDir()
     // Mac
     pathRet /= "Library/Application Support";
     TryCreateDirectories(pathRet);
-    return pathRet / "CTEAMParams";
+    return pathRet / "CTEAMPQParams";
 #else
     // Unix
-    return pathRet / ".CTEAM-params";
+    return pathRet / ".cteamcoin-params";
 #endif
 #endif
 }
@@ -761,8 +780,8 @@ void initZKSNARKS()
         ""          // sprout_hash
     );
 
-    //std::cout << "### Sapling params initialized ###" << std::endl;
 }
+#endif
 
 const fs::path &GetBlocksDir()
 {
@@ -900,6 +919,44 @@ void ArgsManager::ReadConfigStream(std::istream& stream)
     }
 }
 
+void CreateDefaultConfig(const fs::path& path, bool background)
+{
+    fs::path temporary;
+    try {
+        if (fs::exists(path)) return;
+        TryCreateDirectories(path.parent_path());
+        unsigned char random[32];
+        GetRandBytes(random, sizeof(random));
+        temporary = path.parent_path() / fs::unique_path(".config-%%%%%%%%%%%%%%%%.tmp");
+        fsbridge::ofstream out(temporary, std::ios::binary);
+#ifndef WIN32
+        if (out.good()) fs::permissions(temporary, fs::owner_read | fs::owner_write);
+#endif
+        out << "# Mainnet by default. Add testnet=1 to use the test chain.\n"
+            << "rpcuser=cteamrpc\n"
+            << "rpcpassword=" << HexStr(Span<const uint8_t>(random, sizeof(random))) << "\n"
+            << "rpcallowip=127.0.0.1\n";
+        if (background) out << "daemon=1\n";
+        out << "staking=1\nlisten=1\nserver=1\n";
+        out.close();
+        if (out.good()) {
+            // The CLI, Qt and daemon may start together. Publish only if the
+            // destination is still absent. All contenders read the winner.
+#ifdef WIN32
+            MoveFileW(temporary.wstring().c_str(), path.wstring().c_str());
+#else
+            fs::create_hard_link(temporary, path);
+#endif
+        }
+    } catch (const fs::filesystem_error&) {
+        // Another process may have won, or the directory may be read-only.
+    }
+    if (!temporary.empty()) {
+        boost::system::error_code ignored;
+        fs::remove(temporary, ignored);
+    }
+}
+
 void ArgsManager::ReadConfigFile(const std::string& confPath)
 {
     {
@@ -909,46 +966,18 @@ void ArgsManager::ReadConfigFile(const std::string& confPath)
 
     const fs::path config_path = GetConfigFile(confPath);
 
-    if (confPath == PIVX_CONF_FILENAME && !fs::exists(config_path)) {
-        try {
-            TryCreateDirectories(config_path.parent_path());
-            fsbridge::ofstream out(config_path);
-            if (out.good()) {
-                unsigned char rand_bytes[32];
-                GetRandBytes(rand_bytes, sizeof(rand_bytes));
-                std::string rpcpassword = HexStr(Span<const uint8_t>(rand_bytes, 32));
+    if (confPath == PIVX_CONF_FILENAME) CreateDefaultConfig(config_path, true);
 
-                    out <<
-                        "# Auto-generated " << PIVX_CONF_FILENAME << "\n"
-                        "# Created because no config file was found.\n"
-                        "#\n"
-                        "# RPC credentials (rpcpassword was randomly generated):\n"
-                        "rpcuser=cteamrpc\n"
-                        "rpcpassword=" << rpcpassword << "\n"
-                        "rpcallowip=127.0.0.1\n"
-                        "\n"
-                        "# Run as a background daemon:\n"
-                        "daemon=1\n"
-                        "\n"
-                        "# Enable staking by default on mainnet.\n"
-                        "staking=1\n"
-                        "\n"
-                        "# Listen for connections:\n"
-                        "listen=1\n"
-                        "server=1\n";
-                    out.flush();
-                }
-            } catch (const std::exception&) {
-            // If we cannot create the config file (permissions, read-only FS),
-            // proceed without a config file.
-        }
-    }
+    fsbridge::ifstream stream(config_path, std::ios::binary);
 
-    fsbridge::ifstream stream(config_path);
+    m_config_file_path = config_path;
+    m_config_file_contents.clear();
 
     // ok to not have a config file
     if (stream.good()) {
-        ReadConfigStream(stream);
+        m_config_file_contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+        std::istringstream config_stream(m_config_file_contents);
+        ReadConfigStream(config_stream);
     }
 
     // If datadir is changed in .conf file:

@@ -1,0 +1,111 @@
+invocation	disposition	reason
+wallet_basic.py	replaced	feature_pq_only and feature_pq_hd cover PQ addresses, transfers and balances
+wallet_backup.py	replaced	feature_pq_recovery_drill and feature_pq_wallet_backups restore encrypted PQ wallets
+mempool_persist.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+p2p_quorum_connect.py	replaced	feature_pq_finality_smoke covers PQ committees and certificate replay
+wallet_reorgsrestore.py	replaced	feature_pq_deep_reorg checks peer reorgs and persisted wallet state
+p2p_addr_relay.py	run	Maintained via test_runner.py --compat
+wallet_hd.py	replaced	feature_pq_hd exercises gap discovery, change and passphrase rotation
+wallet_zapwallettxes.py	retired	Legacy key import, spending scripts or account model
+feature_asmap.py	run	Maintained via test_runner.py --compat
+p2p_time_offset.py	run	Maintained via test_runner.py --compat
+rpc_fundrawtransaction.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+mining_pos_coldStaking.py	retired	Legacy key import, spending scripts or account model
+wallet_import_rescan.py	replaced	feature_pq_recovery_drill and feature_pq_wallet_backups restore encrypted PQ wallets
+p2p_invalid_block.py	excluded	Legacy consensus and block builder fixtures use pre-PQ scripts
+feature_reindex.py	run	Maintained via test_runner.py --compat
+rpc_scantxoutset.py	retired	RPC is absent from the PQ daemon
+feature_logging.py	run	Maintained via test_runner.py --compat
+wallet_multiwallet.py	excluded	Requires legacy data, wallet or mining RPC expectations
+rpc_bind.py --ipv6	excluded	Needs host-specific interface binding and routing
+wallet_abandonconflict.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+feature_blockindexstats.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+wallet_importmulti.py	retired	Legacy key import, spending scripts or account model
+wallet_keypool_topup.py	replaced	feature_pq_hd exercises gap discovery, change and passphrase rotation
+rpc_bind.py --ipv4	excluded	Needs host-specific interface binding and routing
+rpc_spork.py	retired	RPC is absent from the PQ daemon
+wallet_txn_doublespend.py --mineblock	replaced	feature_pq_only and feature_pq_hd cover PQ addresses, transfers and balances
+wallet_txn_clone.py --mineblock	replaced	feature_pq_only and feature_pq_hd cover PQ addresses, transfers and balances
+feature_block.py	excluded	Legacy consensus and block builder fixtures use pre-PQ scripts
+feature_proxy.py	run	Maintained via test_runner.py --compat
+rpc_rawtransaction.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+p2p_invalid_messages.py	replaced	Legacy masternode inventory is ignored, covered by p2p_pq_legacy_inv_crash
+mining_pos_reorg.py	replaced	feature_pq_deep_reorg checks peer reorgs and persisted wallet state
+rpc_bind.py --nonloopback	excluded	Needs host-specific interface binding and routing
+feature_uacomment.py	run	Maintained via test_runner.py --compat
+interface_rest.py	excluded	Requires legacy data, wallet or mining RPC expectations
+wallet_upgrade.py	retired	Legacy key import, spending scripts or account model
+p2p_disconnect_ban.py	run	Maintained via test_runner.py --compat
+feature_notifications.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+rpc_invalidateblock.py	replaced	feature_pq_deep_reorg checks peer reorgs and persisted wallet state
+interface_http.py	run	Maintained via test_runner.py --compat
+feature_abortnode.py	run	Maintained via test_runner.py --compat
+feature_blockhashcache.py	retired	RPC is absent from the PQ daemon
+p2p_invalid_tx.py	excluded	Legacy consensus and block builder fixtures use pre-PQ scripts
+wallet_listtransactions.py	replaced	feature_pq_only and feature_pq_hd cover PQ addresses, transfers and balances
+wallet_listreceivedby.py	replaced	feature_pq_only and feature_pq_hd cover PQ addresses, transfers and balances
+mining_pos_fakestake.py	replaced	feature_pq_pos validates block and stake signatures with the active key type
+mempool_reorg.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+interface_zmq.py	excluded	Requires legacy data, wallet or mining RPC expectations
+wallet_encryption.py	replaced	feature_pq_hd exercises gap discovery, change and passphrase rotation
+wallet_import_stakingaddress.py	retired	Legacy key import, spending scripts or account model
+wallet_keypool.py	replaced	feature_pq_hd exercises gap discovery, change and passphrase rotation
+feature_blocksdir.py	run	Maintained via test_runner.py --compat
+feature_config_args.py	run	Maintained via test_runner.py --compat
+wallet_dump.py	retired	Legacy key import, spending scripts or account model
+rpc_net.py	run	Maintained via test_runner.py --compat
+rpc_bip38.py	retired	RPC is absent from the PQ daemon
+rpc_deprecated.py	retired	RPC is absent from the PQ daemon
+interface_bitcoin_cli.py	run	Maintained via test_runner.py --compat
+feature_filelock.py	run	Maintained via test_runner.py --compat
+mempool_packages.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+sapling_wallet_encryption.py	retired	Sapling paths are absent from the PQ node
+feature_exchangeaddr.py	retired	Legacy key import, spending scripts or account model
+rpc_users.py	run	Maintained via test_runner.py --compat
+wallet_labels.py	retired	Legacy key import, spending scripts or account model
+rpc_signmessage.py	retired	RPC is absent from the PQ daemon
+p2p_leak.py	run	Maintained via test_runner.py --compat
+wallet_resendwallettransactions.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+mempool_resurrect.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+rpc_budget.py	replaced	feature_pq_governance covers proposals, votes and treasury outputs
+mempool_spend_coinbase.py	excluded	Requires legacy wallet transaction constructors and signing RPCs
+rpc_signrawtransaction.py	retired	RPC is absent from the PQ daemon
+rpc_decodescript.py	retired	RPC is absent from the PQ daemon
+rpc_blockchain.py	run	Maintained via test_runner.py --compat
+feature_governance_coinlock.py	replaced	feature_pq_governance covers proposals, votes and treasury outputs
+wallet_disable.py	excluded	Requires legacy data, wallet or mining RPC expectations
+p2p_addrv2_relay.py	run	Maintained via test_runner.py --compat
+wallet_autocombine.py	retired	Legacy key import, spending scripts or account model
+mining_v5_upgrade.py	retired	Legacy block version transition and subsidy schedule
+p2p_timeouts.py	run	Maintained via test_runner.py --compat
+p2p_mempool.py	run	Maintained via test_runner.py --compat
+rpc_named_arguments.py	run	Maintained via test_runner.py --compat
+feature_forkguard_recovery.py	excluded	Requires legacy data, wallet or mining RPC expectations
+feature_help.py	excluded	Snapshots obsolete help output and CLI naming
+feature_shutdown.py	run	Maintained via test_runner.py --compat
+mining_getblocktemplate_longpoll.py	excluded	Requires legacy data, wallet or mining RPC expectations
+p2p_sendheaders.py	excluded	Legacy consensus and block builder fixtures use pre-PQ scripts
+tiertwo_deterministicmns.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_governance_reorg.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_governance_sync_basic.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_governance_invalid_budget.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_dkg_pose.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_dkg_errors.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_signing_session.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_chainlocks.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_simple_dmn.py	retired	BLS deterministic masternodes and legacy quorum protocol
+tiertwo_reorg_mempool.py	retired	BLS deterministic masternodes and legacy quorum protocol
+sapling_key_import_export.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet_anchorfork.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet_nullifiers.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet_listreceived.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet_send.py	retired	Sapling paths are absent from the PQ node
+sapling_mempool.py	retired	Sapling paths are absent from the PQ node
+sapling_wallet_persistence.py	retired	Sapling paths are absent from the PQ node
+sapling_changeaddresses.py	retired	Sapling paths are absent from the PQ node
+sapling_supply.py	retired	Sapling paths are absent from the PQ node
+sapling_malleable_sigs.py	retired	Sapling paths are absent from the PQ node
+feature_dbcrash.py	replaced	feature_pq_flush_recovery and feature_pq_startup cover crash injection and compare the recovered UTXO set
+sapling_fillblock.py	retired	Sapling paths are absent from the PQ node
+feature_fee_estimation.py	excluded	Requires legacy wallet transaction constructors and signing RPCs

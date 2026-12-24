@@ -5,7 +5,7 @@
 // Copyright (c) 2013-2014 The NovaCoin Developers
 // Copyright (c) 2014-2018 The BlackCoin Developers
 // Copyright (c) 2015-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
@@ -32,7 +32,7 @@
 #include "invalid.h"
 #include "policy/policy.h"
 
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 
 #ifdef ENABLE_WALLET
 //////////////////////////////////////////////////////////////////////////////
@@ -88,6 +88,25 @@ std::unique_ptr<CBlockTemplate> CreateNewBlockWithScript(const CScript& coinbase
     return BlockAssembler(Params(), DEFAULT_PRINTPRIORITY).CreateNewBlock(coinbaseScript, pwallet, false);
 }
 
+int64_t GetStakeWaitMillis(const int64_t nNextStakeTime,
+                          const int64_t nNowMicros,
+                          const int64_t nAdjustedTimeOffset,
+                          const int64_t nMaxWaitMillis)
+{
+    if (nMaxWaitMillis <= 0) return 0;
+
+    constexpr __int128 MICROS_PER_SECOND = 1000000;
+    constexpr __int128 MICROS_PER_MILLISECOND = 1000;
+    const __int128 nDeadlineMicros = static_cast<__int128>(nNextStakeTime) * MICROS_PER_SECOND;
+    const __int128 nAdjustedNowMicros = static_cast<__int128>(nNowMicros) +
+                                        static_cast<__int128>(nAdjustedTimeOffset) * MICROS_PER_SECOND;
+    const __int128 nWaitMicros = nDeadlineMicros - nAdjustedNowMicros;
+    if (nWaitMicros <= 0) return 0;
+
+    const __int128 nWaitMillis = (nWaitMicros + MICROS_PER_MILLISECOND - 1) / MICROS_PER_MILLISECOND;
+    return nWaitMillis > nMaxWaitMillis ? nMaxWaitMillis : static_cast<int64_t>(nWaitMillis);
+}
+
 bool ProcessBlockFound(const std::shared_ptr<const CBlock>& pblock, CWallet& wallet, std::unique_ptr<CReserveKey>& reservekey)
 {
     LogPrint(BCLog::STAKING, "%s\n", pblock->ToString());
@@ -133,28 +152,12 @@ bool ProcessBlockFound(const std::shared_ptr<const CBlock>& pblock, CWallet& wal
 
 bool fGenerateBitcoins = false;
 
-bool CheckForCoins(CWallet* pwallet, std::vector<CStakeableOutput>* availableCoins, bool lastResult)
+bool CheckForCoins(CWallet* pwallet, std::vector<CStakeableOutput>* availableCoins, bool sameTip)
 {
-    if (!pwallet || !pwallet->pStakerStatus)
-        return false;
-
-    // control the amount of times the client will check for mintable coins (every block)
-    {
-        WAIT_LOCK(g_best_block_mutex, lock);
-        if (pwallet->pStakerStatus->GetLastTip() && g_best_block == pwallet->pStakerStatus->GetLastHash()) {
-            // After a staking-thread restart, the local coin cache is empty again even though
-            // the staker status still points at the current tip. Force one rescan so staking
-            // does not stay stuck until a new block arrives or the wallet restarts again.
-            const bool restartedAfterActiveAttempt =
-                    !lastResult &&
-                    availableCoins != nullptr &&
-                    availableCoins->empty() &&
-                    pwallet->pStakerStatus->GetLastTries() > 0 &&
-                    pwallet->pStakerStatus->IsActive();
-            if (!restartedAfterActiveAttempt)
-                return lastResult;
-        }
-    }
+    if (!pwallet || !availableCoins) return false;
+    // CreateCoinStake can erase every candidate before trying a single kernel.
+    // The last attempt's status says nothing about the remaining candidates.
+    if (sameTip && !availableCoins->empty()) return true;
     return pwallet->StakeableCoins(availableCoins);
 }
 
@@ -262,7 +265,7 @@ bool CanStakeDuringStaleTip(const int localHeight,
            peersAhead == 0;
 }
 
-static bool HasSufficientStakingPeers(const CBlockIndex* pindexPrev)
+static bool HasSufficientStakingPeers(const CBlockIndex* pindexPrev, bool logFailure = true)
 {
     if (!Params().MiningRequiresPeers())
         return true;
@@ -307,7 +310,7 @@ static bool HasSufficientStakingPeers(const CBlockIndex* pindexPrev)
     const bool canStake = usablePeers >= minPeerEvidence &&
                           (!requireNearTip || nearTipPeers >= minPeerEvidence) &&
                           peersAhead == 0;
-    if (!canStake) {
+    if (!canStake && logFailure) {
         static int64_t nLastLog = 0;
         if (GetTime() - nLastLog > 30) {
             LogPrintf("Staking paused: need %d usable peer(s)%s, have usable=%d nearTip=%d peersAhead=%d height=%d\n",
@@ -316,6 +319,30 @@ static bool HasSufficientStakingPeers(const CBlockIndex* pindexPrev)
         }
     }
     return canStake;
+}
+
+std::string GetStakingState(CWallet* wallet)
+{
+    if (!wallet) return "no_wallet";
+    if (!gArgs.GetBoolArg("-staking", !Params().IsRegTestNet() && DEFAULT_STAKING)) return "disabled";
+    const CBlockIndex* tip;
+    {
+        LOCK(cs_main);
+        tip = chainActive.Tip();
+        if (!tip || !pindexBestHeader || fReindex || fImporting) return "syncing";
+        if (!Params().GetConsensus().NetworkUpgradeActive(tip->nHeight + 1, Consensus::UPGRADE_POS))
+            return "proof_of_work";
+    }
+    if (wallet->IsLocked()) return "locked";
+    if (IsForkRecoveryPauseStaking()) return "fork_recovery";
+    if (!HasSufficientStakingPeers(tip, false)) return "waiting_for_peers";
+    if (IsInitialBlockDownload() && !CanStakeDuringStaleTipInitialDownload()) return "syncing";
+    if (!CanBuildRequiredMasternodePayment(tip)) return "payment_data";
+    LOCK2(cs_main, &wallet->cs_wallet);
+    if (chainActive.Tip() != tip || wallet->GetLastBlockHeightLockWallet() != tip->nHeight)
+        return "wallet_syncing";
+    if (wallet->IsLocked()) return "locked";
+    return wallet->pStakerStatus && wallet->pStakerStatus->IsActive() ? "active" : "waiting";
 }
 
 void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
@@ -331,7 +358,7 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
 
     // Available UTXO set
     std::vector<CStakeableOutput> availableCoins;
-    bool fStakeableCoins = false;
+    const CBlockIndex* coinsTip = nullptr;
     unsigned int nExtraNonce = 0;
 
     while (fGenerateBitcoins || fProofOfStake) {
@@ -345,6 +372,21 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
         // tends to produce frequent competing tips and deep reorgs when multiple nodes
         // are mining. Override with -minpowconnections=N.
         if (!fProofOfStake && Params().MiningRequiresPeers() && g_connman) {
+            // Never mine with zero connections: the hash loop below breaks immediately
+            // when unconnected, so without this gate the miner would busy-loop rebuilding
+            // block templates (each rebuild re-validates the template under cs_main),
+            // pegging a core and starving the network threads - which in turn keeps any
+            // peer from connecting at all (observed as mass disconnects).
+            if (g_connman->GetNodeCount(CConnman::CONNECTIONS_ALL) == 0) {
+                static int64_t nLastLog = 0;
+                if (GetTime() - nLastLog > 30) {
+                    LogPrintf("PoW mining paused: no connected peers\n");
+                    nLastLog = GetTime();
+                }
+                MilliSleep(5000);
+                continue;
+            }
+
             // Keep this opt-in: by default, allow mining even with few peers.
             const int minPowConnections = gArgs.GetArg("-minpowconnections", 0);
             if (minPowConnections > 0) {
@@ -360,12 +402,32 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
                 std::vector<CNodeStats> vstats;
                 g_connman->GetNodeStats(vstats);
                 for (const auto& stats : vstats) {
+                    if (stats.m_masternode_connection || stats.m_masternode_probe_connection)
+                        continue;
+                    if (stats.nVersion <= 0 || stats.nStartingHeight <= 0)
+                        continue;
+                    // Best height known for this peer. Peers that connected after the
+                    // initial sync (typically inbound ones) never set nCommonHeight, so
+                    // fall back through the sync height to the announced starting height
+                    // (same resolution as HasSufficientStakingPeers).
+                    int peerHeight = stats.nStartingHeight;
                     CNodeStateStats st;
-                    if (!GetNodeStateStats(stats.nodeid, st)) continue;
-                    // Consider a peer near-tip if we share a common height within 2 blocks of our tip.
-                    if (st.nCommonHeight >= pindexPrev->nHeight - 2) nearTipPeers++;
+                    if (GetNodeStateStats(stats.nodeid, st)) {
+                        if (st.nSyncHeight > 0)
+                            peerHeight = std::max(peerHeight, st.nSyncHeight);
+                        if (st.nCommonHeight > 0)
+                            peerHeight = std::max(peerHeight, st.nCommonHeight);
+                    }
+                    // Consider a peer near-tip if its best known height is within 2 blocks of our tip.
+                    if (peerHeight >= pindexPrev->nHeight - 2) nearTipPeers++;
                 }
                 if (nearTipPeers < minPowConnections) {
+                    static int64_t nLastLog = 0;
+                    if (GetTime() - nLastLog > 30) {
+                        LogPrintf("PoW mining paused: need %d near-tip peer(s), have %d at height %d\n",
+                                  minPowConnections, nearTipPeers, pindexPrev->nHeight);
+                        nLastLog = GetTime();
+                    }
                     MilliSleep(5000);
                     continue;
                 }
@@ -379,39 +441,25 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
                 continue;
             }
 
-            // update fStakeableCoins
-            fStakeableCoins = CheckForCoins(pwallet, &availableCoins, fStakeableCoins);
-
-            while (true) {
-                pindexPrev = GetChainTip();
-                if (!pindexPrev) {
-                    MilliSleep(nSpacingMillis);
-                    continue;
-                }
-
-                const bool fCanStakeDuringStaleTipIBD = CanStakeDuringStaleTipInitialDownload();
-                const bool fCoreChainReady = !IsInitialBlockDownload() || fCanStakeDuringStaleTipIBD;
-                if (HasSufficientStakingPeers(pindexPrev) &&
-                        fCoreChainReady &&
-                        !pwallet->IsLocked() &&
-                        fStakeableCoins &&
-                        !IsForkRecoveryPauseStaking() &&
-                        CanBuildRequiredMasternodePayment(pindexPrev)) {
-                    break;
-                }
-
+            // Select coins only after sync and wallet notifications have caught up.
+            // Re-evaluate the tip on every retry, including while the wallet is locked.
+            if (!HasSufficientStakingPeers(pindexPrev) ||
+                (IsInitialBlockDownload() && !CanStakeDuringStaleTipInitialDownload()) ||
+                pwallet->IsLocked() || IsForkRecoveryPauseStaking() ||
+                pwallet->GetLastBlockHeightLockWallet() != pindexPrev->nHeight ||
+                !CanBuildRequiredMasternodePayment(pindexPrev)) {
+                coinsTip = nullptr;
                 MilliSleep(5000);
-                // Do another check here to ensure fStakeableCoins is updated
-                if (!fStakeableCoins) {
-                    fStakeableCoins = CheckForCoins(pwallet, &availableCoins, fStakeableCoins);
-                }
+                continue;
             }
 
-            if (Params().IsTestnet()) {
+            if (Params().IsTestnet() || Params().IsRegTestNet()) {
                 const int64_t nNextStakeTime = pindexPrev->GetBlockTime() + consensus.nTargetSpacing;
-                const int64_t nWaitSeconds = nNextStakeTime - GetAdjustedTime();
-                if (nWaitSeconds > 0) {
-                    MilliSleep(nWaitSeconds > 5 ? 5000 : nWaitSeconds * 1000);
+                const int64_t nWaitMillis = GetStakeWaitMillis(nNextStakeTime,
+                                                             GetTime<std::chrono::microseconds>().count(),
+                                                             GetTimeOffset(), 5000);
+                if (nWaitMillis > 0) {
+                    MilliSleep(nWaitMillis);
                     continue;
                 }
             }
@@ -424,6 +472,13 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
                 continue;
             }
 
+            if (!CheckForCoins(pwallet, &availableCoins, coinsTip == pindexPrev)) {
+                coinsTip = nullptr;
+                MilliSleep(5000);
+                continue;
+            }
+            coinsTip = pindexPrev;
+            if (GetChainTip() != coinsTip) continue;
             if (!HasSufficientStakingPeers(pindexPrev)) {
                 MilliSleep(5000);
                 continue;
@@ -443,7 +498,12 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
         std::unique_ptr<CBlockTemplate> pblocktemplate((fProofOfStake ?
                                                         BlockAssembler(Params(), DEFAULT_PRINTPRIORITY).CreateNewBlock(CScript(), pwallet, true, &availableCoins) :
                                                         CreateNewBlockWithKey(pReservekey, pwallet)));
-        if (!pblocktemplate) continue;
+        if (!pblocktemplate) {
+            // A failed template may not have recorded a slot (e.g. all
+            // candidates were discarded). Bound retries even in that case.
+            MilliSleep(fProofOfStake ? 500 : 5000);
+            continue;
+        }
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>(pblocktemplate->block);
 
         // POS - block found: process it
@@ -484,12 +544,26 @@ void BitcoinMiner(CWallet* pwallet, bool fProofOfStake)
                     SetThreadPriority(THREAD_PRIORITY_LOWEST);
 
                     // In regression test mode, stop mining after a block is found. This
-                    // allows developers to controllably generate a block on demand.
+                    // allows developers to controllably generate blocks on demand.
                     if (Params().IsRegTestNet())
                         throw boost::thread_interrupted();
 
-                    // Sleep for a short while to avoid spamming the network on low difficulty
-                    MilliSleep(100);
+                    // Sleep for a short while to avoid spamming the network on low difficulty.
+                    // On a chain sitting at (or near) the minimum difficulty, block discovery
+                    // is nearly instant, and unthrottled mining would emit blocks far faster
+                    // than the target cadence; DGW3 triples the difficulty for every such
+                    // over-fast block and the whole network stalls once the difficulty outruns
+                    // every miner. If our block was accepted, keep production at or below one
+                    // block per target spacing by sleeping out the rest of the window.
+                    int64_t nSleepMillis = 100;
+                    const CBlockIndex* pindexNewTip = GetChainTip();
+                    if (pindexNewTip && pindexNewTip->GetBlockHash() == pblock->GetHash()) {
+                        const int64_t nNextDue = pindexNewTip->GetBlockTime() + consensus.nTargetSpacing;
+                        const int64_t nWaitSeconds = nNextDue - GetAdjustedTime();
+                        if (nWaitSeconds > 0)
+                            nSleepMillis = std::min<int64_t>(nWaitSeconds, consensus.nTargetSpacing) * 1000;
+                    }
+                    MilliSleep(nSleepMillis);
 
                     break;
                 }

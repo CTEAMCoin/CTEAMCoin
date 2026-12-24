@@ -1,6 +1,6 @@
 // Copyright (c) 2011-2013 The Bitcoin developers
 // Copyright (c) 2017-2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -34,6 +34,7 @@ struct TotalAmounts {
     unsigned int nQuantity{0};  // number of selected inputs
     unsigned int nBytes{0};     // expected tx size
     bool fDust{false};          // true if any output is below the dust threshold
+    bool fInsufficient{false};  // true if selected value does not cover payment + fee
 };
 
 namespace Ui
@@ -64,22 +65,24 @@ public:
     void updateView();
     void refreshDialog();
     void clearPayAmounts();
-    void addPayAmount(const CAmount& amount, bool isShieldedRecipient);
+    void addPayAmount(const CAmount& amount, bool isShieldedRecipient, bool subtractFee = false);
     void setSelectionType(bool isTransparent) { fSelectTransparent = isTransparent; }
-    bool hasModel() { return model; }
+    bool hasModel() const;
 
     CCoinControl* coinControl{nullptr};
 
 private:
+    friend class PQWidgetTests;
     Ui::CoinControlDialog* ui{nullptr};
     SnackBar *snackBar{nullptr};
-    WalletModel* model{nullptr};
+    QPointer<WalletModel> model;
     int sortColumn;
     Qt::SortOrder sortOrder;
     bool forDelegation;
     int colCheckBoxWidth_treeMode{110};
     // pair (recipient amount, ishielded recipient)
     std::vector<std::pair<CAmount, bool>> payAmounts{};
+    bool subtractFeeFromAmount{false};
     unsigned int nSelectableInputs{0};
 
     // whether should show available utxo or notes.

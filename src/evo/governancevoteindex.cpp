@@ -1,11 +1,12 @@
 // Copyright (c) 2026 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "evo/governancevoteindex.h"
 
 #include "budget/budgetmanager_bridge.h"
+#include "budget/budgetmanager.h"
 #include "chain.h"
 #include "chainparams.h"
 #include "consensus/params.h"
@@ -56,7 +57,7 @@ int64_t SubFloorZero(int64_t current, int64_t delta)
 
 bool FindLockOutputIndex(const CTransaction& tx, const CGovVoteLockTx& payload, uint32_t& outputIndexRet)
 {
-    const CScript ownerScript = GetScriptForDestination(payload.ownerKeyId);
+    const CScript ownerScript = pq::GetScript(payload.ownerKeyId);
     for (uint32_t i = 0; i < tx.vout.size(); ++i) {
         const CTxOut& out = tx.vout[i];
         if (out.nValue == payload.lockAmount && out.scriptPubKey == ownerScript) {
@@ -115,11 +116,13 @@ bool CheckAndStageCast(const CGovVoteCastTx& castPayload,
                         CEvoDB& evoDb,
                         CValidationState& state)
 {
-    if (IsBudgetProposalExpired(castPayload.proposalHash, static_cast<int>(blockHeight))) {
-        return false;
-    }
+    CBudgetProposal proposal;
+    if (!evoDb.Read(std::make_pair(EVODB_GOV_PROPOSAL, castPayload.proposalHash), proposal))
+        return state.DoS(100, false, REJECT_INVALID, "bad-govtx-proposal-unknown");
+    if (static_cast<int>(blockHeight) >= proposal.GetBlockStart() - (Params().PQHardeningActive(blockHeight) ? 6 : 0))
+        return state.DoS(100, false, REJECT_INVALID, "bad-govtx-voting-closed");
 
-    CKeyID ownerKeyId;
+    pq::KeyID ownerKeyId;
     bool ownerSet = false;
     for (const auto& lockRef : castPayload.lockRefs) {
         CGovVoteLockRecord lockRecord;
@@ -166,6 +169,110 @@ CGovernanceVoteIndex::CGovernanceVoteIndex(CEvoDB& _evoDb) : evoDb(_evoDb)
 {
 }
 
+std::vector<uint256> CGovernanceVoteIndex::ProposalHashes() const
+{
+    // Include both unflushed layers, including erasures during disconnect.
+    LOCK(evoDb.cs);
+    auto it = evoDb.GetCurTransaction().NewIteratorUniquePtr();
+    CDataStream prefix(SER_DISK, 0);
+    prefix << EVODB_GOV_PROPOSAL;
+    std::vector<uint256> result;
+    for (it->Seek(std::make_pair(EVODB_GOV_PROPOSAL, uint256{})); it->Valid(); it->Next()) {
+        auto key = it->GetKey();
+        if (key.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), key.begin())) break;
+        key.ignore(prefix.size());
+        uint256 hash;
+        key >> hash;
+        if (!key.empty()) throw std::runtime_error("Invalid governance key in EvoDB");
+        result.push_back(hash);
+    }
+    return result;
+}
+
+void CGovernanceVoteIndex::LoadProposals()
+{
+    g_budgetman.Clear();
+    for (const auto& hash : ProposalHashes()) {
+        CBudgetProposal proposal;
+        if (!Params().IsTestChain() && !evoDb.Exists(std::make_pair(EVODB_GOV_HEIGHT, hash)))
+            throw std::runtime_error("Missing mainnet governance confirmation height. Restart with -reindex.");
+        if (!ReadProposal(hash, proposal) || !g_budgetman.AddPQProposal(proposal, -1, proposal.nTime))
+            throw std::runtime_error("Invalid governance proposal in EvoDB");
+    }
+}
+
+bool CGovernanceVoteIndex::HasProposal(const uint256& hash) const
+{
+    return evoDb.Exists(std::make_pair(EVODB_GOV_PROPOSAL, hash));
+}
+
+bool CGovernanceVoteIndex::Established(const uint256& hash, int start) const
+{
+    uint32_t height;
+    return evoDb.Read(std::make_pair(EVODB_GOV_HEIGHT, hash), height) &&
+           Params().PQHardeningActive(height) &&
+           int64_t(height) + Params().GetConsensus().nBudgetCycleBlocks / 2 <= start;
+}
+
+bool CGovernanceVoteIndex::ReadProposal(const uint256& hash, CBudgetProposal& proposal) const
+{
+    if (!evoDb.Read(std::make_pair(EVODB_GOV_PROPOSAL, hash), proposal)) return false;
+    int64_t yeas, nays;
+    GetProposalTally(hash, yeas, nays);
+    proposal.SetCoinVoteTotals(yeas, nays);
+    return proposal.GetHash() == hash;
+}
+
+// Only the tip commit path publishes changes. VerifyDB, template validation
+// and failed connects can freely roll their EvoDB transaction back.
+void CGovernanceVoteIndex::SyncCommittedBlock(const CBlock& block)
+{
+    std::set<uint256> changed;
+    for (const auto& tx : block.vtx) {
+        pq::Payload data;
+        if (!pq::DecodePayload(*tx, data)) continue;
+        CGovProposalTx p;
+        CGovVoteCastTx vote;
+        if (data.mode == pq::GOVERNANCE_PROPOSAL && DecodeGovernanceData(data, p)) {
+            changed.insert(CBudgetProposal(p.name, p.url, p.paymentCount, pq::GetScript(p.recipient),
+                                           p.amount, p.blockStart, tx->GetHash()).GetHash());
+        } else if (data.mode == pq::GOVERNANCE_CAST && DecodeGovernanceData(data, vote)) {
+            changed.insert(vote.proposalHash);
+        }
+    }
+    for (const auto& hash : changed) {
+        CBudgetProposal proposal;
+        g_budgetman.RemovePQProposal(hash);
+        if (ReadProposal(hash, proposal) && !g_budgetman.AddPQProposal(proposal, -1, proposal.nTime))
+            throw std::runtime_error("Invalid committed governance proposal");
+    }
+}
+
+bool CGovernanceVoteIndex::ApplyProposalTx(const CTransaction& tx, uint32_t blockHeight,
+                                            int64_t blockTime, CValidationState& state)
+{
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_PROPOSAL) return true;
+
+    CGovProposalTx payload;
+    if (!DecodeGovernanceData(pqPayload, payload) || !payload.IsTriviallyValid(state))
+        return state.DoS(100, false, REJECT_INVALID, "bad-govtx-proposal-payload");
+    CBudgetProposal proposal(payload.name, payload.url, payload.paymentCount,
+                             pq::GetScript(payload.recipient), payload.amount,
+                             payload.blockStart, tx.GetHash());
+    if (Params().PQHardeningActive(blockHeight) &&
+        (payload.paymentCount != 1 || int64_t(payload.blockStart) < int64_t(blockHeight) + Params().GetConsensus().nBudgetCycleBlocks / 2))
+        return state.DoS(100, false, REJECT_INVALID, "bad-govtx-establishment");
+    proposal.nTime = blockTime;
+    if (HasProposal(proposal.GetHash()) || proposal.GetBlockStart() <= int(blockHeight) ||
+        !proposal.IsWellFormed(g_budgetman.GetTotalBudget(proposal.GetBlockStart())) ||
+        !proposal.UpdateValid(blockHeight, 0, CBudgetProposal::HYBRID_SCORE_SCALE))
+        return state.DoS(100, false, REJECT_DUPLICATE, "bad-govtx-proposal-duplicate");
+    evoDb.Write(std::make_pair(EVODB_GOV_PROPOSAL, proposal.GetHash()), proposal);
+    evoDb.Write(std::make_pair(EVODB_GOV_HEIGHT, proposal.GetHash()), blockHeight);
+    return true;
+}
+
 bool CGovernanceVoteIndex::GetProposalTally(const uint256& proposalHash, int64_t& coinYeas, int64_t& coinNays) const
 {
     coinYeas = 0;
@@ -197,12 +304,13 @@ bool CGovernanceVoteIndex::IsLockUsedForProposal(const COutPoint& lockRef, const
 
 bool CGovernanceVoteIndex::ApplyLockTx(const CTransaction& tx, uint32_t blockHeight, CValidationState& state)
 {
-    if (tx.nType != CTransaction::TxType::GOVVOTELOCK) {
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_LOCK) {
         return true;
     }
 
     CGovVoteLockTx payload;
-    if (!GetTxPayload(tx, payload) || !payload.IsTriviallyValid(state)) {
+    if (!DecodeGovernanceData(pqPayload, payload) || !payload.IsTriviallyValid(state)) {
         return state.DoS(100, false, REJECT_INVALID, "bad-govtx-lock-payload");
     }
 
@@ -220,12 +328,13 @@ bool CGovernanceVoteIndex::ApplyLockTx(const CTransaction& tx, uint32_t blockHei
 
 bool CGovernanceVoteIndex::ApplyCastTx(const CTransaction& tx, uint32_t blockHeight, CValidationState& state)
 {
-    if (tx.nType != CTransaction::TxType::GOVVOTECAST) {
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_CAST) {
         return true;
     }
 
     CGovVoteCastTx payload;
-    if (!GetTxPayload(tx, payload) || !payload.IsTriviallyValid(state)) {
+    if (!DecodeGovernanceData(pqPayload, payload) || !payload.IsTriviallyValid(state)) {
         return state.DoS(100, false, REJECT_INVALID, "bad-govtx-cast-payload");
     }
 
@@ -249,19 +358,18 @@ bool CGovernanceVoteIndex::ApplyCastTx(const CTransaction& tx, uint32_t blockHei
     }
     evoDb.Write(std::make_pair(EVODB_GOV_TALLY, payload.proposalHash), tallyRecord);
 
-    const bool fYesVote = (payload.voteDirection == CGovVoteCastTx::VOTE_YES);
-    UpdateBudgetProposalCoinVotes(payload.proposalHash, castWeightCoins, fYesVote);
     return true;
 }
 
 bool CGovernanceVoteIndex::UndoLockTx(const CTransaction& tx)
 {
-    if (tx.nType != CTransaction::TxType::GOVVOTELOCK) {
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_LOCK) {
         return true;
     }
 
     CGovVoteLockTx payload;
-    if (!GetTxPayload(tx, payload)) {
+    if (!DecodeGovernanceData(pqPayload, payload)) {
         return false;
     }
 
@@ -274,14 +382,29 @@ bool CGovernanceVoteIndex::UndoLockTx(const CTransaction& tx)
     return true;
 }
 
+bool CGovernanceVoteIndex::UndoProposalTx(const CTransaction& tx)
+{
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_PROPOSAL) return true;
+    CGovProposalTx payload;
+    if (!DecodeGovernanceData(pqPayload, payload)) return false;
+    const CBudgetProposal proposal(payload.name, payload.url, payload.paymentCount,
+                                   pq::GetScript(payload.recipient), payload.amount,
+                                   payload.blockStart, tx.GetHash());
+    evoDb.Erase(std::make_pair(EVODB_GOV_PROPOSAL, proposal.GetHash()));
+    evoDb.Erase(std::make_pair(EVODB_GOV_HEIGHT, proposal.GetHash()));
+    return true;
+}
+
 bool CGovernanceVoteIndex::UndoCastTx(const CTransaction& tx)
 {
-    if (tx.nType != CTransaction::TxType::GOVVOTECAST) {
+    pq::Payload pqPayload;
+    if (!pq::DecodePayload(tx, pqPayload) || pqPayload.mode != pq::GOVERNANCE_CAST) {
         return true;
     }
 
     CGovVoteCastTx payload;
-    if (!GetTxPayload(tx, payload)) {
+    if (!DecodeGovernanceData(pqPayload, payload)) {
         return false;
     }
 
@@ -311,8 +434,6 @@ bool CGovernanceVoteIndex::UndoCastTx(const CTransaction& tx)
         }
     }
 
-    const bool fYesVote = (payload.voteDirection == CGovVoteCastTx::VOTE_YES);
-    DecrementBudgetProposalCoinVotes(payload.proposalHash, castWeightCoins, fYesVote);
 
     return true;
 }
@@ -325,6 +446,9 @@ bool CGovernanceVoteIndex::ProcessBlock(const CBlock& block, const CBlockIndex* 
 
     if (!fJustCheck) {
         for (const CTransactionRef& tx : block.vtx) {
+            if (!ApplyProposalTx(*tx, pindex->nHeight, pindex->GetBlockTime(), state)) {
+                return false;
+            }
             if (!ApplyLockTx(*tx, pindex->nHeight, state)) {
                 return false;
             }
@@ -337,11 +461,36 @@ bool CGovernanceVoteIndex::ProcessBlock(const CBlock& block, const CBlockIndex* 
 
     std::map<COutPoint, CGovVoteLockRecord> lockAdds;
     std::map<COutPoint, CGovVoteLockRecord> lockUpdates;
+    std::set<uint256> proposalAdds;
 
     for (const CTransactionRef& tx : block.vtx) {
-        if (tx->nType == CTransaction::TxType::GOVVOTELOCK) {
+        pq::Payload pqPayload;
+        if (!pq::DecodePayload(*tx, pqPayload)) continue;
+        if (pqPayload.mode == pq::GOVERNANCE_PROPOSAL) {
+            CGovProposalTx proposalPayload;
+            if (!DecodeGovernanceData(pqPayload, proposalPayload) || !proposalPayload.IsTriviallyValid(state))
+                return state.DoS(100, false, REJECT_INVALID, "bad-govtx-proposal-payload");
+            CBudgetProposal proposal(proposalPayload.name, proposalPayload.url,
+                                     proposalPayload.paymentCount,
+                                     pq::GetScript(proposalPayload.recipient),
+                                     proposalPayload.amount, proposalPayload.blockStart,
+                                     tx->GetHash());
+            if (Params().PQHardeningActive(pindex->nHeight) &&
+                (proposalPayload.paymentCount != 1 ||
+                 int64_t(proposalPayload.blockStart) < int64_t(pindex->nHeight) + Params().GetConsensus().nBudgetCycleBlocks / 2))
+                return state.DoS(100, false, REJECT_INVALID, "bad-govtx-establishment");
+            proposal.nTime = pindex->GetBlockTime();
+            if (!proposal.IsWellFormed(g_budgetman.GetTotalBudget(proposal.GetBlockStart())) ||
+                proposal.GetBlockStart() <= pindex->nHeight ||
+                !proposal.UpdateValid(pindex->nHeight, 0, CBudgetProposal::HYBRID_SCORE_SCALE) ||
+                HasProposal(proposal.GetHash()) ||
+                !proposalAdds.emplace(proposal.GetHash()).second)
+                return state.DoS(100, false, REJECT_DUPLICATE, "bad-govtx-proposal-duplicate");
+            continue;
+        }
+        if (pqPayload.mode == pq::GOVERNANCE_LOCK) {
             CGovVoteLockTx lockPayload;
-            if (!GetTxPayload(*tx, lockPayload) || !lockPayload.IsTriviallyValid(state)) {
+            if (!DecodeGovernanceData(pqPayload, lockPayload) || !lockPayload.IsTriviallyValid(state)) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-govtx-lock-payload");
             }
 
@@ -356,9 +505,9 @@ bool CGovernanceVoteIndex::ProcessBlock(const CBlock& block, const CBlockIndex* 
             continue;
         }
 
-        if (tx->nType == CTransaction::TxType::GOVVOTECAST) {
+        if (pqPayload.mode == pq::GOVERNANCE_CAST) {
             CGovVoteCastTx castPayload;
-            if (!GetTxPayload(*tx, castPayload) || !castPayload.IsTriviallyValid(state)) {
+            if (!DecodeGovernanceData(pqPayload, castPayload) || !castPayload.IsTriviallyValid(state)) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-govtx-cast-payload");
             }
 
@@ -379,16 +528,22 @@ bool CGovernanceVoteIndex::UndoBlock(const CBlock& block, const CBlockIndex* pin
 
     for (auto it = block.vtx.rbegin(); it != block.vtx.rend(); ++it) {
         const CTransaction& tx = **it;
-        if (tx.nType == CTransaction::TxType::GOVVOTECAST) {
+        pq::Payload pqPayload;
+        if (!pq::DecodePayload(tx, pqPayload)) continue;
+        if (pqPayload.mode == pq::GOVERNANCE_CAST) {
             if (!UndoCastTx(tx)) {
                 return false;
             }
             continue;
         }
-        if (tx.nType == CTransaction::TxType::GOVVOTELOCK) {
+        if (pqPayload.mode == pq::GOVERNANCE_LOCK) {
             if (!UndoLockTx(tx)) {
                 return false;
             }
+            continue;
+        }
+        if (pqPayload.mode == pq::GOVERNANCE_PROPOSAL) {
+            if (!UndoProposalTx(tx)) return false;
         }
     }
 

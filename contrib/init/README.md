@@ -5,7 +5,7 @@ Upstart: cteamd.conf
 OpenRC:  cteamd.openrc
          cteamd.openrcconf
 CentOS:  cteamd.init
-macOS:   org.cteam.cteamd.plist
+macOS:   org.cteampq.cteamd.plist
 ```
 have been made available to assist packagers in creating node packages here.
 

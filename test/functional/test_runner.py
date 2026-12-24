@@ -53,7 +53,7 @@ if os.name == 'posix':
 TEST_EXIT_PASSED = 0
 TEST_EXIT_SKIPPED = 77
 
-BASE_SCRIPTS= [
+LEGACY_SCRIPTS = [
     # Scripts that are run by the travis build process.
 
     # Longest test should go first, to favor running tests in parallel
@@ -147,6 +147,8 @@ BASE_SCRIPTS= [
     'feature_forkguard_recovery.py',
     'feature_help.py',                          # ~ 30 sec
     'feature_shutdown.py',
+    'mining_getblocktemplate_longpoll.py',
+    'p2p_sendheaders.py',
 
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
@@ -163,12 +165,24 @@ BASE_SCRIPTS= [
 ]
 
 TIERTWO_SCRIPTS = [
-    # Legacy tier-two path used by CTEAM (non-deterministic MN flow).
-    # Deterministic/Evo-specific tests stay runnable by explicit name.
+    # Deterministic masternode (DMN) tests. The fork is DMN-only: v6 activates
+    # at genesis on mainnet/testnet and the legacy masternode system was
+    # removed (masternode.cpp/h, masternodeman.cpp/h, legacy RPCs, legacy GUI).
     # Longest test should go first, to favor running tests in parallel.
-    'tiertwo_governance_reorg.py',              # ~ 361 sec
-    'tiertwo_masternode_activation.py',         # ~ 352 sec
-    'tiertwo_governance_invalid_budget.py',     # ~ 266 sec
+    'tiertwo_deterministicmns.py',              # ~ 100 sec
+    'tiertwo_governance_reorg.py',              # ~ 90 sec
+    'tiertwo_governance_sync_basic.py',         # ~ 150 sec
+    'tiertwo_governance_invalid_budget.py',     # ~ 70 sec
+    'tiertwo_dkg_pose.py',                      # ~ 140 sec
+    'tiertwo_dkg_errors.py',                    # ~ 130 sec
+    'tiertwo_signing_session.py',               # ~ 130 sec
+    'tiertwo_chainlocks.py',                    # ~ 80 sec
+    'tiertwo_simple_dmn.py',                    # simple (legacy-style) DMN UX wrapper
+    'tiertwo_reorg_mempool.py',                 # ~ 80 sec
+
+    # Removed with the legacy masternode system:
+    # - tiertwo_mn_compatibility.py (legacy<->DMN transition)
+    # - tiertwo_masternode_activation.py, tiertwo_masternode_ping.py (legacy-only)
 ]
 
 SAPLING_SCRIPTS = [
@@ -247,9 +261,88 @@ LEGACY_SKIP_TESTS = [
 ]
 
 # Place the lists with the longest tests (on average) first
-ALL_SCRIPTS = EXTENDED_SCRIPTS + TIERTWO_SCRIPTS + SAPLING_SCRIPTS + BASE_SCRIPTS
+BASE_SCRIPTS = [
+    'p2p_pq_legacy_inv_crash.py',
+    'feature_pq_finality.py',
+    'feature_pq_finality_smoke.py --catch-up',
+    'feature_pq_finality_smoke.py --catch-up --encrypted',
+    'feature_pq_only.py',
+    'feature_pq_hd.py',
+    'feature_pq_hd.py --encrypted',
+    'feature_pq_transport.py',
+    'feature_pq_transport.py --mainnet',
+    'feature_pq_mainnet.py',
+    'feature_pq_governance.py',
+    'feature_pq_governance.py --pq-masternode',
+    'feature_pq_startup.py',
+    'feature_pq_recovery_drill.py',
+    'feature_pq_wallet_backups.py',
+    'feature_pq_wallet_backups.py --mainnet',
+    'feature_pq_registry.py',
+    'feature_pq_operator.py',
+    'feature_pq_operator_recovery.py',
+    'feature_pq_masternode_wallet.py',
+    'feature_pq_masternode_payments.py',
+    'feature_pq_masternode_payments.py --pos',
+    'feature_pq_peer_auth.py',
+    'feature_pq_finality_smoke.py',
+    'feature_pq_cache.py',
+    'feature_pq_flush_recovery.py',
+    'feature_pq_pos.py',
+    'feature_pq_pos.py --pq-registry',
+    'feature_pq_deep_reorg.py',
+    'feature_pq_finality_smoke.py --round-recovery',
+    'feature_pq_finality_smoke.py --reindex',
+    'feature_pq_finality_smoke.py --automatic-bootstrap',
+    'feature_pq_finality_smoke.py --automatic-bootstrap --reindex',
+    'feature_pq_finality_smoke.py --automatic-bootstrap --crash-recovery',
+    'feature_pq_finality_smoke.py --committee-transitions',
+    'feature_pq_finality_smoke.py --collateral-spend',
+    'feature_pq_finality_smoke.py --crash-recovery',
+    'feature_pq_finality_smoke.py --bootstrap-mismatch',
+    'feature_pq_finality_smoke.py --conflicting-fork',
+    'feature_pq_finality_smoke.py --certified-fork',
+    'feature_pq_finality_smoke.py --peer-fork',
+    'feature_pq_finality_smoke.py --service-envelopes',
+    'feature_pq_finality_smoke.py --service-heartbeats',
+    'feature_pq_finality_smoke.py --emergency-recovery',
+    'feature_pq_shielded_experiment.py',
+    'feature_pq_shielded_lifecycle.py',
+    'feature_pq_shielded_wallet.py',  # Optional node with native wallet proving.
+]
+# Runnable compatibility cases stay in the historical inventory so --all
+# continues to run each scenario exactly once.
+COMPAT_SCRIPTS = [
+    'feature_abortnode.py',
+    'feature_asmap.py',
+    'feature_blocksdir.py',
+    'feature_config_args.py',
+    'feature_filelock.py',
+    'feature_logging.py',
+    'feature_proxy.py',
+    'feature_reindex.py',
+    'feature_shutdown.py',
+    'feature_uacomment.py',
+    'interface_bitcoin_cli.py',
+    'interface_http.py',
+    'p2p_addr_relay.py',
+    'p2p_addrv2_relay.py',
+    'p2p_disconnect_ban.py',
+    'p2p_leak.py',
+    'p2p_mempool.py',
+    'p2p_time_offset.py',
+    'p2p_timeouts.py',
+    'rpc_blockchain.py',
+    'rpc_named_arguments.py',
+    'rpc_net.py',
+    'rpc_users.py',
+]
+REHEARSAL_SCRIPTS = ['feature_pq_launch.py']
+
+ALL_SCRIPTS = REHEARSAL_SCRIPTS + EXTENDED_SCRIPTS + TIERTWO_SCRIPTS + SAPLING_SCRIPTS + LEGACY_SCRIPTS + BASE_SCRIPTS
 
 NON_SCRIPTS = [
+    # Optional experimental build and an explicitly supplied standalone prover.
     # These are python files that live in the functional tests directory, but are not test scripts.
     "combine_logs.py",
     "create_cache.py",
@@ -268,6 +361,7 @@ def main():
     parser.add_argument('--combinedlogslen', '-c', type=int, default=0, help='print a combined log (of length n lines) from all test nodes and test framework to the console on failure.')
     parser.add_argument('--coverage', action='store_true', help='generate a basic coverage report for the RPC interface')
     parser.add_argument('--exclude', '-x', help='specify a comma-separated-list of scripts to exclude.')
+    parser.add_argument('--compat', action='store_true', help='run maintained compatibility cases separately')
     parser.add_argument('--extended', action='store_true', help='run the extended test suite in addition to the basic tests')
     parser.add_argument('--force', '-f', action='store_true', help='run tests even on platforms where they are disabled by default (e.g. windows).')
     parser.add_argument('--help', '-h', '-?', action='store_true', help='print help text and exit')
@@ -310,7 +404,7 @@ def main():
 
     enable_wallet = config["components"].getboolean("ENABLE_WALLET")
     enable_utils = config["components"].getboolean("ENABLE_UTILS")
-    enable_pivxd = config["components"].getboolean("ENABLE_BITCOIND")
+    enable_cteamd = config["components"].getboolean("ENABLE_BITCOIND")
 
     if config["environment"]["EXEEXT"] == ".exe" and not args.force:
         # https://github.com/bitcoin/bitcoin/commit/d52802551752140cf41f0d9a225a43e84404d3e9
@@ -318,8 +412,8 @@ def main():
         print("Tests currently disabled on Windows by default. Use --force option to enable")
         sys.exit(0)
 
-    if not (enable_wallet and enable_utils and enable_pivxd):
-        print("No functional tests to run. Wallet, utils, and pivxd must all be enabled")
+    if not (enable_wallet and enable_utils and enable_cteamd):
+        print("No functional tests to run. Wallet, utils, and cteamd must all be enabled")
         print("Rerun `configure` with -enable-wallet, -with-utils and -with-daemon and rerun make")
         sys.exit(0)
 
@@ -339,6 +433,8 @@ def main():
                     print("{}WARNING!{} Test '{}' not found in full test list.".format(BOLD[1], BOLD[0], t))
         else:
             test_list = []
+            if args.compat:
+                test_list += COMPAT_SCRIPTS
             if args.tiertwo:
                 test_list += TIERTWO_SCRIPTS
             if args.sapling:
@@ -346,7 +442,7 @@ def main():
             if len(test_list) == 0:
                 # No individual tests (or sub-list) have been specified.
                 # Run all base tests, and optionally run extended tests.
-                test_list = TIERTWO_SCRIPTS + SAPLING_SCRIPTS + BASE_SCRIPTS
+                test_list = list(BASE_SCRIPTS)
                 if args.extended:
                     # place the EXTENDED_SCRIPTS first since the three longest ones
                     # are there and the list is shorter
@@ -373,7 +469,7 @@ def main():
     if args.help:
         # Print help for test_runner.py, then print help of the first script (with args removed) and exit.
         parser.print_help()
-        subprocess.check_call([(config["environment"]["SRCDIR"] + '/test/functional/' + test_list[0].split()[0])] + ['-h'])
+        subprocess.check_call([sys.executable, config["environment"]["SRCDIR"] + '/test/functional/' + test_list[0].split()[0], '-h'])
         sys.exit(0)
 
     check_script_list(config["environment"]["SRCDIR"])
@@ -396,12 +492,12 @@ def main():
 # - "keep"    : Check if the cache in the directory is valid. Recreate only if invalid.
 # - "skip"    : Don' check the contents of the cache and don't create a new one
 def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, jobs=1, enable_coverage=False, args=None, combined_logs_len=0, keep_cache="rewrite"):
-    # Warn if pivxd is already running (unix only)
+    # Warn if cteamd is already running (unix only)
     if args is None:
         args = []
     try:
-        if subprocess.check_output(["pidof", "pivxd"]) is not None:
-            print("%sWARNING!%s There is already a pivxd process running on this system. Tests may fail unexpectedly due to resource contention!" % (BOLD[1], BOLD[0]))
+        if subprocess.check_output(["pidof", "cteamd"]) is not None:
+            print("%sWARNING!%s There is already a cteamd process running on this system. Tests may fail unexpectedly due to resource contention!" % (BOLD[1], BOLD[0]))
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -412,8 +508,8 @@ def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, jobs=1, enable_cove
 
     #Set env vars
     if "BITCOIND" not in os.environ:
-        os.environ["BITCOIND"] = build_dir + '/src/pivxd' + exeext
-        os.environ["BITCOINCLI"] = build_dir + '/src/pivx-cli' + exeext
+        os.environ["BITCOIND"] = build_dir + '/src/cteamd' + exeext
+        os.environ["BITCOINCLI"] = build_dir + '/src/cteam-cli' + exeext
 
     tests_dir = src_dir + '/test/functional/'
 
@@ -427,7 +523,7 @@ def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, jobs=1, enable_cove
     else:
         coverage = None
 
-    if len(test_list) > 1 and jobs > 1:
+    if len(test_list) > 1 and jobs > 1 and any(t not in BASE_SCRIPTS for t in test_list):
         # Populate cache
         # Send a ping message every 5 minutes to not get stalled on Travis.
         import threading
@@ -439,13 +535,16 @@ def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, jobs=1, enable_cove
                 return
             print("- Creating cache in progress...")
             sys.stdout.flush()
-            threading.Timer(pingTime, pingTravis).start()
+            # A pending progress ping must not hold up an already finished suite.
+            timer = threading.Timer(pingTime, pingTravis)
+            timer.daemon = True
+            timer.start()
 
         if keep_cache == "rewrite":
             pingTravis()
         if keep_cache != "skip":
             try:
-                subprocess.check_output([tests_dir + 'create_cache.py'] + flags + ["--tmpdir=%s/cache" % tmpdir])
+                subprocess.check_output([sys.executable, tests_dir + 'create_cache.py'] + flags + ["--tmpdir=%s/cache" % tmpdir])
             except subprocess.CalledProcessError as e:
                 sys.stdout.buffer.write(e.output)
                 raise
@@ -481,7 +580,7 @@ def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, jobs=1, enable_cove
                 print('\n============')
                 print('{}Combined log for {}:{}'.format(BOLD[1], testdir, BOLD[0]))
                 print('============\n')
-                combined_logs, _ = subprocess.Popen([os.path.join(tests_dir, 'combine_logs.py'), '-c', testdir], universal_newlines=True, stdout=subprocess.PIPE).communicate()
+                combined_logs, _ = subprocess.Popen([sys.executable, os.path.join(tests_dir, 'combine_logs.py'), '-c', testdir], universal_newlines=True, stdout=subprocess.PIPE).communicate()
                 print("\n".join(deque(combined_logs.splitlines(), combined_logs_len)))
 
     print_results(test_results, max_len_name, (int(time.time() - time0)))
@@ -531,7 +630,7 @@ class TestHandler:
         self.test_list = test_list
         self.flags = flags
         self.num_running = 0
-        # In case there is a graveyard of zombie pivxds, we can apply a
+        # In case there is a graveyard of zombie organiclifeds, we can apply a
         # pseudorandom offset to hopefully jump over them.
         # (625 is PORT_RANGE/MAX_NODES)
         self.portseed_offset = int(time.time() * 1000) % 625
@@ -539,7 +638,11 @@ class TestHandler:
 
     def get_next(self):
         while self.num_running < self.num_jobs and self.test_list:
-            # Add tests
+            # Each standalone prover can use several GiB. Never overlap it
+            # with another proof or with multi-node finality scenarios.
+            if self.jobs and (self.test_list[0].startswith("feature_pq_shielded") or
+                              any(job[0].startswith("feature_pq_shielded") for job in self.jobs)):
+                break
             self.num_running += 1
             t = self.test_list.pop(0)
             portseed = len(self.test_list) + self.portseed_offset
@@ -547,11 +650,14 @@ class TestHandler:
             log_stdout = tempfile.SpooledTemporaryFile(max_size=2**16)
             log_stderr = tempfile.SpooledTemporaryFile(max_size=2**16)
             test_argv = t.split()
+            if test_argv[0] in ("feature_pq_shielded_experiment.py", "feature_pq_shielded_lifecycle.py"):
+                prover = os.path.join(self.tests_dir, "../../contrib/pq-shielded-prototype/target/release/pq-shielded-stark-benchmark")
+                test_argv.append("--fixture-prover=" + os.environ.get("OLC_FIXTURE_PROVER", prover))
             testdir = "{}/{}_{}".format(self.tmpdir, re.sub(".py$", "", test_argv[0]), portseed)
             tmpdir_arg = ["--tmpdir={}".format(testdir)]
             self.jobs.append((t,
                               time.time(),
-                              subprocess.Popen([self.tests_dir + test_argv[0]] + test_argv[1:] + self.flags + portseed_arg + tmpdir_arg,
+                              subprocess.Popen([sys.executable, self.tests_dir + test_argv[0]] + test_argv[1:] + self.flags + portseed_arg + tmpdir_arg,
                                                universal_newlines=True,
                                                stdout=log_stdout,
                                                stderr=log_stderr),
@@ -658,7 +764,7 @@ class RPCCoverage():
     Coverage calculation works by having each test script subprocess write
     coverage files into a particular directory. These files contain the RPC
     commands invoked during testing, as well as a complete listing of RPC
-    commands per `pivx-cli help` (`rpc_interface.txt`).
+    commands per `cteam-cli help` (`rpc_interface.txt`).
 
     After all tests complete, the commands run are combined and diff'd against
     the complete list to calculate uncovered RPC commands.

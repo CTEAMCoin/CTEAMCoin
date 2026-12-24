@@ -14,15 +14,88 @@
 #include "utilstrencodings.h"
 
 #include <stdint.h>
-
-#ifndef WIN32
+#include <array>
+#include <cstring>
+#include <memory>
+#include <fcntl.h>
 #include <sys/stat.h>
+
+#ifdef WIN32
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 
 
 namespace {
+
+// The caller holds cs_db after checkpointing the source. Destination parents
+// must be trusted. A failed snapshot may leave an incomplete NEW file; never
+// count it as a backup or replace an older snapshot on retry.
+bool CopyWalletSnapshot(const fs::path& source, const fs::path& destination)
+{
+    if (destination.empty() || destination.string().find('\0') != std::string::npos ||
+        destination.filename().empty()) return false;
+    using File = std::unique_ptr<FILE, decltype(&fclose)>;
+    File input(fsbridge::fopen(source, "rb"), fclose);
+    if (!input) return false;
+#ifdef WIN32
+    const HANDLE handle = CreateFileW(destination.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(handle);
+        return false;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) { CloseHandle(handle); return false; }
+    File output(_fdopen(fd, "w+b"), fclose);
+    if (!output) { _close(fd); return false; }
+#else
+    struct Directory {
+        int fd;
+        ~Directory() { if (fd >= 0) close(fd); }
+    } parent{open((destination.has_parent_path() ? destination.parent_path() : fs::path(".")).c_str(),
+                   O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (parent.fd < 0) return false;
+    const int fd = openat(parent.fd, destination.filename().c_str(),
+                         O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    File output(fdopen(fd, "w+b"), fclose);
+    if (!output) { close(fd); return false; }
+#endif
+    std::array<unsigned char, 65536> original{}, copied{};
+    size_t count;
+    while ((count = fread(original.data(), 1, original.size(), input.get())) != 0) {
+        if (fwrite(original.data(), 1, count, output.get()) != count) return false;
+    }
+    if (ferror(input.get())) return false;
+#if !defined(WIN32) && !defined(__APPLE__)
+    // FileCommit deliberately ignores EINVAL on some POSIX filesystems. An
+    // exclusive recovery snapshot must not accept an unsupported file flush.
+    if (fflush(output.get()) != 0 || fsync(fd) != 0) return false;
+#else
+    if (!FileCommit(output.get())) return false; // F_FULLFSYNC / FlushFileBuffers
+#endif
+    if (fseek(input.get(), 0, SEEK_SET) != 0 || fseek(output.get(), 0, SEEK_SET) != 0) return false;
+    // Compare the completed snapshot with the still-checkpointed source, in
+    // bounded memory. Never reopen the output path (it may have been replaced).
+    while ((count = fread(original.data(), 1, original.size(), input.get())) != 0) {
+        if (fread(copied.data(), 1, count, output.get()) != count ||
+            !std::equal(original.begin(), original.begin() + count, copied.begin())) return false;
+    }
+    if (ferror(input.get()) || fgetc(output.get()) != EOF || ferror(output.get())) return false;
+#ifndef WIN32
+    // FileCommit flushes contents; persist the new directory entry as well.
+    // Unlike ordinary backups, unsupported directory flushing fails closed.
+    if (fsync(parent.fd) != 0) return false;
+#endif
+    return fclose(output.release()) == 0;
+}
 
 //! Make sure database has a unique fileid within the environment. If it
 //! doesn't, throw an error. BDB caches do not work properly when more than one
@@ -108,6 +181,7 @@ void BerkeleyEnvironment::Close()
     }
 
     int ret = dbenv->close(0);
+    m_error_file.reset();
     if (ret != 0)
         LogPrintf("%s: Error %d closing database environment: %s\n", __func__, ret, DbEnv::strerror(ret));
     if (!fMockDb)
@@ -117,6 +191,7 @@ void BerkeleyEnvironment::Close()
 void BerkeleyEnvironment::Reset()
 {
     dbenv.reset(new DbEnv(DB_CXX_NO_EXCEPTIONS));
+    m_error_file.reset();
     fDbEnvInit = false;
     fMockDb = false;
 }
@@ -135,6 +210,8 @@ bool BerkeleyEnvironment::Open(bool retry)
 {
     if (fDbEnvInit)
         return true;
+    if (fMockDb)
+        return false;
 
     boost::this_thread::interruption_point();
 
@@ -160,7 +237,8 @@ bool BerkeleyEnvironment::Open(bool retry)
     dbenv->set_lg_max(1048576);
     dbenv->set_lk_max_locks(40000);
     dbenv->set_lk_max_objects(40000);
-    dbenv->set_errfile(fsbridge::fopen(pathErrorFile, "a")); /// debug
+    m_error_file.reset(fsbridge::fopen(pathErrorFile, "a"));
+    dbenv->set_errfile(m_error_file.get());
     dbenv->set_flags(DB_AUTO_COMMIT, 1);
     dbenv->set_flags(DB_TXN_WRITE_NOSYNC, 1);
     dbenv->log_set_config(DB_LOG_AUTO_REMOVE, 1);
@@ -496,7 +574,7 @@ BerkeleyBatch::BerkeleyBatch(BerkeleyDatabase& database, const char* pszMode, bo
             // files in the same environment have the same fileid.
             //
             // Also call CheckUniqueFileid on all the other g_dbenvs to prevent
-            // CTEAM from opening the same data file through another
+            // OrganicLife from opening the same data file through another
             // environment when the file is referenced through equivalent but
             // not obviously identical symlinked or hard linked or bind mounted
             // paths. In the future a more relaxed check for equal inode and
@@ -506,8 +584,11 @@ BerkeleyBatch::BerkeleyBatch(BerkeleyDatabase& database, const char* pszMode, bo
             // be implemented, so no equality checks are needed at all. (Newer
             // versions of BDB have an set_lk_exclusive method for this
             // purpose, but the older version we use does not.)
-            for (const auto& env : g_dbenvs) {
-                CheckUniqueFileid(env.second, strFilename, *pdb_temp, this->env->m_fileids[strFilename]);
+            // In-memory databases have no on-disk file ID (notably on Windows).
+            if (!fMockDb) {
+                for (const auto& env : g_dbenvs) {
+                    CheckUniqueFileid(env.second, strFilename, *pdb_temp, this->env->m_fileids[strFilename]);
+                }
             }
 
             pdb = pdb_temp.release();
@@ -562,6 +643,52 @@ void BerkeleyBatch::Close()
     env->m_db_in_use.notify_all();
 }
 
+bool BerkeleyBatch::ErasePrefix(const std::vector<unsigned char>& prefix)
+{
+    if (!pdb) return true;
+    if (fReadOnly) assert(!"Write called on database in read-only mode");
+    if (prefix.empty()) return false;
+    Dbc* pcursor = GetCursor();
+    if (!pcursor) return false;
+    std::vector<std::vector<unsigned char>> keys;
+    bool ok = true;
+    bool first = true;
+    while (true) {
+        Dbt datKey;
+        Dbt datValue;
+        if (first) {
+            datKey.set_data(const_cast<unsigned char*>(prefix.data()));
+            datKey.set_size(prefix.size());
+        }
+        datKey.set_flags(DB_DBT_MALLOC);
+        datValue.set_flags(DB_DBT_MALLOC);
+        const int ret = pcursor->get(&datKey, &datValue, first ? DB_SET_RANGE : DB_NEXT);
+        if (ret != 0) {
+            // On DB_NOTFOUND the input key pointer still points at prefix.
+            if (ret != DB_NOTFOUND) ok = false;
+            break;
+        }
+        const auto* data = static_cast<const unsigned char*>(datKey.get_data());
+        if (!data || datKey.get_size() < prefix.size() ||
+            std::memcmp(data, prefix.data(), prefix.size()) != 0) {
+            free(datKey.get_data());
+            if (datValue.get_data()) free(datValue.get_data());
+            break;
+        }
+        keys.emplace_back(data, data + datKey.get_size());
+        free(datKey.get_data());
+        if (datValue.get_data()) free(datValue.get_data());
+        first = false;
+    }
+    if (pcursor->close() != 0) ok = false;
+    if (!ok) return false;
+    for (const auto& key : keys) {
+        Dbt datKey(const_cast<unsigned char*>(key.data()), key.size());
+        if (pdb->del(activeTxn, &datKey, 0) != 0) return false;
+    }
+    return true;
+}
+
 void BerkeleyEnvironment::CloseDb(const std::string& strFile)
 {
     {
@@ -576,11 +703,12 @@ void BerkeleyEnvironment::CloseDb(const std::string& strFile)
     }
 }
 
-void BerkeleyEnvironment::ReloadDbEnv()
+bool BerkeleyEnvironment::ReloadDbEnv()
 {
     // Make sure that no Db's are in use
     AssertLockNotHeld(cs_db);
     std::unique_lock<RecursiveMutex> lock(cs_db);
+    if (fMockDb) return true;
     m_db_in_use.wait(lock, [this](){
         for (auto& count : mapFileUseCount) {
             if (count.second > 0) return false;
@@ -599,12 +727,12 @@ void BerkeleyEnvironment::ReloadDbEnv()
     // Reset the environment
     Flush(true); // This will flush and close the environment
     Reset();
-    Open(true);
+    return Open(true);
 }
 
 bool BerkeleyBatch::Rewrite(BerkeleyDatabase& database, const char* pszSkip)
 {
-    if (database.IsDummy()) {
+    if (database.IsDummy() || database.IsMock()) {
         return true;
     }
     BerkeleyEnvironment *env = database.env;
@@ -777,7 +905,7 @@ bool BerkeleyDatabase::Rewrite(const char* pszSkip)
     return BerkeleyBatch::Rewrite(*this, pszSkip);
 }
 
-bool BerkeleyDatabase::Backup(const std::string& strDest)
+bool BerkeleyDatabase::Backup(const std::string& strDest, bool exclusive)
 {
     if (IsDummy()) {
         return false;
@@ -796,6 +924,13 @@ bool BerkeleyDatabase::Backup(const std::string& strDest)
                 // Copy wallet file
                 fs::path pathSrc = env->Directory() / strFile;
                 fs::path pathDest(strDest);
+                if (exclusive) {
+                    try {
+                        return CopyWalletSnapshot(pathSrc, pathDest);
+                    } catch (const std::exception&) {
+                        return false;
+                    }
+                }
                 if (fs::is_directory(pathDest))
                     pathDest /= strFile;
 
@@ -841,9 +976,8 @@ void BerkeleyDatabase::Flush(bool shutdown)
     }
 }
 
-void BerkeleyDatabase::ReloadDbEnv()
+bool BerkeleyDatabase::ReloadDbEnv()
 {
-    if (!IsDummy()) {
-        env->ReloadDbEnv();
-    }
+    if (IsDummy()) return true;
+    return env->ReloadDbEnv();
 }

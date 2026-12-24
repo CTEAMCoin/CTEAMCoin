@@ -7,7 +7,7 @@
 
 #include "qtutils.h"
 
-SettingsWalletRepairWidget::SettingsWalletRepairWidget(PIVXGUI* _window, QWidget *parent) :
+SettingsWalletRepairWidget::SettingsWalletRepairWidget(OrganicLifeGUI* _window, QWidget *parent) :
     PWidget(_window, parent),
     ui(new Ui::SettingsWalletRepairWidget)
 {
@@ -35,11 +35,13 @@ SettingsWalletRepairWidget::SettingsWalletRepairWidget(PIVXGUI* _window, QWidget
                     ui->pushButtonDelete}, "btn-primary");
 
     // Wallet Repair Buttons
-    connect(ui->pushButtonSalvage, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletSalvage);
+    ui->pushButtonSalvage->hide();
+    ui->labelMessageSalvage->hide();
     connect(ui->pushButtonRescan, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletRescan);
     connect(ui->pushButtonRecover1, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletZaptxes1);
     connect(ui->pushButtonRecover2, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletZaptxes2);
-    connect(ui->pushButtonUpgrade, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletUpgrade);
+    ui->pushButtonUpgrade->hide();
+    ui->labelMessageUpgrade->hide();
     connect(ui->pushButtonRebuild, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletReindex);
     connect(ui->pushButtonDelete, &QPushButton::clicked, this, &SettingsWalletRepairWidget::walletResync);
 }
@@ -83,22 +85,7 @@ void SettingsWalletRepairWidget::walletReindex()
 /** Restart wallet with "-resync" */
 void SettingsWalletRepairWidget::walletResync()
 {
-    QString resyncWarning = tr("This will delete your local blockchain folders and the wallet will synchronize the complete Blockchain from scratch.<br /><br />");
-    resyncWarning +=   tr("This needs quite some time and downloads a lot of data.<br /><br />");
-    resyncWarning +=   tr("Your transactions and funds will be visible again after the download has completed.<br /><br />");
-    resyncWarning +=   tr("Do you want to continue?.<br />");
-    QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm resync Blockchain"),
-                                                               resyncWarning,
-                                                               QMessageBox::Yes | QMessageBox::Cancel,
-                                                               QMessageBox::Cancel);
-
-    if (retval != QMessageBox::Yes) {
-        // Resync canceled
-        return;
-    }
-
-    // Restart and resync
-    buildParameterlist(RESYNC);
+    if (confirmBlockchainResync(this)) buildParameterlist(RESYNC);
 }
 
 /** Build command-line parameter list for restart */
@@ -119,7 +106,7 @@ void SettingsWalletRepairWidget::buildParameterlist(QString arg)
     // Append repair parameter to command line.
     args.append(arg);
 
-    // Send command-line arguments to PIVXGUI::handleRestart()
+    // Send command-line arguments to OrganicLifeGUI::handleRestart()
     Q_EMIT handleRestart(args);
 }
 

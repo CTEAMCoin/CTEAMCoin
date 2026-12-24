@@ -1,7 +1,7 @@
 // Copyright (c) 2011-2014 The Bitcoin developers
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
@@ -10,6 +10,11 @@
 #include "chainparams.h"
 #include "key_io.h"
 #include "budget/budgetproposal.h"
+#include "pqaddress.h"
+#include "pqtransaction.h"
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include <pqshielded.h>
+#endif
 #include "sapling/key_io_sapling.h"
 #include "validation.h"
 #include "wallet/wallet.h"
@@ -57,7 +62,7 @@ TransactionRecord::Type TransactionRecord::classifyCoinbaseCredit(int blockHeigh
         return TransactionRecord::Generated;
     }
 
-    // Under CTEAM's permanent legacy-MN policy, V6 coinbase credits are either
+    // Under OrganicLife's permanent legacy-MN policy, V6 coinbase credits are either
     // the fixed masternode reward or a governance payout larger than that reward.
     if (credit == mnReward) {
         return TransactionRecord::MNReward;
@@ -165,49 +170,6 @@ bool TransactionRecord::decomposeCoinStake(const CWallet* wallet, const CWalletT
     return true;
 }
 
-bool TransactionRecord::decomposeZcSpendTx(const CWallet* wallet, const CWalletTx& wtx,
-                                           const CAmount& nCredit, const CAmount& nDebit,
-                                           std::vector<TransactionRecord>& parts)
-{
-
-    // Return if it's not a zc spend
-    if (!wtx.tx->HasZerocoinSpendInputs()) {
-        return false;
-    }
-
-    // Basic values
-    const uint256& hash = wtx.GetHash();
-    int64_t nTime = wtx.GetTxTime();
-
-    //zerocoin spend outputs
-    for (unsigned int nOut = 0; nOut < wtx.tx->vout.size(); nOut++) {
-        const CTxOut& txout = wtx.tx->vout[nOut];
-        // change that was reminted as zerocoins
-        if (txout.IsZerocoinMint()) {
-            continue;
-        }
-
-        std::string strAddress;
-        CTxDestination address;
-        if (ExtractDestination(txout.scriptPubKey, address))
-            strAddress = EncodeDestination(address);
-
-        // a zerocoinspend that was sent to an address held by this wallet
-        isminetype mine = wallet->IsMine(txout);
-        if (mine) {
-            TransactionRecord sub(hash, nTime, wtx.tx->GetTotalSize());
-            sub.involvesWatchAddress = mine & ISMINE_WATCH_ONLY;
-            sub.type = TransactionRecord::RecvFromZerocoinSpend;
-            sub.credit = txout.nValue;
-            sub.address = (!strAddress.empty()) ? strAddress : getValueOrReturnEmpty(wtx.mapValue, "recvzerocoinspend");
-            sub.idx = (int) nOut;
-            parts.push_back(sub);
-            continue;
-        }
-    }
-    return true;
-}
-
 bool TransactionRecord::decomposeP2CS(const CWallet* wallet, const CWalletTx& wtx,
                                            const CAmount& nCredit, const CAmount& nDebit,
                                            std::vector<TransactionRecord>& parts)
@@ -245,7 +207,7 @@ bool TransactionRecord::decomposeCreditTransaction(const CWallet* wallet, const 
             sub.credit = txout.nValue;
             sub.involvesWatchAddress = mine & ISMINE_WATCH_ONLY;
             if (ExtractDestination(txout.scriptPubKey, address) && IsMine(*wallet, address)) {
-                // Received by CTEAM Address
+                // Received by OrganicLife Address
                 sub.type = TransactionRecord::RecvWithAddress;
                 sub.address = EncodeDestination(address);
             } else {
@@ -353,7 +315,7 @@ bool TransactionRecord::decomposeShieldedDebitTransaction(const CWallet* wallet,
                                                           bool involvesWatchAddress, std::vector<TransactionRecord>& parts)
 {
     // Return early if there are no outputs.
-    if (wtx.tx->sapData->vShieldedOutput.empty()) {
+    if (!wtx.tx->sapData || wtx.tx->sapData->vShieldedOutput.empty()) {
         return false;
     }
 
@@ -391,7 +353,7 @@ bool TransactionRecord::decomposeDebitTransaction(const CWallet* wallet, const C
                                                   std::vector<TransactionRecord>& parts)
 {
     // Return early if there are no outputs.
-    if (wtx.tx->vout.empty() && wtx.tx->sapData->vShieldedOutput.empty()) {
+    if (wtx.tx->vout.empty() && (!wtx.tx->sapData || wtx.tx->sapData->vShieldedOutput.empty())) {
         return false;
     }
 
@@ -418,17 +380,9 @@ bool TransactionRecord::decomposeDebitTransaction(const CWallet* wallet, const C
 
         CTxDestination address;
         if (ExtractDestination(txout.scriptPubKey, address)) {
-            //This is most likely only going to happen when resyncing deterministic wallet without the knowledge of the
-            //private keys that the change was sent to. Do not display a "sent to" here.
-            if (wtx.tx->HasZerocoinMintOutputs())
-                continue;
-            // Sent to CTEAM Address
+            // Sent to OrganicLife Address
             sub.type = TransactionRecord::SendToAddress;
             sub.address = EncodeDestination(address);
-        } else if (txout.IsZerocoinMint()){
-            sub.type = TransactionRecord::ZerocoinMint;
-            sub.address = getValueOrReturnEmpty(wtx.mapValue, "zerocoinmint");
-            sub.credit += txout.nValue;
         } else {
             // Sent to IP, or other non-address transaction like OP_EVAL
             sub.type = TransactionRecord::SendToOther;
@@ -468,6 +422,8 @@ bool TransactionRecord::decomposeDebitTransaction(const CWallet* wallet, const C
 // Check whether all the shielded inputs and outputs are from and send to this wallet
 std::pair<bool, bool> areInputsAndOutputsFromAndToMe(const CWalletTx& wtx, SaplingScriptPubKeyMan* sspkm, bool& involvesWatchAddress)
 {
+    if (!wtx.tx->sapData) return std::make_pair(true, true);
+
     // Check if all the shielded spends are from me
     bool allShieldedSpendsFromMe = true;
     for (const auto& spend : wtx.tx->sapData->vShieldedSpend) {
@@ -495,6 +451,97 @@ std::pair<bool, bool> areInputsAndOutputsFromAndToMe(const CWalletTx& wtx, Sapli
 std::vector<TransactionRecord> TransactionRecord::decomposeTransaction(const CWallet* wallet, const CWalletTx& wtx)
 {
     std::vector<TransactionRecord> parts;
+    if (wtx.IsCoinBase() && wtx.tx->nType != CTransaction::PQ) {
+        for (size_t i = 0; i < wtx.tx->vout.size(); ++i) {
+            const auto& output = wtx.tx->vout[i];
+            pq::KeyID id;
+            if (!pq::ExtractID(output.scriptPubKey, id) || !wallet->IsPQMine(output)) continue;
+            TransactionRecord sub(wtx.GetHash(), wtx.GetTxTime(), wtx.tx->GetTotalSize());
+            sub.type = classifyCoinbaseCredit(wtx.m_confirm.block_height, output.nValue);
+            sub.credit = output.nValue;
+            sub.idx = static_cast<int>(i);
+            sub.address = pq::EncodeAddress(id, Params().NetworkIDString());
+            parts.push_back(sub);
+        }
+        if (!parts.empty()) {
+            decomposeCreditTransaction(wallet, wtx, parts);
+            return parts;
+        }
+    }
+    if (wtx.tx->nType == CTransaction::PQ) {
+        CAmount pqCredit = 0;
+        CAmount pqDebit = 0;
+        std::string ownedAddress;
+        std::string externalAddress;
+        for (const CTxOut& output : wtx.tx->vout) {
+            pq::KeyID id;
+            if (!pq::ExtractID(output.scriptPubKey, id)) continue;
+            const std::string address = pq::EncodeAddress(id, Params().NetworkIDString());
+            if (wallet->IsPQMine(output)) {
+                pqCredit += output.nValue;
+                if (ownedAddress.empty()) ownedAddress = address;
+            } else if (externalAddress.empty()) {
+                externalAddress = address;
+            }
+        }
+        for (const CTxIn& input : wtx.tx->vin) {
+            const CWalletTx* previous = wallet->GetWalletTx(input.prevout.hash);
+            if (!previous || input.prevout.n >= previous->tx->vout.size()) continue;
+            const CTxOut& output = previous->tx->vout[input.prevout.n];
+            if (wallet->IsPQMine(output)) pqDebit += output.nValue;
+        }
+
+        TransactionRecord record(wtx.GetHash(), wtx.GetTxTime(), wtx.tx->GetTotalSize());
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        if (pqshielded::IsExperiment(*wtx.tx)) {
+            pqshielded::Payload payload;
+            pqshielded::PublicStatement statement;
+            if (!pqshielded::DecodePayload(*wtx.tx, payload) ||
+                !pqshielded::DecodePublicStatement(payload.statement, statement)) return parts;
+            std::string reason;
+            std::vector<pqshwallet::Note> notes;
+            // Do not infer a private balance from public effects when locked.
+            if (!wallet->FindPQShieldedNotes(*wtx.tx, notes, reason)) return parts;
+            for (const auto& note : notes) {
+                pqCredit += note.value;
+                if (ownedAddress.empty()) ownedAddress = pqshwallet::EncodeAddress(note.recipient);
+            }
+            CAmount shieldedDebit = 0;
+            if (!wallet->GetPQShieldedDebit(statement.nullifiers, shieldedDebit)) return parts;
+            pqDebit += shieldedDebit;
+            if (!pqCredit && !pqDebit) return parts;
+            record.credit = pqCredit;
+            record.debit = -pqDebit;
+            record.address = externalAddress.empty() ? ownedAddress : externalAddress;
+            if (statement.action == 0 && pqDebit) {
+                record.type = !notes.empty() ? TransactionRecord::SendToSelfShieldedAddress : TransactionRecord::SendToShielded;
+            } else if (statement.action == 2) record.type = pqDebit ? TransactionRecord::SendToAddress : TransactionRecord::RecvWithAddress;
+            else record.type = pqDebit ? TransactionRecord::SendToShielded : TransactionRecord::RecvWithShieldedAddress;
+            parts.push_back(record);
+            return parts;
+        }
+#endif
+        if (wtx.IsCoinStake()) {
+            record.type = TransactionRecord::StakeMint;
+            record.address = ownedAddress;
+            record.credit = pqCredit - pqDebit;
+        } else if (pqDebit > 0 && externalAddress.empty()) {
+            record.type = TransactionRecord::SendToSelf;
+            record.address = ownedAddress;
+            record.debit = -pqDebit;
+            record.credit = pqCredit;
+        } else if (pqDebit > 0) {
+            record.type = TransactionRecord::SendToAddress;
+            record.address = externalAddress;
+            record.debit = -(pqDebit - pqCredit);
+        } else if (pqCredit > 0) {
+            record.type = TransactionRecord::RecvWithAddress;
+            record.address = ownedAddress;
+            record.credit = pqCredit;
+        }
+        if (record.debit != 0 || record.credit != 0) parts.push_back(record);
+        return parts;
+    }
     CAmount nCredit = wtx.GetCredit(ISMINE_ALL);
     CAmount nDebit = wtx.GetDebit(ISMINE_ALL);
 
@@ -506,11 +553,6 @@ std::vector<TransactionRecord> TransactionRecord::decomposeTransaction(const CWa
     // Decompose cold staking related transactions (with the exception of cold stakes that are decoupled in decomposeCoinStake)
     // future: merge this flow with the 'credit/debit decomposing flow'.
     if (decomposeP2CS(wallet, wtx, nCredit, nDebit, parts)) {
-        return parts;
-    }
-
-    // Decompose zerocoin spend tx if needed (if it's not a zc spend, the method will not perform any action)
-    if (decomposeZcSpendTx(wallet, wtx, nCredit, nDebit, parts)) {
         return parts;
     }
 
@@ -558,7 +600,7 @@ std::vector<TransactionRecord> TransactionRecord::decomposeTransaction(const CWa
     }
 
     // Check if the tx is debit and decompose it.
-    if (fAllFromMe || wtx.tx->HasZerocoinMintOutputs()) {
+    if (fAllFromMe) {
         if (decomposeDebitTransaction(wallet, wtx, nDebit, involvesWatchAddress, parts)) {
             return parts;
         }
@@ -709,7 +751,6 @@ void TransactionRecord::updateStatus(const CWalletTx& wtx, int chainHeight)
     // For generated transactions, determine maturity
     else if (type == TransactionRecord::Generated ||
             type == TransactionRecord::StakeMint ||
-            type == TransactionRecord::StakeZPIV ||
             type == TransactionRecord::MNReward ||
             type == TransactionRecord::BudgetPayment ||
             type == TransactionRecord::StakeDelegated ||
@@ -752,7 +793,7 @@ int TransactionRecord::getOutputIndex() const
 
 bool TransactionRecord::isCoinStake() const
 {
-    return type == TransactionRecord::StakeMint || type == TransactionRecord::Generated || type == TransactionRecord::StakeZPIV;
+    return type == TransactionRecord::StakeMint || type == TransactionRecord::Generated;
 }
 
 bool TransactionRecord::isMNReward() const

@@ -1,17 +1,19 @@
 // Copyright (c) 2014-2015 The Dash developers
 // Copyright (c) 2015-2022 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "budget/budgetmanager.h"
 
+#include "activemasternode.h"
 #include "budget/budgetmanager_bridge.h"
 #include "consensus/validation.h"
 #include "evo/deterministicmns.h"
 #include "evo/governancevoteindex.h"
-#include "masternodeman.h"
+#include "net.h"
 #include "netmessagemaker.h"
+#include "pqtransaction.h"
 #include "spork.h"
 #include "tiertwo/tiertwo_sync_state.h"
 #include "tiertwo/netfulfilledman.h"
@@ -102,6 +104,9 @@ static void ApplyCoinVoteTotalsFromIndex(CBudgetProposal& proposal)
 
 int64_t CBudgetManager::GetCoinGovernanceWeightFixed() const
 {
+    if (Params().SupportsPQ()) {
+        return DEFAULT_GOVERNANCE_COIN_WEIGHT_FIXED;
+    }
     const int64_t sporkValue = sporkManager.GetSporkValue(SPORK_24_GOVERNANCE_COIN_WEIGHT);
     if (sporkValue < 0 || sporkValue > MAX_GOVERNANCE_COIN_WEIGHT_FIXED) {
         return DEFAULT_GOVERNANCE_COIN_WEIGHT_FIXED;
@@ -180,6 +185,9 @@ void CBudgetManager::CheckOrphanVotes()
 
 uint256 CBudgetManager::SubmitFinalBudget()
 {
+#ifndef ENABLE_WALLET
+    return UINT256_ZERO;
+#else
     static int nSubmittedHeight = 0; // height at which final budget was submitted last time
     int nCurrentHeight = GetBestHeight();
 
@@ -277,6 +285,7 @@ uint256 CBudgetManager::SubmitFinalBudget()
     nSubmittedHeight = nCurrentHeight;
     LogPrint(BCLog::MNBUDGET,"%s: Done! %s\n", __func__, budgetHash.ToString());
     return budgetHash;
+#endif
 }
 
 void CBudgetManager::SetBudgetProposalsStr(CFinalizedBudget& finalizedBudget) const
@@ -410,6 +419,11 @@ void CBudgetManager::ForceAddFinalizedBudget(const uint256& nHash, const uint256
 bool CBudgetManager::AddProposal(CBudgetProposal& budgetProposal)
 {
     AssertLockNotHeld(cs_proposals);    // need to lock cs_main here (CheckCollateral)
+    const int nextHeight = GetBestHeight() + 1;
+    if (Params().SupportsPQ() && pq::PaymentsActive(Params(), nextHeight) &&
+        Params().GetConsensus().NetworkUpgradeActive(nextHeight, Consensus::UPGRADE_V6_1_GOV)) {
+        return false;
+    }
     const uint256& nHash = budgetProposal.GetHash();
 
     if (WITH_LOCK(cs_proposals, return mapProposals.count(nHash))) {
@@ -436,7 +450,7 @@ bool CBudgetManager::AddProposal(CBudgetProposal& budgetProposal)
     ApplyCoinVoteTotalsFromIndex(budgetProposal);
 
     // update expiration / heavily-downvoted
-    int mnCount = mnodeman.CountEnabled();
+    const int mnCount = deterministicMNManager ? static_cast<int>(deterministicMNManager->GetListAtChainTip().GetValidMNsCount()) : 0;
     if (!budgetProposal.UpdateValid(nCurrentHeight, mnCount, GetCoinGovernanceWeightFixed())) {
         if (!IsProposalInHistoryWindow(budgetProposal, nCurrentHeight)) {
             LogPrint(BCLog::MNBUDGET,"%s: Invalid budget proposal %s %s\n", __func__, nHash.ToString(), budgetProposal.IsInvalidLogStr());
@@ -460,15 +474,95 @@ bool CBudgetManager::AddProposal(CBudgetProposal& budgetProposal)
     return true;
 }
 
+bool CBudgetManager::AddPQProposal(CBudgetProposal budgetProposal, int blockHeight, int64_t blockTime)
+{
+    const uint256 proposalHash = budgetProposal.GetHash();
+    if (!budgetProposal.IsWellFormed(GetTotalBudget(budgetProposal.GetBlockStart())) ||
+        budgetProposal.GetBlockStart() <= blockHeight) return false;
+    budgetProposal.nTime = blockTime;
+    if (!budgetProposal.UpdateValid(blockHeight, 0, CBudgetProposal::HYBRID_SCORE_SCALE)) return false;
+    LOCK(cs_proposals);
+    if (mapProposals.count(proposalHash)) return false;
+    mapFeeTxToProposal.emplace(budgetProposal.GetFeeTXHash(), proposalHash);
+    mapProposals.emplace(proposalHash, std::move(budgetProposal));
+    return true;
+}
+
+bool CBudgetManager::RemovePQProposal(const uint256& proposalHash)
+{
+    LOCK(cs_proposals);
+    const auto it = mapProposals.find(proposalHash);
+    if (it == mapProposals.end()) return false;
+    mapFeeTxToProposal.erase(it->second.GetFeeTXHash());
+    mapProposals.erase(it);
+    return true;
+}
+
+bool CBudgetManager::GetPQPayment(int blockHeight, CScript& payee, CAmount& amount,
+                                  uint256& proposalHash) const
+{
+    payee.clear();
+    amount = 0;
+    proposalHash.SetNull();
+    const int cycle = Params().GetConsensus().nBudgetCycleBlocks;
+    if (cycle <= 0 || blockHeight < 0 || GetTotalBudget(blockHeight) <= 0) return false;
+    const int cycleStart = blockHeight - blockHeight % cycle;
+    const int paymentIndex = blockHeight - cycleStart;
+
+    std::vector<CBudgetProposal> eligible;
+    std::vector<const CBudgetProposal*> candidates;
+    {
+        if (!governanceVoteIndex) return false;
+        for (const auto& hash : governanceVoteIndex->ProposalHashes()) {
+            CBudgetProposal proposal;
+            if (!governanceVoteIndex->ReadProposal(hash, proposal))
+                throw std::runtime_error("Invalid governance proposal in EvoDB");
+            if (proposal.GetBlockStart() > cycleStart || proposal.GetBlockEnd() < cycleStart) continue;
+            const int cycleIndex = (cycleStart - proposal.GetBlockStart()) / cycle;
+            if (cycleIndex < 0 || cycleIndex >= proposal.GetTotalPaymentCount()) continue;
+            const bool hardened = Params().PQHardeningActive(cycleStart);
+            if (proposal.GetNetCoinVotes() < (hardened ? Params().GovernanceMinQuorumCoins() : 1)) continue;
+            // Do not grandfather a recurring award or a proposal submitted
+            // under the old rules into a hardened payout cycle.
+            if (hardened && (cycleIndex != 0 || proposal.GetTotalPaymentCount() != 1 ||
+                             !governanceVoteIndex->Established(hash, proposal.GetBlockStart()))) continue;
+            eligible.push_back(std::move(proposal));
+        }
+        for (const auto& proposal : eligible) candidates.push_back(&proposal);
+        std::sort(candidates.begin(), candidates.end(), [](const CBudgetProposal* a, const CBudgetProposal* b) {
+            if (a->GetNetCoinVotes() != b->GetNetCoinVotes())
+                return a->GetNetCoinVotes() > b->GetNetCoinVotes();
+            return a->GetHash() < b->GetHash();
+        });
+
+        CAmount allocated{0};
+        std::vector<const CBudgetProposal*> winners;
+        const CAmount budget = GetTotalBudget(blockHeight);
+        for (const CBudgetProposal* proposal : candidates) {
+            if (proposal->GetAmount() <= budget - allocated) {
+                winners.push_back(proposal);
+                allocated += proposal->GetAmount();
+            }
+        }
+        if (paymentIndex < 0 || static_cast<size_t>(paymentIndex) >= winners.size()) return false;
+        const CBudgetProposal& winner = *winners[paymentIndex];
+        payee = winner.GetPayee();
+        amount = winner.GetAmount();
+        proposalHash = winner.GetHash();
+    }
+    return amount > 0;
+}
+
 void CBudgetManager::CheckAndRemove()
 {
+    if (Params().SupportsPQ() || !deterministicMNManager) return;
     int nCurrentHeight = GetBestHeight();
     const int historyRetentionBlocks = GovernanceHistoryRetentionBlocks();
     std::map<uint256, CFinalizedBudget> tmpMapFinalizedBudgets;
     std::map<uint256, CBudgetProposal> tmpMapProposals;
 
     // Get MN count, used for the heavily down-voted check
-    int mnCount = mnodeman.CountEnabled();
+    const int mnCount = deterministicMNManager ? static_cast<int>(deterministicMNManager->GetListAtChainTip().GetValidMNsCount()) : 0;
 
     // Check Proposals first
     {
@@ -623,7 +717,8 @@ bool CBudgetManager::GetExpectedPayeeAmount(int chainHeight, CAmount& nAmountRet
     return GetPayeeAndAmount(chainHeight, payeeRet, nAmountRet);
 }
 
-bool CBudgetManager::FillBlockPayee(CMutableTransaction& txCoinbase, CMutableTransaction& txCoinstake, const int nHeight, bool fProofOfStake) const
+bool CBudgetManager::FillBlockPayee(CMutableTransaction& txCoinbase, CMutableTransaction& txCoinstake, int nHeight,
+                                    bool fProofOfStake, CAmount nBlockValue, CAmount nMaxBudgetPayment) const
 {
     if (nHeight <= 0) return false;
 
@@ -632,10 +727,10 @@ bool CBudgetManager::FillBlockPayee(CMutableTransaction& txCoinbase, CMutableTra
 
     if (!GetPayeeAndAmount(nHeight, payee, nAmount))
         return false;
+    if (nAmount <= 0 || nAmount > nMaxBudgetPayment)
+        return false;
 
-    CAmount blockValue = GetBlockValue(nHeight);
-
-    // Starting from CTEAM v6.0 masternode and budgets are paid in the coinbase tx of PoS blocks
+    // Starting from OrganicLife v6.0 masternode and budgets are paid in the coinbase tx of PoS blocks
     const bool fPayCoinstake = fProofOfStake &&
                                !Params().GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V6_0);
 
@@ -652,7 +747,7 @@ bool CBudgetManager::FillBlockPayee(CMutableTransaction& txCoinbase, CMutableTra
         }
     } else {
         //miners get the full amount on these blocks
-        txCoinbase.vout[0].nValue = blockValue;
+        txCoinbase.vout[0].nValue = nBlockValue;
         txCoinbase.vout.resize(2);
 
         //these are super blocks, so their value can be much larger than normal
@@ -683,9 +778,8 @@ void CBudgetManager::VoteOnFinalizedBudgets()
 
     // Get the active masternode (operator) key
     CTxIn mnVin;
-    Optional<CKey> mnKey{nullopt};
     CBLSSecretKey blsKey;
-    if (!GetActiveMasternodeKeys(mnVin, mnKey, blsKey)) {
+    if (!GetActiveDMNKeys(blsKey, mnVin)) {
         return;
     }
 
@@ -723,18 +817,9 @@ void CBudgetManager::VoteOnFinalizedBudgets()
     // Sign finalized budgets
     for (const uint256& budgetHash: vBudgetHashes) {
         CFinalizedBudgetVote vote(mnVin, budgetHash);
-        if (mnKey != nullopt) {
-            // Legacy MN
-            if (!vote.Sign(*mnKey, mnKey->GetPubKey().GetID())) {
-                LogPrintf("%s: Failure to sign budget %s\n", __func__, budgetHash.ToString());
-                continue;
-            }
-        } else {
-            // DMN
-            if (!vote.Sign(blsKey)) {
-                LogPrintf("%s: Failure to sign budget %s with DMN\n", __func__, budgetHash.ToString());
-                continue;
-            }
+        if (!vote.Sign(blsKey)) {
+            LogPrintf("%s: Failure to sign budget %s with DMN\n", __func__, budgetHash.ToString());
+            continue;
         }
         std::string strError = "";
         if (!UpdateFinalizedBudget(vote, nullptr, strError)) {
@@ -814,7 +899,7 @@ bool CBudgetManager::GetFinalizedBudget(const uint256& nHash, CFinalizedBudget& 
 bool CBudgetManager::IsBudgetPaymentBlock(int nBlockHeight, int& nCountThreshold) const
 {
     int nHighestCount = GetHighestVoteCount(nBlockHeight);
-    int nCountEnabled = mnodeman.CountEnabled();
+    const int nCountEnabled = deterministicMNManager ? static_cast<int>(deterministicMNManager->GetListAtChainTip().GetValidMNsCount()) : 0;
     int nFivePercent = nCountEnabled / 20;
     // threshold for highest finalized budgets (highest vote count - 10% of active masternodes)
     nCountThreshold = nHighestCount - (nCountEnabled / 10);
@@ -875,7 +960,9 @@ std::vector<CBudgetProposal*> CBudgetManager::GetAllProposalsOrdered()
     const int64_t coinWeightFixed = GetCoinGovernanceWeightFixed();
     for (auto& it: mapProposals) {
         CBudgetProposal* pbudgetProposal = &(it.second);
+#ifndef OLC_PQ_DAEMON
         RemoveStaleVotesOnProposal(pbudgetProposal);
+#endif
         ApplyCoinVoteTotalsFromIndex(*pbudgetProposal);
         vBudgetProposalRet.push_back(pbudgetProposal);
     }
@@ -900,7 +987,7 @@ std::vector<CBudgetProposal> CBudgetManager::GetBudget()
     int nBlockStart = nHeight - nHeight % nBlocksPerCycle + nBlocksPerCycle;
     int nBlockEnd = nBlockStart + nBlocksPerCycle - 1;
     // Avoid taking cs_main indirectly through masternode counting while holding cs_proposals.
-    int mnCount = mnodeman.CountEnabled();
+    const int mnCount = deterministicMNManager ? static_cast<int>(deterministicMNManager->GetListAtChainTip().GetValidMNsCount()) : 0;
     CAmount nTotalBudget = GetTotalBudget(nBlockStart);
     const int64_t coinWeightFixed = GetCoinGovernanceWeightFixed();
 
@@ -992,14 +1079,9 @@ CAmount CBudgetManager::GetTotalBudget(int nHeight)
         return consensus.nBudgetCycleAmount;
     }
 
-    // The premine at height 1 is a one-time launch allocation, not a recurring
-    // block subsidy. Compute the budget from the standard block subsidy so the
-    // cycle budget cannot overflow int64 with large premines (CTEAM height 1).
-    CAmount nSubsidy = (nHeight == 1) ? consensus.nBlockSubsidy : GetBlockValue(nHeight);
-    if (nHeight <= consensus.vUpgrades[Consensus::UPGRADE_V5_5].nActivationHeight) {
-        nSubsidy /= 5;
-    }
-    return nSubsidy * consensus.nBudgetCycleBlocks;
+    // No treasury during the PoW bootstrap phase: governance funding only
+    // starts with PoS.
+    return 0;
 }
 
 void CBudgetManager::AddSeenProposalVote(const CBudgetVote& vote)
@@ -1022,15 +1104,10 @@ void CBudgetManager::RemoveStaleVotesOnProposal(CBudgetProposal* prop)
 
     auto it = prop->mapVotes.begin();
     while (it != prop->mapVotes.end()) {
+        if (!deterministicMNManager) return;
         auto mnList = deterministicMNManager->GetListAtChainTip();
         auto dmn = mnList.GetMNByCollateral(it->first);
-        if (dmn) {
-            (*it).second.SetValid(!dmn->IsPoSeBanned());
-        } else {
-            // -- Legacy System (!TODO: remove after enforcement) --
-            CMasternode* pmn = mnodeman.Find(it->first);
-            (*it).second.SetValid(pmn && pmn->IsEnabled());
-        }
+        (*it).second.SetValid(dmn && !dmn->IsPoSeBanned());
         ++it;
     }
 
@@ -1046,15 +1123,10 @@ void CBudgetManager::RemoveStaleVotesOnFinalBudget(CFinalizedBudget* fbud)
 
     auto it = fbud->mapVotes.begin();
     while (it != fbud->mapVotes.end()) {
+        if (!deterministicMNManager) return;
         auto mnList = deterministicMNManager->GetListAtChainTip();
         auto dmn = mnList.GetMNByCollateral(it->first);
-        if (dmn) {
-            (*it).second.SetValid(!dmn->IsPoSeBanned());
-        } else {
-            // -- Legacy System (!TODO: remove after enforcement) --
-            CMasternode* pmn = mnodeman.Find(it->first);
-            (*it).second.SetValid(pmn && pmn->IsEnabled());
-        }
+        (*it).second.SetValid(dmn && !dmn->IsPoSeBanned());
         ++it;
     }
     LogPrint(BCLog::MNBUDGET, "Cleaned finalized budget votes for [%s (%s)]. After: %d\n",
@@ -1103,6 +1175,7 @@ bool CBudgetManager::AddAndRelayProposalVote(const CBudgetVote& vote, std::strin
 
 void CBudgetManager::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
+#ifndef OLC_PQ_DAEMON
     if (g_tiertwo_sync_state.GetSyncPhase() <= MASTERNODE_SYNC_BUDGET) return;
 
     if (strBudgetMode == "suggest") { //suggest the budget we see
@@ -1180,6 +1253,7 @@ void CBudgetManager::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockI
     }
 
     LogPrint(BCLog::MNBUDGET,"%s:  PASSED\n", __func__);
+#endif
 }
 
 int CBudgetManager::ProcessBudgetVoteSync(const uint256& nProp, CNode* pfrom)
@@ -1240,7 +1314,7 @@ bool CBudgetManager::ProcessProposalVote(CBudgetVote& vote, CNode* pfrom, CValid
 
     const CTxIn& voteVin = vote.GetVin();
 
-    // See if this vote was signed with a deterministic masternode
+    if (!deterministicMNManager) return false;
     auto mnList = deterministicMNManager->GetListAtChainTip();
     auto dmn = mnList.GetMNByCollateral(voteVin.prevout);
     if (dmn) {
@@ -1271,41 +1345,9 @@ bool CBudgetManager::ProcessProposalVote(CBudgetVote& vote, CNode* pfrom, CValid
         return true;
     }
 
-    // -- Legacy System (!TODO: remove after enforcement) --
-
-    CMasternode* pmn = mnodeman.Find(voteVin.prevout);
-    if (!pmn) {
-        err = strprintf("unknown masternode - vin: %s", voteVin.prevout.ToString());
-        // Ask for MN only if we finished syncing the MN list.
-        if (pfrom && g_tiertwo_sync_state.IsMasternodeListSynced()) mnodeman.AskForMN(pfrom, voteVin);
-        return state.DoS(0, false, REJECT_INVALID, "bad-mvote", false, err);
-    }
-
-    if (!pmn->IsEnabled()) {
-        return state.DoS(0, false, REJECT_INVALID, "bad-mvote", false, "masternode not valid");
-    }
-
-    AddSeenProposalVote(vote);
-
-    if (!vote.CheckSignature(pmn->pubKeyMasternode.GetID())) {
-        if (g_tiertwo_sync_state.IsSynced()) {
-            err = strprintf("signature from masternode %s invalid", voteVin.prevout.ToString());
-            return state.DoS(20, false, REJECT_INVALID, "bad-mvote-sig", false, err);
-        }
-        return false;
-    }
-
-    if (!UpdateProposal(vote, pfrom, err)) {
-        return state.DoS(0, false, REJECT_INVALID, "bad-mvote", false, err);
-    }
-
-    // Relay only if we are synchronized
-    // Makes no sense to relay votes to the peers from where we are syncing them.
-    if (g_tiertwo_sync_state.IsSynced()) vote.Relay();
-    g_tiertwo_sync_state.AddedBudgetItem(voteID);
-    LogPrint(BCLog::MNBUDGET, "mvote - new vote (%s) for proposal %s from dmn %s\n",
-            voteID.ToString(), vote.GetProposalHash().ToString(), voteVin.prevout.ToString());
-    return true;
+    // Vote from an unknown masternode (not in the deterministic list)
+    err = strprintf("unknown masternode - vin: %s", voteVin.prevout.ToString());
+    return state.DoS(0, false, REJECT_INVALID, "bad-mvote", false, err);
 }
 
 int CBudgetManager::ProcessFinalizedBudget(CFinalizedBudget& finalbudget, CNode* pfrom)
@@ -1349,7 +1391,7 @@ bool CBudgetManager::ProcessFinalizedBudgetVote(CFinalizedBudgetVote& vote, CNod
 
     const CTxIn& voteVin = vote.GetVin();
 
-    // See if this vote was signed with a deterministic masternode
+    if (!deterministicMNManager) return false;
     auto mnList = deterministicMNManager->GetListAtChainTip();
     auto dmn = mnList.GetMNByCollateral(voteVin.prevout);
     if (dmn) {
@@ -1380,40 +1422,9 @@ bool CBudgetManager::ProcessFinalizedBudgetVote(CFinalizedBudgetVote& vote, CNod
         return true;
     }
 
-    // -- Legacy System (!TODO: remove after enforcement) --
-    CMasternode* pmn = mnodeman.Find(voteVin.prevout);
-    if (!pmn) {
-        err = strprintf("unknown masternode - vin: %s", voteVin.prevout.ToString());
-        // Ask for MN only if we finished syncing the MN list.
-        if (pfrom && g_tiertwo_sync_state.IsMasternodeListSynced()) mnodeman.AskForMN(pfrom, voteVin);
-        return state.DoS(0, false, REJECT_INVALID, "bad-fbvote", false, err);
-    }
-
-    if (!pmn->IsEnabled()) {
-        return state.DoS(0, false, REJECT_INVALID, "bad-fbvote", false, "masternode not valid");
-    }
-
-    AddSeenFinalizedBudgetVote(vote);
-
-    if (!vote.CheckSignature(pmn->pubKeyMasternode.GetID())) {
-        if (g_tiertwo_sync_state.IsSynced()) {
-            err = strprintf("signature from masternode %s invalid", voteVin.prevout.ToString());
-            return state.DoS(20, false, REJECT_INVALID, "bad-fbvote-sig", false, err);
-        }
-        return false;
-    }
-
-    if (!UpdateFinalizedBudget(vote, pfrom, err)) {
-        return state.DoS(0, false, REJECT_INVALID, "bad-fbvote", false, err);
-    }
-
-    // Relay only if we are synchronized
-    // Makes no sense to relay votes to the peers from where we are syncing them.
-    if (g_tiertwo_sync_state.IsSynced()) vote.Relay();
-    g_tiertwo_sync_state.AddedBudgetItem(voteID);
-    LogPrint(BCLog::MNBUDGET, "fbvote - new vote (%s) for budget %s from mn %s\n",
-            voteID.ToString(), vote.GetBudgetHash().ToString(), voteVin.prevout.ToString());
-    return true;
+    // Vote from an unknown masternode (not in the deterministic list)
+    err = strprintf("unknown masternode - vin: %s", voteVin.prevout.ToString());
+    return state.DoS(0, false, REJECT_INVALID, "bad-fbvote", false, err);
 }
 
 bool CBudgetManager::ProcessMessage(CNode* pfrom, std::string& strCommand, CDataStream& vRecv, int& banScore)
@@ -1425,6 +1436,11 @@ bool CBudgetManager::ProcessMessage(CNode* pfrom, std::string& strCommand, CData
 int CBudgetManager::ProcessMessageInner(CNode* pfrom, std::string& strCommand, CDataStream& vRecv)
 {
     if (!g_tiertwo_sync_state.IsBlockchainSynced()) return 0;
+    const int nextHeight = GetBestHeight() + 1;
+    if (Params().SupportsPQ() && pq::PaymentsActive(Params(), nextHeight) &&
+        Params().GetConsensus().NetworkUpgradeActive(nextHeight, Consensus::UPGRADE_V6_1_GOV)) {
+        return 0;
+    }
 
     if (strCommand == NetMsgType::BUDGETVOTESYNC) {
         // Masternode vote sync

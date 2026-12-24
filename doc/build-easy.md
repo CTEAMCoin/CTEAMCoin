@@ -1,32 +1,23 @@
 Easy Build Guide
 ================
 
-Quick overview of build methods for CTEAM.
-
-Build Methods
--------------
-
-| Script | Type | Best For | Output |
-|--------|------|----------|--------|
-| `build-depends.sh` | Static/Release | Production, distribution | `src/` |
-| `build.sh` | Dynamic/Dev | Development, fast iteration | `build/` |
-
-Use `build-depends.sh` for production wallets.
-Use `build.sh` for development work.
+Quick overview of building CTEAM Core with Autotools and static dependencies.
+CMake and vcpkg builds have been retired.
 
 Quick Start
 -----------
 
-Production build:
+Build with static dependencies (recommended for production and releases):
 ```bash
-./build-depends.sh
+./scripts/build-depends.sh --jobs 2
 ./src/qt/cteam-qt
 ```
 
-Development build:
+Build against system dependencies:
 ```bash
-./build.sh
-./build/cteam-qt
+./autogen.sh
+./configure --without-libs
+make -j$(nproc)
 ```
 
 Prerequisites
@@ -38,14 +29,15 @@ See OS-specific guides:
 - `doc/build-windows.md`
 
 Common requirements:
-- Git, C++ compiler, CMake
-- Autotools (autoconf, automake, libtool)
-- Rust (cargo)
+- Git, C++17 compiler
+- Autotools (`autoconf`, `automake`, `libtool`, `pkg-config`)
+- Rust (`rust-toolchain` pinned to `1.91.1`, `cargo`)
+- `libsodium`
 
 Build Options
 -------------
 
-Both scripts support:
+`./scripts/build-depends.sh` supports:
 
 ```bash
 --no-gui       # Daemon only (faster)
@@ -55,36 +47,15 @@ Both scripts support:
 --help         # Show all options
 ```
 
-CMake Presets
--------------
-
-With CMake 3.14+:
-
-```bash
-cmake --preset=vcpkg              # Configure release
-cmake --build --preset=vcpkg -j8  # Build
-
-# Available presets:
-# vcpkg        - Release with GUI
-# vcpkg-debug  - Debug build
-# vcpkg-no-gui - Daemon only
-```
-
 Build Outputs
 -------------
 
-`build-depends.sh` output in `src/`:
+Binaries are written under `src/`:
 ```
 src/cteamd        - Daemon
 src/cteam-cli     - CLI client
 src/cteam-tx      - Transaction utility
 src/qt/cteam-qt   - GUI wallet
-```
-
-`build.sh` output in `build/`:
-```
-build/cteamd      - Daemon
-build/cteam-qt    - GUI wallet (convenience copy)
 ```
 
 Running
@@ -106,9 +77,9 @@ Running
 Data Directories
 ----------------
 
-- macOS: `~/Library/Application Support/CTEAM/`
-- Linux: `~/.cteam/`
-- Windows: `%APPDATA%\CTEAM\`
+- macOS: `~/Library/Application Support/CTEAMPQ/`
+- Linux: `~/.cteamcoin/`
+- Windows: `%APPDATA%\CTEAMCoin\`
 
 Backup `wallet.dat` - contains private keys.
 
@@ -123,22 +94,10 @@ source ~/.cargo/env
 
 **Out of memory**
 ```bash
-./build-depends.sh --jobs 2
-```
-
-**macOS: "Berkeley DB not found" (build.sh only)**
-```bash
-brew install berkeley-db@4
+./scripts/build-depends.sh --jobs 2
 ```
 
 **Clean rebuild**
 ```bash
-./build-depends.sh --clean
+./scripts/build-depends.sh --clean
 ```
-
-Build System Details
---------------------
-
-`build-depends.sh` uses the `depends/` directory - a traditional Bitcoin/PIVX build system that compiles all dependencies from source with static linking. First build takes 30-60 minutes but creates portable, self-contained binaries.
-
-`build.sh` uses Microsoft's vcpkg package manager for faster development builds with dynamic linking.

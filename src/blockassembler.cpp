@@ -1,25 +1,41 @@
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2021 The Bitcoin Core developers
 // Copyright (c) 2021 The PIVX Core developers
-// Copyright (c) 2026 The CTEAM Core developers
+// Copyright (c) 2026 The OrganicLife Coin developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
+#include "consensus/legacy_commitment.h"
 #include "blockassembler.h"
 
 #include "amount.h"
 #include "blocksignature.h"
+#include "budget/budgetmanager.h"
 #include "chain.h"
 #include "chainparams.h"
 #include "consensus/consensus.h"
 #include "consensus/merkle.h"
+#include "consensus/tx_verify.h"
 #include "consensus/upgrades.h"
 #include "evo/governancevotetx.h"
+#include "evo/governancevoteindex.h"
+#include "evo/specialtx_validation.h"
+#include "budget/budgetproposal.h"
 #include "consensus/validation.h"
+#include "pqfinality.h"
+#include "pqanchors.h"
+#include "evo/evodb.h"
+#include "init.h"
+#include "pqservice.h"
+#include "pqtransaction.h"
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+#include <pqshielded.h>
+#endif
 #include "llmq/quorums_blockprocessor.h"
 #include "masternode-payments.h"
 #include "policy/policy.h"
 #include "pow.h"
+#include "pqtransaction.h"
 #include "primitives/transaction.h"
 #include "spork.h"
 #include "timedata.h"
@@ -32,7 +48,7 @@
 #endif
 
 #include <algorithm>
-#include <boost/thread.hpp>
+#include <boost/thread/thread.hpp>
 
 // Unconfirmed transactions in the memory pool often depend on other
 // transactions in the memory pool. When we select transactions from the
@@ -41,6 +57,15 @@
 
 uint64_t nLastBlockTx = 0;
 uint64_t nLastBlockSize = 0;
+
+namespace {
+bool DecodePQGovernanceCast(const CTransaction& tx, CGovVoteCastTx& cast)
+{
+    pq::Payload payload;
+    return pq::DecodePayload(tx, payload) && payload.mode == pq::GOVERNANCE_CAST &&
+           DecodeGovernanceData(payload, cast);
+}
+} // namespace
 
 int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
 {
@@ -103,32 +128,63 @@ static CMutableTransaction NewCoinbase(const int nHeight, const CScript* pScript
     return txCoinbase;
 }
 
-static CAmount GetMutableValueOut(const CMutableTransaction& tx)
+// Attaches the pending finality commit certificate (finalizing the mirror tip
+// + 1) to the coinbase envelope. Best effort: an absent certificate is always
+// valid and never required for block validity (finality stalls never gate PoS).
+static void AttachFinalityCertificate(CMutableTransaction& txCoinbase)
 {
-    CAmount valueOut{0};
-    for (const CTxOut& out : tx.vout) {
-        valueOut += out.nValue;
+    if (!pq::MasternodesActive(Params(), chainActive.Height() + 1)) return;
+    pqquorum::Certificate certificate;
+    const bool hasCertificate = pqfinality::Manager::Get().PendingCertificate(certificate);
+    std::vector<pqquorum::Certificate> bundle;
+    size_t signatures = 0;
+    if (hasCertificate) {
+        const auto* store = GetPQAnchorStore();
+        const bool active = Params().PQHardeningActive(chainActive.Height() + 1);
+        do {
+            // Reserve room for a second quorum even at the 64-member limit.
+            if (active && certificate.signatures.size() > 48) {
+                std::vector<pqquorum::Member> committee;
+                if (pqanchor::ChainState(*evoDb, Params()).CommitteeAt(certificate.statement.height - 1, committee) &&
+                    committee.size() <= 64 && pqquorum::Threshold(committee.size()))
+                    certificate.signatures.resize(48);
+            }
+            if (!bundle.empty() && signatures + certificate.signatures.size() > pqquorum::MAX_BUNDLE_SIGNATURES) break;
+            signatures += certificate.signatures.size();
+            bundle.push_back(std::move(certificate));
+        } while (active && store && bundle.size() < pqquorum::MAX_BUNDLE &&
+                 store->ReadCertificate(bundle.back().statement.height + 1, certificate));
     }
-    return valueOut;
-}
-
-static bool HasRequiredCoinbasePayment(const CMutableTransaction& txCoinbase, const CBlockIndex* pindexPrev)
-{
-    const int nHeight = pindexPrev->nHeight + 1;
-    if (!Params().GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V6_0))
-        return true;
-    if (GetMasternodePayment(nHeight) <= 0)
-        return true;
-    if (GetMutableValueOut(txCoinbase) > 0)
-        return true;
-
-    LogPrintf("Staking paused: missing required coinbase masternode/budget payment at height %d\n", nHeight);
-    return false;
+    const auto encoded = pqquorum::EncodeBundle(bundle);
+    pq::Payload payload;
+    if (pqservice::Active(Params(), chainActive.Height() + 1)) {
+        payload.mode = pq::SERVICE;
+        auto heartbeats = pqservice::Pending(chainActive.Tip());
+        uint256 offender;
+        auto evidence = pqfinality::Manager::Get().PendingEvidence(offender);
+        if (!evidence.empty()) {
+            heartbeats.erase(std::remove_if(heartbeats.begin(), heartbeats.end(),
+                [&](const auto& hb) { return hb.registration == offender; }), heartbeats.end());
+            signatures += 2;
+        }
+        if (signatures >= 98) heartbeats.clear();
+        else if (signatures + heartbeats.size() > 98) heartbeats.resize(98 - signatures);
+        payload.data = pqservice::Encode({encoded, std::move(heartbeats), std::move(evidence)});
+    } else {
+        payload.mode = pq::FINALITY;
+        payload.data = encoded;
+    }
+    if (payload.data.empty()) return;
+    txCoinbase.nVersion = 3;
+    txCoinbase.sapData = nullopt;
+    txCoinbase.nType = CTransaction::PQ;
+    txCoinbase.extraPayload = pq::EncodePayload(payload);
 }
 
 bool SolveProofOfStake(CBlock* pblock, CBlockIndex* pindexPrev, CWallet* pwallet,
                        std::vector<CStakeableOutput>* availableCoins, bool stopPoSOnNewBlock)
 {
+#ifdef ENABLE_WALLET
     boost::this_thread::interruption_point();
 
     assert(pindexPrev);
@@ -173,11 +229,24 @@ bool SolveProofOfStake(CBlock* pblock, CBlockIndex* pindexPrev, CWallet* pwallet
     }
     // Stake found
 
-    // Create coinbase tx and add masternode/budget payments
+    // Move the winning MN share to coinbase before signing the PQ coinstake.
     CMutableTransaction txCoinbase = NewCoinbase(pindexPrev->nHeight + 1);
-    FillBlockPayee(txCoinbase, txCoinStake, pindexPrev, true);
-    if (!HasRequiredCoinbasePayment(txCoinbase, pindexPrev)) {
-        return false;
+    if (!FillPQMasternodePayment(txCoinbase, &txCoinStake, pindexPrev))
+        return error("Unable to determine PQ masternode payment");
+    AttachFinalityCertificate(txCoinbase);
+    CScript governancePayee;
+    CAmount governanceAmount{0};
+    uint256 governanceProposal;
+    if (g_budgetman.GetPQPayment(pindexPrev->nHeight + 1, governancePayee,
+                                 governanceAmount, governanceProposal) &&
+        governanceAmount <= GetGovernanceCapacity(pindexPrev->nHeight + 1, pindexPrev->nChainMinted,
+                                                  GetBlockValue(pindexPrev->nHeight + 1, pindexPrev->nChainMinted))) {
+        // Reserve the second PQ payment output for governance on superblocks.
+        if (txCoinStake.vout.size() == 3) {
+            txCoinStake.vout[1].nValue += txCoinStake.vout[2].nValue;
+            txCoinStake.vout.pop_back();
+        }
+        txCoinStake.vout.emplace_back(governanceAmount, governancePayee);
     }
 
     // Sign coinstake
@@ -190,6 +259,9 @@ bool SolveProofOfStake(CBlock* pblock, CBlockIndex* pindexPrev, CWallet* pwallet
     pblock->vtx.emplace_back(MakeTransactionRef(txCoinStake));
     pblock->nTime = nTxNewTime;
     return true;
+#else
+    return false;
+#endif
 }
 
 CMutableTransaction CreateCoinbaseTx(const CScript& scriptPubKeyIn, CBlockIndex* pindexPrev)
@@ -200,14 +272,17 @@ CMutableTransaction CreateCoinbaseTx(const CScript& scriptPubKeyIn, CBlockIndex*
     // Create coinbase tx
     CMutableTransaction txCoinbase = NewCoinbase(nHeight, &scriptPubKeyIn);
 
-    //Masternode and general budget payments
-    CMutableTransaction txDummy;    // POW blocks have no coinstake
-    FillBlockPayee(txCoinbase, txDummy, pindexPrev, false);
-
-    // If no payee was detected, then the whole block value goes to the first output.
-    if (txCoinbase.vout.size() == 1) {
-        txCoinbase.vout[0].nValue = GetBlockValue(nHeight);
-    }
+    txCoinbase.vout[0].nValue = GetBlockValue(nHeight, pindexPrev->nChainMinted);
+    if (!FillPQMasternodePayment(txCoinbase, nullptr, pindexPrev))
+        throw std::runtime_error("Unable to determine PQ masternode payment");
+    AttachFinalityCertificate(txCoinbase);
+    CScript governancePayee;
+    CAmount governanceAmount{0};
+    uint256 governanceProposal;
+    if (g_budgetman.GetPQPayment(nHeight, governancePayee, governanceAmount, governanceProposal) &&
+        governanceAmount <= GetGovernanceCapacity(pindexPrev->nHeight + 1, pindexPrev->nChainMinted,
+                                                  GetBlockValue(pindexPrev->nHeight + 1, pindexPrev->nChainMinted)))
+        txCoinbase.vout.emplace_back(governanceAmount, governancePayee);
 
     return txCoinbase;
 }
@@ -222,7 +297,11 @@ BlockAssembler::BlockAssembler(const CChainParams& _chainparams, const bool _def
         : chainparams(_chainparams), defaultPrintPriority(_defaultPrintPriority)
 {
     // Largest block you're willing to create:
-    nBlockMaxSize = gArgs.GetArg("-blockmaxsize", DEFAULT_BLOCK_MAX_SIZE);
+    unsigned int default_max = DEFAULT_BLOCK_MAX_SIZE;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    if (chainparams.SupportsPQ()) default_max = std::max<unsigned int>(default_max, pqshielded::MAX_TX_SIZE + 32768);
+#endif
+    nBlockMaxSize = gArgs.GetArg("-blockmaxsize", default_max);
     // Limit to between 1K and MAX_BLOCK_SIZE-1K for sanity:
     nBlockMaxSize = std::max((unsigned int)1000, std::min((unsigned int)(MAX_BLOCK_SIZE_CURRENT - 1000), nBlockMaxSize));
 }
@@ -248,14 +327,18 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                                                bool fTestValidity,
                                                CBlockIndex* prevBlock,
                                                bool stopPoSOnNewBlock,
-                                               bool fIncludeQfc)
+                                               bool fIncludeQfc,
+                                               const CTransactionRef& externalCoinstake,
+                                               uint32_t externalStakeTime)
 {
+    if (GetTime() < chainparams.GetConsensus().nLaunchTime) return nullptr;
     resetBlock();
 
     pblocktemplate.reset(new CBlockTemplate());
 
     if(!pblocktemplate) return nullptr;
     pblock = &pblocktemplate->block; // pointer for convenience
+    m_prev = nullptr;
 
     pblocktemplate->vTxFees.push_back(-1); // updated at end
     pblocktemplate->vTxSigOps.push_back(-1); // updated at end
@@ -264,6 +347,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     assert(pindexPrev);
     nHeight = pindexPrev->nHeight + 1;
 
+    m_prev = pindexPrev;
     pblock->nVersion = ComputeBlockVersion(chainparams.GetConsensus(), nHeight);
     // -regtest only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
@@ -272,14 +356,45 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     }
 
     // Depending on the tip height, try to find a coinstake who solves the block or create a coinbase tx.
-    if (!(fProofOfStake ? SolveProofOfStake(pblock, pindexPrev, pwallet, availableCoins, stopPoSOnNewBlock)
+    if (externalCoinstake) {
+        // Only the bounded external-staking RPC may request an unsigned block.
+        // Submission still passes normal consensus and signature validation.
+        if (!Params().IsTestChain() || !fProofOfStake || pwallet || fTestValidity || externalStakeTime == 0)
+            throw std::runtime_error("Invalid external coinstake request");
+        CMutableTransaction coinstake(*externalCoinstake);
+        CMutableTransaction coinbase = NewCoinbase(nHeight);
+        if (!FillPQMasternodePayment(coinbase, &coinstake, pindexPrev))
+            throw std::runtime_error("Unable to determine PQ masternode payment");
+        AttachFinalityCertificate(coinbase);
+        CScript payee;
+        CAmount amount{0};
+        uint256 proposal;
+        if (g_budgetman.GetPQPayment(nHeight, payee, amount, proposal) &&
+            amount <= GetGovernanceCapacity(nHeight, pindexPrev->nChainMinted, GetBlockValue(nHeight, pindexPrev->nChainMinted)))
+            coinstake.vout.emplace_back(amount, payee);
+        pblock->vtx.emplace_back(MakeTransactionRef(coinbase));
+        pblock->vtx.emplace_back(MakeTransactionRef(coinstake));
+        pblock->nTime = externalStakeTime;
+    } else if (!(fProofOfStake ? SolveProofOfStake(pblock, pindexPrev, pwallet, availableCoins, stopPoSOnNewBlock)
                         : CreateCoinbaseTx(pblock, scriptPubKeyIn, pindexPrev))) {
         return nullptr;
     }
 
-    // After v6 enforcement, add LLMQ commitments if needed
+    // Account for the actual coinbase metadata before selecting mempool packages.
+    if (pq::PaymentsActive(chainparams, nHeight)) {
+        for (const auto& tx : pblock->vtx) {
+            nBlockSize += tx->GetTotalSize();
+            nBlockSigOps += GetLegacySigOpCount(*tx);
+            if (chainparams.PQHardeningActive(nHeight)) nBlockSigOps += pq::AdditionalSigOpCost(*tx);
+        }
+    }
+
+    // Legacy LLMQ commitments are not valid transactions under PQ-only rules.
     const Consensus::Params& consensus = Params().GetConsensus();
-    if (consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V6_0) && fIncludeQfc) {
+#ifndef OLC_PQ_DAEMON
+    if (!pq::PaymentsActive(chainparams, nHeight) &&
+        consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_V6_0) &&
+        fIncludeQfc && llmq::quorumBlockProcessor) {
         LOCK(cs_main);
         for (const auto& p : Params().GetConsensus().llmqs) {
             CTransactionRef qcTx;
@@ -292,6 +407,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             }
         }
     }
+#endif
 
     if (!fNoMempoolTx) {
         // Add transactions from mempool
@@ -323,7 +439,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     if (fProofOfStake) { // this is only for PoS because the IncrementExtraNonce does it for PoW
         pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
         LogPrintf("CPUMiner : proof-of-stake block found %s \n", pblock->GetHash().GetHex());
-        if (!SignBlock(*pblock, *pwallet)) {
+        if (!externalCoinstake && !SignBlock(*pblock, *pwallet)) {
             LogPrintf("%s: Signing new block with UTXO key failed \n", __func__);
             return nullptr;
         }
@@ -452,11 +568,8 @@ void BlockAssembler::SortForBlock(const CTxMemPool::setEntries& package, CTxMemP
 
     auto hasPendingGovLockDependency = [&](const CTxMemPool::txiter& txit) {
         const CTransaction& tx = txit->GetTx();
-        if (tx.nType != CTransaction::TxType::GOVVOTECAST) {
-            return false;
-        }
         CGovVoteCastTx castPayload;
-        if (!GetTxPayload(tx, castPayload)) {
+        if (!DecodePQGovernanceCast(tx, castPayload)) {
             return false;
         }
         for (const COutPoint& lockRef : castPayload.lockRefs) {
@@ -522,6 +635,30 @@ void BlockAssembler::addPackageTxs()
     indexed_modified_transaction_set mapModifiedTx;
     // Keep track of entries that failed inclusion, to avoid duplicate work
     CTxMemPool::setEntries failedTx;
+    std::set<uint256> includedGovProposals;
+    std::set<std::pair<uint256, COutPoint>> includedGovCasts;
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+    bool proofIncluded = false;
+    // A proof must have confirmed funding, so it has no unconfirmed parents.
+    // Allocate the single proof slot before comparing transparent packages.
+    // Resolve equal absolute fees deterministically by transaction id.
+    const auto shieldedPending = mempool.GetPQShieldedPending();
+    auto best = mempool.mapTx.end();
+    for (const auto& tx : shieldedPending) {
+        const auto candidate = mempool.mapTx.find(tx->GetHash());
+        if (candidate == mempool.mapTx.end() || candidate->GetCountWithAncestors() != 1 ||
+            candidate->GetModifiedFee() < RelayFloor(*tx, candidate->GetTxSize()) ||
+            !TestPackage(candidate->GetTxSize(), candidate->GetSigOpCount()) ||
+            !IsFinalTx(tx, nHeight)) continue;
+        if (best == mempool.mapTx.end() || candidate->GetModifiedFee() > best->GetModifiedFee() ||
+            (candidate->GetModifiedFee() == best->GetModifiedFee() && tx->GetHash() < best->GetTx().GetHash()))
+            best = candidate;
+    }
+    if (best != mempool.mapTx.end()) {
+        AddToBlock(best);
+        proofIncluded = true;
+    }
+#endif
 
     // Start by adding all descendants of previously added txs to mapModifiedTx
     // and modifying them for their already included ancestors
@@ -577,9 +714,18 @@ void BlockAssembler::addPackageTxs()
             packageSigOps = modit->nSigOpCountWithAncestors;
         }
 
-        if (packageFees < ::minRelayTxFee.GetFee(packageSize)) {
-            // Everything else we might consider has a lower fee rate
+        if (packageFees < RelayFloor(iter->GetTx(), packageSize)) {
+            // A lower-rate shielded proof may still qualify under its own floor.
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            if (proofIncluded || shieldedPending.empty()) return;
+#else
             return;
+#endif
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+            continue;
         }
 
         if (!TestPackage(packageSize, packageSigOps)) {
@@ -608,11 +754,8 @@ void BlockAssembler::addPackageTxs()
             addedGovDependencies = false;
             std::vector<CTxMemPool::txiter> current(ancestors.begin(), ancestors.end());
             for (const auto& candidate : current) {
-                if (candidate->GetTx().nType != CTransaction::TxType::GOVVOTECAST) {
-                    continue;
-                }
                 CGovVoteCastTx castPayload;
-                if (!GetTxPayload(candidate->GetTx(), castPayload)) {
+                if (!DecodePQGovernanceCast(candidate->GetTx(), castPayload)) {
                     continue;
                 }
                 for (const COutPoint& lockRef : castPayload.lockRefs) {
@@ -641,7 +784,7 @@ void BlockAssembler::addPackageTxs()
             packageSigOpsWithGovDeps += txIt->GetSigOpCount();
         }
 
-        if (packageFeesWithGovDeps < ::minRelayTxFee.GetFee(packageSizeWithGovDeps) ||
+        if (packageFeesWithGovDeps < RelayFloor(iter->GetTx(), packageSizeWithGovDeps) ||
                 !TestPackage(packageSizeWithGovDeps, packageSigOpsWithGovDeps)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
@@ -650,6 +793,15 @@ void BlockAssembler::addPackageTxs()
             continue;
         }
 
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+        const auto proofs = std::count_if(ancestors.begin(), ancestors.end(),
+            [](const auto& entry) { return pqshielded::IsExperiment(entry->GetTx()); });
+        if (proofs + int(proofIncluded) > 1) {
+            if (fUsingModified) mapModifiedTx.get<ancestor_score>().erase(modit);
+            failedTx.insert(iter);
+            continue;
+        }
+#endif
         // Test if all tx's are Final
         if (!TestPackageFinality(ancestors)) {
             if (fUsingModified) {
@@ -657,6 +809,166 @@ void BlockAssembler::addPackageTxs()
                 failedTx.insert(iter);
             }
             continue;
+        }
+
+        // Revalidate governance operations against the actual tip and the
+        // already selected transactions so an expired or conflicting vote,
+        // proposal, lock or cast can never make the template invalid.
+        {
+            bool governanceValid = true;
+            std::set<uint256> newGovProposals;
+            std::set<std::pair<uint256, COutPoint>> newGovCasts;
+            const auto readGovProposal = [&](const uint256& hash, CBudgetProposal& proposal) {
+                if (governanceVoteIndex && governanceVoteIndex->ReadProposal(hash, proposal)) return true;
+                return g_budgetman.GetProposal(hash, proposal);
+            };
+            const int freeze = Params().PQHardeningActive(nHeight) ? 6 : 0;
+            for (const auto& txIt : ancestors) {
+                const CTransaction& governanceTx = txIt->GetTx();
+                pq::Payload payload;
+                if (!pq::DecodePayload(governanceTx, payload) || !pq::IsGovernanceMode(payload.mode)) continue;
+                if (payload.mode == pq::GOVERNANCE_PROPOSAL) {
+                    CGovProposalTx proposalPayload;
+                    if (!DecodeGovernanceData(payload, proposalPayload)) {
+                        governanceValid = false;
+                        break;
+                    }
+                    CBudgetProposal proposal(proposalPayload.name, proposalPayload.url,
+                                             proposalPayload.paymentCount,
+                                             pq::GetScript(proposalPayload.recipient),
+                                             proposalPayload.amount, proposalPayload.blockStart,
+                                             governanceTx.GetHash());
+                    const uint256 hash = proposal.GetHash();
+                    if ((governanceVoteIndex && governanceVoteIndex->HasProposal(hash)) ||
+                        g_budgetman.GetProposal(hash, proposal) ||
+                        includedGovProposals.count(hash) || !newGovProposals.insert(hash).second ||
+                        proposalPayload.blockStart <= static_cast<uint32_t>(nHeight) ||
+                        (Params().PQHardeningActive(nHeight) &&
+                         (proposalPayload.paymentCount != 1 ||
+                          int64_t(proposalPayload.blockStart) <
+                              int64_t(nHeight) + chainparams.GetConsensus().nBudgetCycleBlocks / 2))) {
+                        governanceValid = false;
+                        break;
+                    }
+                } else if (payload.mode == pq::GOVERNANCE_LOCK) {
+                    CGovVoteLockTx lockPayload;
+                    CBudgetProposal proposal;
+                    if (!DecodeGovernanceData(payload, lockPayload) ||
+                        !readGovProposal(lockPayload.proposalHash, proposal)) {
+                        governanceValid = false;
+                        break;
+                    }
+                    const CScript ownerScript = pq::GetScript(lockPayload.ownerKeyId);
+                    size_t matches = 0;
+                    for (const CTxOut& out : governanceTx.vout)
+                        if (out.nValue == lockPayload.lockAmount && out.scriptPubKey == ownerScript) ++matches;
+                    if (nHeight >= proposal.GetBlockStart() - freeze || !matches ||
+                        (Params().PQHardeningActive(nHeight) && matches != 1) ||
+                        lockPayload.unlockHeight <= static_cast<uint32_t>(proposal.GetBlockEnd())) {
+                        governanceValid = false;
+                        break;
+                    }
+                } else if (payload.mode == pq::GOVERNANCE_CAST) {
+                    CGovVoteCastTx castPayload;
+                    CBudgetProposal proposal;
+                    if (!DecodeGovernanceData(payload, castPayload) ||
+                        !readGovProposal(castPayload.proposalHash, proposal) ||
+                        nHeight >= proposal.GetBlockStart() - freeze) {
+                        governanceValid = false;
+                        break;
+                    }
+                    const auto signer = pq::GetID(castPayload.ownerPublicKey, Params().NetworkIDString());
+                    pq::KeyID owner{};
+                    bool ownerSet = false;
+                    if (!signer) {
+                        governanceValid = false;
+                        break;
+                    }
+                    for (const COutPoint& lockRef : castPayload.lockRefs) {
+                        const auto key = std::make_pair(castPayload.proposalHash, lockRef);
+                        if (includedGovCasts.count(key) || !newGovCasts.insert(key).second) {
+                            governanceValid = false;
+                            break;
+                        }
+                        CGovVoteLockRecord record;
+                        if (governanceVoteIndex && governanceVoteIndex->GetLockRecord(lockRef, record)) {
+                            if (record.proposalHash != castPayload.proposalHash ||
+                                record.HasVotedForProposal(castPayload.proposalHash) ||
+                                record.unlockHeight <= static_cast<uint32_t>(nHeight) ||
+                                std::any_of(record.proposalVoteDirections.begin(),
+                                            record.proposalVoteDirections.end(),
+                                            [&](const auto& direction) {
+                                                return direction.first != record.proposalHash;
+                                            })) {
+                                governanceValid = false;
+                                break;
+                            }
+                            if (!ownerSet) {
+                                owner = record.ownerKeyId;
+                                ownerSet = true;
+                            } else if (owner != record.ownerKeyId) {
+                                governanceValid = false;
+                                break;
+                            }
+                            if (*signer != owner) {
+                                governanceValid = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        const auto lockIt = mempool.mapTx.find(lockRef.hash);
+                        if (lockIt == mempool.mapTx.end()) {
+                            governanceValid = false;
+                            break;
+                        }
+                        pq::Payload lockEnvelope;
+                        CGovVoteLockTx lockPayload;
+                        if (!pq::DecodePayload(lockIt->GetTx(), lockEnvelope) ||
+                            lockEnvelope.mode != pq::GOVERNANCE_LOCK ||
+                            !DecodeGovernanceData(lockEnvelope, lockPayload) ||
+                            lockPayload.proposalHash != castPayload.proposalHash ||
+                            lockPayload.unlockHeight <= static_cast<uint32_t>(nHeight) ||
+                            lockPayload.unlockHeight <= static_cast<uint32_t>(proposal.GetBlockEnd())) {
+                            governanceValid = false;
+                            break;
+                        }
+                        const CScript ownerScript = pq::GetScript(lockPayload.ownerKeyId);
+                        uint32_t firstMatch = UINT32_MAX;
+                        size_t matches = 0;
+                        for (uint32_t i = 0; i < lockIt->GetTx().vout.size(); ++i) {
+                            const CTxOut& out = lockIt->GetTx().vout[i];
+                            if (out.nValue == lockPayload.lockAmount && out.scriptPubKey == ownerScript) {
+                                if (!matches++) firstMatch = i;
+                            }
+                        }
+                        if (!matches || lockRef.n != firstMatch ||
+                            lockRef.n >= lockIt->GetTx().vout.size() ||
+                            (Params().PQHardeningActive(nHeight) && matches != 1)) {
+                            governanceValid = false;
+                            break;
+                        }
+                        if (!ownerSet) {
+                            owner = lockPayload.ownerKeyId;
+                            ownerSet = true;
+                        } else if (owner != lockPayload.ownerKeyId) {
+                            governanceValid = false;
+                            break;
+                        }
+                        if (*signer != owner) {
+                            governanceValid = false;
+                            break;
+                        }
+                    }
+                    if (!governanceValid) break;
+                }
+            }
+            if (!governanceValid) {
+                if (fUsingModified) mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+                continue;
+            }
+            includedGovProposals.insert(newGovProposals.begin(), newGovProposals.end());
+            includedGovCasts.insert(newGovCasts.begin(), newGovCasts.end());
         }
 
         // Package can be added. Sort the entries in a valid order.
@@ -667,7 +979,7 @@ void BlockAssembler::addPackageTxs()
             CTxMemPool::txiter& iterSortedEntries = sortedEntries[i];
             if (iterSortedEntries->IsShielded()) {
                 // Don't add SHIELD transactions if in maintenance (SPORK_20)
-                if (sporkManager.IsSporkActive(SPORK_20_SAPLING_MAINTENANCE)) {
+                if (!chainparams.SupportsPQ() && sporkManager.IsSporkActive(SPORK_20_SAPLING_MAINTENANCE)) {
                     break;
                 }
                 // Don't add SHIELD transactions if there's no reserved space left in the block
@@ -677,6 +989,9 @@ void BlockAssembler::addPackageTxs()
                 // Update cumulative size of SHIELD transactions in this block
                 nSizeShielded += iterSortedEntries->GetTxSize();
             }
+#ifdef ENABLE_PQ_SHIELDED_EXPERIMENT
+            proofIncluded |= pqshielded::IsExperiment(iterSortedEntries->GetTx());
+#endif
             AddToBlock(iterSortedEntries);
             // Erase from the modified set, if present
             mapModifiedTx.erase(iterSortedEntries);
@@ -696,6 +1011,7 @@ void BlockAssembler::appendSaplingTreeRoot()
 uint256 CalculateSaplingTreeRoot(CBlock* pblock, int nHeight, const CChainParams& chainparams)
 {
     if (NetworkUpgradeActive(nHeight, chainparams.GetConsensus(), Consensus::UPGRADE_V5_0)) {
+#ifndef OLC_PQ_DAEMON
         SaplingMerkleTree sapling_tree;
         assert(pcoinsTip->GetSaplingAnchorAt(pcoinsTip->GetBestAnchor(), sapling_tree));
 
@@ -708,6 +1024,9 @@ uint256 CalculateSaplingTreeRoot(CBlock* pblock, int nHeight, const CChainParams
             }
         }
         return sapling_tree.root();
+#else
+        return EmptyLegacyCommitment();
+#endif
     }
     return UINT256_ZERO;
 }
@@ -750,8 +1069,6 @@ int32_t ComputeBlockVersion(const Consensus::Params& consensus, int nHeight)
         return 6;
     } else if (consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_BIP65)) {
         return 5;
-    } else if (consensus.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_ZC)) {
-        return 4;
     } else {
         return 3;
     }

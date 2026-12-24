@@ -5,6 +5,7 @@ set(CMAKE_AUTOMOC ON)
 find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Test)
 
 set(QT_TEST_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/pqwidgettests.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/uritests.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/chartutilstests.cpp
@@ -26,15 +27,14 @@ target_include_directories(test_cteam-qt PRIVATE
     ${BerkeleyDB_INCLUDE_DIRS}
     ${Boost_INCLUDE_DIRS}
     ${sodium_INCLUDE_DIR}
-    ${GMP_INCLUDE_DIR}
-    ${LIBEVENT_INCLUDE_DIR}
+        ${LIBEVENT_INCLUDE_DIR}
 )
 target_link_libraries(test_cteam-qt PRIVATE
     qt_stuff
     SERVER_A
     WALLET_A
     COMMON_A
-    ZEROCOIN_A
+
     UTIL_A
     SAPLING_A
     BITCOIN_CRYPTO_A
@@ -47,8 +47,7 @@ target_link_libraries(test_cteam-qt PRIVATE
     bls
     Qt${QT_VERSION_MAJOR}::Test
     ${BerkeleyDB_LIBRARIES} ${Boost_LIBRARIES} ${LIBEVENT_LIB}
-    ${sodium_LIBRARY_RELEASE} ${GMP_LIBRARY}
-    -ldl pthread
+    ${sodium_LIBRARY_RELEASE}     -ldl pthread
 )
 if(${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
     target_link_libraries(test_cteam-qt PRIVATE "-framework Cocoa")

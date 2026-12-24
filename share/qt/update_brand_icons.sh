@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Regenerate app icons for all platforms from the canonical branding image.
 #
-# Preferred source (ignored/local): ./CTEAMCoin.png
-# Fallback source (tracked):        src/qt/res/images/ic-coin-cteam.png
+# Preferred source (tracked):       ./organiclifecoin-logo.png
+# Fallback source (tracked):        src/qt/res/images/img-logo-organiclife@3x.png
 # Outputs updated:
 #   - Qt GUI resources: src/qt/res/icons/bitcoin*.png + .ico + .icns
-#   - Linux/packaging:  share/pixmaps/pivx*.png + cteam.ico + pivx.ico + bitcoin*.png + bitcoin.icns
+#   - Linux/packaging:  share/pixmaps/pivx*.png + organiclife.ico + pivx.ico + bitcoin*.png + bitcoin.icns
 #
 # Requires either:
 #   - ImageMagick `convert`, or
@@ -14,9 +14,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SRC_ICON="${ROOT_DIR}/CTEAMCoin.png"
+SRC_ICON="${ROOT_DIR}/organiclifecoin-logo.png"
 if [[ ! -f "$SRC_ICON" ]]; then
-  SRC_ICON="${ROOT_DIR}/src/qt/res/images/ic-coin-cteam.png"
+  SRC_ICON="${ROOT_DIR}/src/qt/res/images/img-logo-organiclife@3x.png"
 fi
 
 if [[ ! -f "$SRC_ICON" ]]; then
@@ -81,8 +81,8 @@ SIZES_ICO=(256 128 64 48 40 32 24 20 16)
 for size in "${SIZES_ICO[@]}"; do
   resize_png "$SRC_ICON" "$TMPDIR/icon-${size}.png" "$size"
 done
-python3 "$ICO_PACKER" "$ROOT_DIR/share/pixmaps/cteam.ico" $(for size in "${SIZES_ICO[@]}"; do printf "%q " "$TMPDIR/icon-${size}.png"; done)
-cp -f "$ROOT_DIR/share/pixmaps/cteam.ico" "$ROOT_DIR/share/pixmaps/pivx.ico"
+python3 "$ICO_PACKER" "$ROOT_DIR/share/pixmaps/organiclife.ico" $(for size in "${SIZES_ICO[@]}"; do printf "%q " "$TMPDIR/icon-${size}.png"; done)
+cp -f "$ROOT_DIR/share/pixmaps/organiclife.ico" "$ROOT_DIR/share/pixmaps/pivx.ico"
 
 echo "[ICON] Regenerating macOS .icns resources..."
 ICNS_PACKER="$ROOT_DIR/contrib/devtools/png_to_icns.py"
@@ -90,8 +90,8 @@ SIZES_ICNS=(16 32 64 128 256 512 1024)
 for size in "${SIZES_ICNS[@]}"; do
   resize_png "$SRC_ICON" "$TMPDIR/icon-${size}.png" "$size"
 done
-python3 "$ICNS_PACKER" "$ROOT_DIR/src/qt/res/icons/CTEAM.icns" $(for size in "${SIZES_ICNS[@]}"; do printf "%q " "$TMPDIR/icon-${size}.png"; done)
-cp -f "$ROOT_DIR/src/qt/res/icons/CTEAM.icns" "$ROOT_DIR/src/qt/res/icons/bitcoin.icns"
+python3 "$ICNS_PACKER" "$ROOT_DIR/src/qt/res/icons/organiclife.icns" $(for size in "${SIZES_ICNS[@]}"; do printf "%q " "$TMPDIR/icon-${size}.png"; done)
+cp -f "$ROOT_DIR/src/qt/res/icons/organiclife.icns" "$ROOT_DIR/src/qt/res/icons/bitcoin.icns"
 cp -f "$ROOT_DIR/src/qt/res/icons/bitcoin.icns" "$ROOT_DIR/share/pixmaps/bitcoin.icns"
 
 echo "[ICON] Done."
